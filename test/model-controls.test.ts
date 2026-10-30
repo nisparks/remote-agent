@@ -37,7 +37,7 @@ const catalog = normalizeDesktopCatalog({
 });
 const manual: ModelSelection = { model: "manual-model", reasoningEffort: "xhigh", contextTier: "long_context" };
 type Session = ModelSelection & { pendingModel?: ModelSelection };
-type HarnessOptions = { prefs?: Partial<DesktopModelPreferences>; layout?: boolean };
+type HarnessOptions = { prefs?: Partial<DesktopModelPreferences>; layout?: boolean; liveLoaders?: boolean };
 
 class Element {
   innerHTML = "";
@@ -75,6 +75,7 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
   const served = (c: ModelCatalog) =>
     options.layout === false ? c : { ...c, picker: buildModelPicker(c, { prefs: options.prefs }) };
   const control = {
+    fetch: async (_url: string): Promise<ModelCatalog> => served(modelCatalog),
     respond: async (patch: ModelSelection): Promise<Record<string, unknown>> => {
       const result = resolveModelSelection(modelCatalog, applied, patch);
       if (!result.ok) throw new Error(result.error);
@@ -85,12 +86,14 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
   const context = vm.createContext({
     localStorage: { getItem: () => null },
     window: { addEventListener() {} },
+    console: { warn() {} },
     document: {
       getElementById: (id: string) => elements.get(id) || null,
       querySelectorAll: () => [],
       addEventListener() {},
     },
-    testRequest: async (_url: string, options: { body: ModelSelection }) => {
+    testRequest: async (url: string, options?: { body: ModelSelection }) => {
+      if (!options?.body) return control.fetch(url);
       const patch = JSON.parse(JSON.stringify(options.body)) as ModelSelection;
       calls.push(patch);
       return control.respond(patch);
@@ -103,8 +106,7 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
     apiFetch = testRequest;
     showToast = testToast;
     renderSessionHeader = renderModelControls;
-    loadSessionModelCatalog = async () => {};
-    loadModelCatalog = async () => {};
+    ${options.liveLoaders ? "" : "loadSessionModelCatalog = async () => {}; loadModelCatalog = async () => {};"}
     setupEventListeners();
   `, context);
   const picker = vm.runInContext(`({
@@ -114,14 +116,28 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
       state.activePeerId = host;
       renderModelControls();
     },
-    catalog(catalog) { state.modelCatalog = catalog; renderModelControls(); },
+    catalog(catalog) { state.modelCatalog = catalog; modelCatalogHost = state.activePeerId || ""; renderModelControls(); },
     render: renderModelControls,
+    loadAccount: loadModelCatalog,
+    loadSession(force) { return loadSessionModelCatalog(state.activeSessionId, force); },
+    event: handleLiveWsMessage,
+    async settled() {
+      while (modelCatalogRequest || sessionModelCatalogLoading) {
+        await Promise.all([modelCatalogRequest?.promise, sessionModelCatalogLoading?.promise]);
+      }
+    },
+    activeCatalog: activeModelCatalog,
     selection() { return state.activeSession; },
     description() { return describeModelSelection(state.activeSession); }
   })`, context) as {
     select: (session: Session, id?: string, host?: string | null) => void;
     catalog: (catalog: ModelCatalog) => void;
     render: () => void;
+    loadAccount: (force?: boolean) => Promise<void>;
+    loadSession: (force?: boolean) => Promise<void>;
+    event: (event: Record<string, unknown>) => void;
+    settled: () => Promise<void>;
+    activeCatalog: () => ModelCatalog;
     selection: () => Session;
     description: () => string;
   };
@@ -308,5 +324,90 @@ describe("mobile Copilot Fusion controls", () => {
     assert.match(select, /Older Model/);
     assert.match(select, /<optgroup label="Disabled models">.*Blocked Model/);
     assert.equal(ui.el("sessionModelSelect").value, "manual-model");
+  });
+
+  it("refreshes rendered models and all options when an offering is changed, not just its fixture", async () => {
+    const ui = harness({ model: "auto", autoTier: "balance" }, catalog, { liveLoaders: true });
+    const changed = normalizeDesktopCatalog({
+      models: [
+        { id: "auto", name: "Auto" },
+        { id: "new-provider-next", name: "New offering", supportedReasoningEfforts: ["low", "future-effort"],
+          supportedContextTiers: ["default", "extended-next"] },
+        { id: "blocked-next", name: "Disabled offering", policy: { state: "disabled", terms: "Policy changed." } },
+      ],
+      auto_tiers: { defaultTier: "fusion-next", tiers: [
+        { id: "fusion-next", type: "fusion", displayName: "New effort level" },
+        { id: "hidden-next", type: "fusion", displayName: "Hidden", status: { pickerVisible: false } },
+      ] },
+    });
+    const served = { ...changed, picker: buildModelPicker(changed) };
+    ui.control.fetch = async () => served;
+    ui.event({ type: "models_updated" });
+    await ui.settled();
+    const models = ui.el("sessionModelSelect").innerHTML;
+    assert.match(models, /New offering/);
+    assert.match(models, /value="blocked-next" disabled title="Policy changed\."/);
+    assert.doesNotMatch(models, /manual-model|mai-code-2-flash|older-model/);
+    assert.match(ui.el("sessionAutoTierSelect").innerHTML, /New effort level/);
+    assert.doesNotMatch(ui.el("sessionAutoTierSelect").innerHTML, /hidden-next|hydrafusion/);
+    assert.match(ui.el("sessionAutoTierSelect").innerHTML, /value="balance" disabled.*not offered/);
+    ui.select({ model: "new-provider-next", reasoningEffort: "future-effort", contextTier: "extended-next" });
+    assert.match(ui.el("sessionEffortSelect").innerHTML, /future-effort/);
+    assert.match(ui.el("sessionContextTierSelect").innerHTML, /extended-next/);
+    assert.equal(ui.el("sessionContextTierSelect").value, "extended-next");
+  });
+
+  it("doesn't lose a change notification while a session catalog request is in flight", async () => {
+    const ui = harness(manual, catalog, { liveLoaders: true });
+    let finishOld: (result: ModelCatalog) => void = () => assert.fail("request not started");
+    const changed = { ...catalog, models: [...catalog.models, { id: "just-added", name: "Just added", enabled: true, efforts: [] }] };
+    let sessionReads = 0;
+    ui.control.fetch = (url) => {
+      if (url.includes("/sessions/") && ++sessionReads === 1) return new Promise((resolve) => { finishOld = resolve; });
+      return Promise.resolve(changed);
+    };
+    const pending = ui.loadSession(true);
+    ui.event({ type: "models_updated", sessionId: "session-one" });
+    finishOld(catalog);
+    await pending;
+    await ui.settled();
+    assert.equal(sessionReads, 2, "notification forces another read instead of using the old response");
+    assert.match(ui.el("sessionModelSelect").innerHTML, /just-added/);
+  });
+
+  it("never applies an older desktop's response to a newly selected desktop", async () => {
+    const ui = harness(manual, catalog, { liveLoaders: true });
+    let finishOld: (result: ModelCatalog) => void = () => assert.fail("request not started");
+    ui.control.fetch = () => new Promise((resolve) => { finishOld = resolve; });
+    const old = ui.loadAccount(true);
+    ui.select(manual, "session-one", "other-desktop");
+    const other = { ...catalog, models: [{ id: "other-only", name: "Other", enabled: true, efforts: [] }] };
+    ui.control.fetch = async () => other;
+    await ui.loadAccount(true);
+    finishOld(catalog);
+    await old;
+    assert.deepEqual(ui.activeCatalog().models.map((m) => m.id), ["other-only"]);
+  });
+
+  it("keeps the previous session catalog visibly stale if a refresh fails", async () => {
+    const ui = harness(manual, catalog, { liveLoaders: true });
+    await ui.loadSession(true);
+    ui.control.fetch = async () => { throw new Error("Desktop disconnected"); };
+    await ui.loadSession(true);
+    assert.match(ui.el("sessionModelSelect").innerHTML, /manual-model/);
+    assert.equal(ui.el("sessionModelCatalogStatus").textContent, "Cached options");
+    assert.equal(ui.el("sessionModelCatalogStatus").title, "Desktop disconnected");
+  });
+
+  it("forces fresh capability checks when any option control gains focus", async () => {
+    const ui = harness(manual, catalog, { liveLoaders: true });
+    const reads: string[] = [];
+    ui.control.fetch = async (url) => { reads.push(url); return catalog; };
+    for (const id of ["sessionModelSelect", "sessionFusionToggle", "sessionAutoTierSelect", "sessionEffortSelect", "sessionContextTierSelect"]) {
+      await ui.el(id).dispatch("focus");
+      await ui.settled();
+    }
+    assert.equal(reads.length, 10);
+    assert.ok(reads.every((url) => url.endsWith("?refresh=1")));
   });
 });

@@ -35,8 +35,8 @@ const PUBLIC_DIR = fs.existsSync(path.join(__dirname, "public"))
   ? path.join(__dirname, "public")
   : path.join(PROJECT_ROOT, "src", "public");
 const RELEASES_DIR = path.join(PROJECT_ROOT, "releases");
-const MODEL_CATALOG_TTL_MS = 10 * 60 * 1000;
-const SESSION_MODEL_CATALOG_TTL_MS = 60 * 1000;
+const MODEL_CATALOG_TTL_MS = 30 * 1000;
+const SESSION_MODEL_CATALOG_TTL_MS = 30 * 1000;
 const MODEL_INTENT_TTL_MS = 2 * 60 * 60 * 1000;
 const MODEL_CATALOG_CACHE_PATH = path.join(os.homedir(), ".copilot", "remote-agent-cache", "model-catalog.json");
 // Set on a client socket once it carries an HTTP request or WebSocket upgrade.
@@ -132,6 +132,7 @@ export class RemoteAgentServer {
   private modelCatalog: ModelCatalog | null = null;
   private modelCatalogStale = false;
   private modelCatalogRequest: Promise<ModelCatalog> | null = null;
+  private modelCatalogRevision = 0;
   private sessionModelCatalogs = new Map<string, { catalog: ModelCatalog; expiresAt: number }>();
   /**
    * Model choices made while a change was still waiting for the session's turn to end. The newest choice
@@ -747,7 +748,7 @@ export class RemoteAgentServer {
   }
 
   /**
-   * The account's model catalog, asked from the desktop app (`list_models`) and cached for a few minutes.
+   * The account's model catalog, asked from the desktop app (`list_models`) and cached briefly.
    * When the app can't be reached, the last good copy on disk and then the app's own cached list are used.
    */
   private async getModelCatalog(forceRefresh = false): Promise<ModelCatalog> {
@@ -758,24 +759,21 @@ export class RemoteAgentServer {
       Date.now() - Date.parse(cached.fetchedAt) < MODEL_CATALOG_TTL_MS;
     if (cached && fresh && !forceRefresh) return cached;
     if (this.modelCatalogRequest) return this.modelCatalogRequest;
+    const revision = this.modelCatalogRevision;
     this.modelCatalogRequest = (async () => {
       if (this.bridge.isConnected()) {
         try {
           const raw = await this.bridge.listModels();
-          const catalog = normalizeDesktopCatalog(raw, "desktop");
-          if (catalog.models.length > 0) {
-            this.modelCatalog = catalog;
-            this.modelCatalogStale = false;
-            this.saveModelCatalog(raw);
-            return catalog;
-          }
+          if (revision !== this.modelCatalogRevision && this.modelCatalog) return this.modelCatalog;
+          if (!Array.isArray(raw.models)) throw new Error("The desktop returned no model catalog.");
+          this.onCatalogPushed({ ...raw, type: "models_list" });
+          if (this.modelCatalog) return this.modelCatalog;
         } catch (err) {
           logEvent("warn", "model catalog request failed", describeError(err));
         }
       }
       const fallback = this.modelCatalog ?? this.loadSavedModelCatalog() ?? this.appStateModelCatalog();
-      this.modelCatalog = fallback;
-      return fallback;
+      return { ...fallback, source: fallback.source === "desktop" ? "cache" : fallback.source, stale: true };
     })().finally(() => {
       this.modelCatalogRequest = null;
     });
@@ -826,18 +824,33 @@ export class RemoteAgentServer {
   private async getSessionModelCatalog(
     sessionId: string,
     forceRefresh = false,
-    refreshAccount = forceRefresh
+    refreshAccount = forceRefresh,
+    retryOnCatalogChange = true
   ): Promise<ModelCatalog> {
     const account = await this.getModelCatalog(refreshAccount);
     const cached = this.sessionModelCatalogs.get(sessionId);
+    if (!this.bridge.isConnected()) {
+      return cached ? { ...cached.catalog, source: "cache", stale: true } : { ...account, autoTiers: [], sessionId, stale: true };
+    }
     if (cached && !forceRefresh && Date.now() < cached.expiresAt) return cached.catalog;
-    if (!this.bridge.isConnected()) return { ...account, autoTiers: [], sessionId };
+    const revision = this.modelCatalogRevision;
     try {
       const raw = await this.bridge.listSessionModels(sessionId);
-      return this.cacheSessionModelCatalog(sessionId, applySessionModels(account, raw, sessionId), SESSION_MODEL_CATALOG_TTL_MS);
+      const pushed = this.sessionModelCatalogs.get(sessionId);
+      if (pushed && pushed !== cached) return pushed.catalog;
+      if (revision !== this.modelCatalogRevision && retryOnCatalogChange) {
+        return this.getSessionModelCatalog(sessionId, true, false, false);
+      }
+      if (!Array.isArray(raw.models)) throw new Error("The desktop returned no session model catalog.");
+      const latestAccount = revision === this.modelCatalogRevision ? account : (this.modelCatalog ?? account);
+      return this.cacheSessionModelCatalog(
+        sessionId, applySessionModels(latestAccount, raw, sessionId), SESSION_MODEL_CATALOG_TTL_MS
+      );
     } catch (err) {
+      const pushed = this.sessionModelCatalogs.get(sessionId);
+      if (pushed && pushed !== cached) return pushed.catalog;
       const message = err instanceof Error ? err.message : String(err);
-      const catalog: ModelCatalog = { ...account, autoTiers: [], sessionId };
+      const catalog: ModelCatalog = { ...account, autoTiers: [], sessionId, stale: true };
       // The app's wording for a session whose runtime isn't loaded right now.
       if (/after the cloud session is connected/i.test(message) && account.autoTiers.length > 0) {
         catalog.autoTiers = account.autoTiers;
@@ -855,7 +868,7 @@ export class RemoteAgentServer {
    * (an unconfirmed model change); other load failures leave plain Auto only.
    */
   private async getVerifiedSessionModelCatalog(sessionId: string): Promise<ModelCatalog> {
-    let catalog = await this.getSessionModelCatalog(sessionId, true, false);
+    let catalog = await this.getSessionModelCatalog(sessionId, true);
     if (!catalog.autoTiersUnverified) return catalog;
     // Bounded well inside the phone's request timeout.
     const deadline = Date.now() + 25_000;
@@ -890,26 +903,27 @@ export class RemoteAgentServer {
    * replaces the cached copy, and phones are told to reload their pickers when anything differs.
    */
   private onCatalogPushed(raw: Record<string, unknown>): void {
+    if (!Array.isArray(raw.models)) return;
     const signature = (c: ModelCatalog | null | undefined) =>
       c ? JSON.stringify([c.models, c.autoTiers, c.defaultAutoTier]) : "";
     const notify = (sessionId?: string) =>
       this.broadcast({ type: "models_updated", sessionId, timestamp: new Date().toISOString() });
     if (raw.type === "models_list") {
       const catalog = normalizeDesktopCatalog(raw, "desktop");
-      if (catalog.models.length === 0) return;
       const changed = signature(this.modelCatalog) !== signature(catalog);
       this.modelCatalog = catalog;
       this.modelCatalogStale = false;
       if (!changed) return;
+      this.modelCatalogRevision += 1;
       this.saveModelCatalog(raw);
       this.sessionModelCatalogs.clear();
       notify();
       return;
     }
     const sessionId = typeof raw.session_id === "string" ? raw.session_id : "";
-    if (!sessionId || !this.modelCatalog) return;
+    if (!sessionId) return;
     const previous = this.sessionModelCatalogs.get(sessionId)?.catalog;
-    const catalog = applySessionModels(this.modelCatalog, raw, sessionId);
+    const catalog = applySessionModels(this.modelCatalog ?? this.appStateModelCatalog(), raw, sessionId);
     this.cacheSessionModelCatalog(sessionId, catalog, SESSION_MODEL_CATALOG_TTL_MS);
     if (signature(previous) !== signature(catalog)) notify(sessionId);
   }
@@ -968,7 +982,7 @@ export class RemoteAgentServer {
     const selection: ModelSelection = {
       model,
       reasoningEffort: fromRow ? row?.reasoningEffort : recorded.reasoningEffort,
-      contextTier: (fromRow ? row?.contextTier : recorded.contextTier) === "long_context" ? "long_context" : "default",
+      contextTier: (fromRow ? row?.contextTier : recorded.contextTier) || "default",
     };
     if (model === "auto") {
       selection.reasoningEffort = undefined;
@@ -1004,7 +1018,7 @@ export class RemoteAgentServer {
     // data.db changes when a change is queued and the event log when the runtime applies it; if either
     // says long context (or Auto), treat it as on.
     const runtime = this.store.getRecordedModelState(sessionId);
-    const longContextOn = applied.contextTier === "long_context" || runtime.contextTier === "long_context";
+    const longContextOn = [applied.contextTier, runtime.contextTier].some((tier) => tier && tier !== "default");
     const onAuto = applied.model === "auto" || runtime.model === "auto";
     const notes: string[] = [];
     const runtimeAgrees =
@@ -1032,7 +1046,7 @@ export class RemoteAgentServer {
       }
       firstStep = { ...reset.selection, contextTier: "default" };
       notes.push("Long context was turned off first, since Auto doesn't use it.");
-    } else if (sel.model !== "auto" && onAuto && sel.contextTier === "long_context") {
+    } else if (sel.model !== "auto" && onAuto && sel.contextTier && sel.contextTier !== "default") {
       firstStep = { ...sel, contextTier: "default" };
     }
     if (firstStep) {
@@ -1060,8 +1074,12 @@ export class RemoteAgentServer {
     if (this.bridge.getQueuedSelection(sessionId) || this.isSessionBusy(sessionId)) return;
     this.modelIntents.delete(sessionId);
     void (async () => {
-      const catalog = await this.getSessionModelCatalog(sessionId);
-      return this.applyModelSelection(sessionId, intent, catalog);
+      const catalog = intent.model === "auto"
+        ? await this.getVerifiedSessionModelCatalog(sessionId)
+        : await this.getSessionModelCatalog(sessionId, true);
+      const resolved = resolveModelSelection(catalog, this.appliedModelSelection(sessionId) ?? {}, intent);
+      if (!resolved.ok) throw new ModelChangeRefused(resolved.error);
+      return this.applyModelSelection(sessionId, resolved.selection, catalog);
     })()
       .then((outcome) =>
         logEvent("info", "pending model change applied", { sessionId, model: intent.model, queued: outcome.queued })
@@ -2066,7 +2084,7 @@ export class RemoteAgentServer {
             catalog =
               (patch.model || before.model) === "auto"
                 ? await this.getVerifiedSessionModelCatalog(sessionId)
-                : await this.getSessionModelCatalog(sessionId);
+                : await this.getSessionModelCatalog(sessionId, true);
           } catch (err) {
             this.sendJson(res, ...describeModelSwitchError(sessionId, patch.model || "auto", err));
             return;

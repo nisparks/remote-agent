@@ -505,6 +505,10 @@ function reconnectNow(reason) {
 function sendHeartbeat(timeoutMs = 10_000) {
   const ws = state.ws;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (document.visibilityState !== "hidden") {
+    void loadModelCatalog();
+    void loadSessionModelCatalog(state.activeSessionId);
+  }
   try {
     ws.send(JSON.stringify({ type: "ping" }));
   } catch {
@@ -539,6 +543,8 @@ function refreshAfterReconnect() {
   refreshAfterReconnectTimer = setTimeout(() => {
     refreshAfterReconnectTimer = null;
     loadHostStatus();
+    void loadModelCatalog(true);
+    void loadSessionModelCatalog(state.activeSessionId, true);
     loadSessionsList(!state.activeSessionId);
     if (state.activeSessionId) {
       loadSessionDetail(state.activeSessionId, state.stickToBottom);
@@ -695,10 +701,10 @@ function handleLiveWsMessage(msg) {
   } else if (msg.type === "models_updated") {
     // The desktop's offering changed (models, levels, or policy): redraw from the server's fresh copy.
     modelCatalogLoadedAt = 0;
-    void loadModelCatalog();
+    void loadModelCatalog(true);
     if (state.activeSessionId && (!msg.sessionId || msg.sessionId === state.activeSessionId)) {
       if (sessionModelCatalog) sessionModelCatalog.loadedAt = 0;
-      void loadSessionModelCatalog(state.activeSessionId);
+      void loadSessionModelCatalog(state.activeSessionId, true);
     }
   } else if (msg.type === "wan_status") {
     if (state.hostStatus && msg.wan) {
@@ -1208,21 +1214,26 @@ function updateHostBanner() {
 }
 
 // --- Model picker: the desktop app's live models, Copilot Fusion levels, efforts, and context windows ---
-// The server sends each catalog with the desktop picker's own layout (`picker`), so both list the same.
+// The server groups the live catalog; availability and supported options remain catalog-driven.
 const EFFORT_LABELS = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max" };
 let modelCatalogLoadedAt = 0;
 let modelCatalogHost = null;
+let modelCatalogRequest = null;
+let modelCatalogError = "";
+const MODEL_CATALOG_REFRESH_MS = 30_000;
 // The open session's own list: which models and Auto levels it accepts (sessions can use other accounts).
 let sessionModelCatalog = null;
 const catalogSignature = (c) =>
-  JSON.stringify([c?.models || [], c?.autoTiers || [], c?.defaultAutoTier || "", c?.picker || null]);
+  JSON.stringify([c?.models || [], c?.autoTiers || [], c?.defaultAutoTier || "", c?.picker || null, c?.stale]);
 const rememberedModelSelections = new Map();
 const modelConfigRequests = new Set();
 const modelControlKey = () => JSON.stringify([state.activePeerId || "", state.activeSessionId]);
 
 function offersCopilotFusion(catalog = activeModelCatalog()) {
   // Standard still has type "auto"; the whole routing family is branded Copilot Fusion.
-  return (catalog?.autoTiers || []).some((t) => t.kind === "fusion" && t.visible);
+  return catalog?.picker
+    ? catalog.picker.autoLabel === "Copilot Fusion"
+    : (catalog?.autoTiers || []).some((t) => (t.fusionTier || t.kind === "fusion") && t.visible);
 }
 
 function rememberModelSelection(selection) {
@@ -1249,7 +1260,7 @@ function fusionSelection() {
   const preferred = listed ? catalog.picker.defaultAutoTier : catalog?.defaultAutoTier;
   const tier =
     tiers.find((t) => t.id === remembered && t.enabled) ||
-    tiers.find((t) => t.id === preferred && t.enabled && (listed || t.visible)) ||
+    tiers.find((t) => t.id === preferred && t.enabled && (listed ? listed.includes(t.id) : t.visible)) ||
     tiers.find((t) => t.enabled && (listed ? listed.includes(t.id) : t.visible));
   return tier ? { model: "auto", autoTier: tier.id } : { model: "auto" };
 }
@@ -1266,61 +1277,117 @@ function manualFallbackSelection() {
 
 async function loadModelCatalog(force = false) {
   const host = state.activePeerId || "";
-  if (host !== modelCatalogHost) force = true; // Another desktop can have a different account and catalog.
-  if (!force && state.modelCatalog && Date.now() - modelCatalogLoadedAt < 5 * 60_000) return;
-  const before = catalogSignature(activeModelCatalog());
-  try {
-    state.modelCatalog = await apiFetch(`/api/models${force ? "?refresh=1" : ""}`);
-    modelCatalogLoadedAt = Date.now();
-    modelCatalogHost = host;
-  } catch {
-    // Older desktops (and failed requests) fall back to the plain model list in the host status.
-    const plain = state.hostStatus?.availableModels || [];
-    if (plain.length > 0 && (!state.modelCatalog || state.modelCatalog.source === "status" || host !== modelCatalogHost)) {
-      state.modelCatalog = {
-        models: plain.map((m) => ({ id: m.id, name: m.name, enabled: true, efforts: [] })),
-        autoTiers: [],
-        defaultAutoTier: "balance",
-        source: "status",
-      };
-      modelCatalogHost = host;
-    }
+  if (modelCatalogRequest?.host === host) {
+    if (force) modelCatalogRequest.refreshAgain = true;
+    return modelCatalogRequest.promise;
   }
-  // Rebuilding the selects while a native picker is opening can glitch it, so only redraw on change.
-  if (catalogSignature(activeModelCatalog()) !== before) renderModelControls();
+  if (host !== modelCatalogHost) force = true; // Another desktop can have a different account and catalog.
+  if (!force && state.modelCatalog && Date.now() - modelCatalogLoadedAt < MODEL_CATALOG_REFRESH_MS) return;
+  const request = { host, refreshAgain: force, promise: null };
+  modelCatalogRequest = request;
+  request.promise = (async () => {
+    do {
+      const refresh = request.refreshAgain;
+      request.refreshAgain = false;
+      const before = catalogSignature(activeModelCatalog());
+      try {
+        const catalog = await apiFetch(`/api/models${refresh ? "?refresh=1" : ""}`);
+        if (modelCatalogRequest !== request || host !== (state.activePeerId || "")) return;
+        if (request.refreshAgain) continue; // An update arrived while this response was in flight.
+        if (!Array.isArray(catalog?.models)) throw new Error("No model catalog was returned.");
+        state.modelCatalog = catalog;
+        modelCatalogLoadedAt = Date.now();
+        modelCatalogHost = host;
+        modelCatalogError = "";
+      } catch (err) {
+        if (modelCatalogRequest !== request || host !== (state.activePeerId || "")) return;
+        if (request.refreshAgain) continue;
+        modelCatalogError = err.message;
+        console.warn("Couldn't refresh model options:", err.message);
+        if (state.modelCatalog && modelCatalogHost === host) state.modelCatalog = { ...state.modelCatalog, stale: true };
+        modelCatalogLoadedAt = Date.now();
+      }
+      if (catalogSignature(activeModelCatalog()) !== before) renderModelControls();
+    } while (request.refreshAgain && modelCatalogRequest === request && host === (state.activePeerId || ""));
+  })().finally(() => {
+    if (modelCatalogRequest === request) modelCatalogRequest = null;
+    renderModelCatalogStatus();
+  });
+  renderModelCatalogStatus();
+  return request.promise;
 }
 
 let sessionModelCatalogLoading = null;
 async function loadSessionModelCatalog(sessionId, force = false) {
   if (!sessionId) return;
   const host = state.activePeerId || "";
-  const cached = sessionModelCatalog;
-  const fresh = cached && cached.sessionId === sessionId && cached.host === host && Date.now() - cached.loadedAt < 60_000;
-  if (!force && (fresh || sessionModelCatalogLoading === sessionId)) return;
-  sessionModelCatalogLoading = sessionId;
-  const before = catalogSignature(activeModelCatalog());
-  let catalog = null;
-  try {
-    const reply = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/models${force ? "?refresh=1" : ""}`);
-    if (Array.isArray(reply?.models)) catalog = reply;
-  } catch {
-    // Older desktops have no per-session list; the account catalog stands in (cached as a miss).
-  } finally {
-    if (sessionModelCatalogLoading === sessionId) sessionModelCatalogLoading = null;
+  if (sessionModelCatalogLoading?.sessionId === sessionId && sessionModelCatalogLoading.host === host) {
+    if (force) sessionModelCatalogLoading.refreshAgain = true;
+    return sessionModelCatalogLoading.promise;
   }
-  sessionModelCatalog = { sessionId, host, catalog, loadedAt: Date.now() };
-  if (state.activeSessionId === sessionId && catalogSignature(activeModelCatalog()) !== before) renderModelControls();
+  const cached = sessionModelCatalog;
+  const fresh = cached && cached.sessionId === sessionId && cached.host === host &&
+    Date.now() - cached.loadedAt < MODEL_CATALOG_REFRESH_MS;
+  if (!force && fresh) return;
+  const request = { sessionId, host, refreshAgain: force, promise: null };
+  sessionModelCatalogLoading = request;
+  const isCurrent = () => sessionModelCatalogLoading === request && state.activeSessionId === sessionId &&
+    host === (state.activePeerId || "");
+  request.promise = (async () => {
+    do {
+      const refresh = request.refreshAgain;
+      request.refreshAgain = false;
+      const before = catalogSignature(activeModelCatalog());
+      try {
+        const catalog = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/models${refresh ? "?refresh=1" : ""}`);
+        if (!isCurrent()) return;
+        if (request.refreshAgain) continue;
+        if (!Array.isArray(catalog?.models)) throw new Error("No session model catalog was returned.");
+        sessionModelCatalog = { sessionId, host, catalog, loadedAt: Date.now() };
+      } catch (err) {
+        if (!isCurrent()) return;
+        if (request.refreshAgain) continue;
+        console.warn("Couldn't refresh session model options:", err.message);
+        const previous = sessionModelCatalog;
+        const catalog = previous?.sessionId === sessionId && previous.host === host ? previous.catalog : null;
+        sessionModelCatalog = { sessionId, host, catalog: catalog ? { ...catalog, stale: true } : null,
+          error: err.message, loadedAt: Date.now() };
+      }
+      if (catalogSignature(activeModelCatalog()) !== before) renderModelControls();
+    } while (request.refreshAgain && isCurrent());
+  })().finally(() => {
+    if (sessionModelCatalogLoading === request) sessionModelCatalogLoading = null;
+    renderModelCatalogStatus();
+  });
+  renderModelCatalogStatus();
+  return request.promise;
 }
 
 /** The catalog for the open session: its own list once loaded, else the account's. */
 function activeModelCatalog() {
   const sc = sessionModelCatalog;
   if (sc?.catalog && sc.sessionId === state.activeSessionId && sc.host === (state.activePeerId || "")) return sc.catalog;
-  return state.modelCatalog;
+  return modelCatalogHost === (state.activePeerId || "") ? state.modelCatalog : null;
 }
 
 function catalogModel(id) {
-  return (activeModelCatalog()?.models || []).find((m) => m.id === id) || state.modelCatalog?.models?.find((m) => m.id === id) || null;
+  return (activeModelCatalog()?.models || []).find((m) => m.id === id) || null;
+}
+
+function renderModelCatalogStatus() {
+  const el = document.getElementById("sessionModelCatalogStatus");
+  if (!el) return;
+  const host = state.activePeerId || "";
+  const catalog = activeModelCatalog();
+  const sessionError = sessionModelCatalog?.sessionId === state.activeSessionId && sessionModelCatalog.host === host
+    ? sessionModelCatalog.error : "";
+  const loading = modelCatalogRequest?.host === host ||
+    (sessionModelCatalogLoading?.sessionId === state.activeSessionId && sessionModelCatalogLoading?.host === host);
+  const stale = catalog?.stale || sessionError || (modelCatalogHost === host && modelCatalogError);
+  el.textContent = loading ? "Refreshing options..." : !catalog ? "Options unavailable" : stale ? "Cached options" : "";
+  el.title = sessionError || (modelCatalogHost === host && modelCatalogError) ||
+    (stale ? "The desktop hasn't confirmed these options. They'll refresh on reconnect." : "");
+  el.style.display = el.textContent ? "" : "none";
 }
 
 function defaultEffortFor(model) {
@@ -1372,6 +1439,7 @@ function setModelControlsBusy(busy) {
 function renderModelControls() {
   const modelSel = document.getElementById("sessionModelSelect");
   if (!modelSel) return;
+  renderModelCatalogStatus();
   const s = state.activeSession;
   const catalog = activeModelCatalog();
   const models = catalog?.models || [];
@@ -1420,7 +1488,7 @@ function renderModelControls() {
     // Keep the session's model visible even when it isn't listed (not offered, or listed only as a level).
     const known = byId.get(currentModel);
     const label = known ? (currentModel === "auto" ? autoLabel : known.name) : currentModel;
-    html = `<option value="${escapeHtml(currentModel)}">${escapeHtml(label)}${known || !models.length ? "" : " (not offered)"}</option>${html}`;
+    html = `<option value="${escapeHtml(currentModel)}" disabled>${escapeHtml(label)}${known || !catalog ? "" : " (not offered)"}</option>${html}`;
   }
   modelSel.innerHTML = html || `<option value="auto">Auto</option>`;
   modelSel.value = currentModel;
@@ -1462,7 +1530,7 @@ function renderModelControls() {
         // The session's level isn't recorded anywhere we can read; don't imply one.
         options = `<option value="" disabled>Level?</option>${options}`;
       } else if (!shown.some((t) => t.id === currentTier)) {
-        options = `<option value="${escapeHtml(currentTier)}">${escapeHtml(currentTier)}</option>${options}`;
+        options = `<option value="${escapeHtml(currentTier)}" disabled>${escapeHtml(currentTier)} (not offered)</option>${options}`;
       }
       tierSel.innerHTML = options;
       tierSel.value = currentTier;
@@ -1504,7 +1572,7 @@ function renderModelControls() {
     const tiers = isAuto ? [] : contextTierOptions(model);
     if (tiers.length > 0) {
       ctxSel.innerHTML = tiers.map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.text)}</option>`).join("");
-      ctxSel.value = sel.contextTier === "long_context" && tiers.some((t) => t.id === "long_context") ? "long_context" : "default";
+      ctxSel.value = tiers.some((t) => t.id === sel.contextTier) ? sel.contextTier : "default";
       ctxSel.style.display = "";
     } else {
       ctxSel.style.display = "none";
@@ -4638,10 +4706,10 @@ function setupEventListeners() {
     updateSessionConfig({ mode: e.target.value });
   });
 
-  for (const id of ["sessionModelSelect", "sessionFusionToggle", "sessionAutoTierSelect"]) {
+  for (const id of ["sessionModelSelect", "sessionFusionToggle", "sessionAutoTierSelect", "sessionEffortSelect", "sessionContextTierSelect"]) {
     document.getElementById(id)?.addEventListener("focus", () => {
-      void loadModelCatalog();
-      void loadSessionModelCatalog(state.activeSessionId);
+      void loadModelCatalog(true);
+      void loadSessionModelCatalog(state.activeSessionId, true);
     });
   }
 

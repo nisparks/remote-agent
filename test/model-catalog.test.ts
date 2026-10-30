@@ -262,6 +262,16 @@ describe("model catalog", () => {
     assert.match(disabledTier.error, /isn't available right now/);
   });
 
+  it("rejects confirmed-empty and stale catalogs rather than bypassing validation", () => {
+    const empty = normalizeDesktopCatalog({ models: [] });
+    for (const model of ["auto", "withdrawn-model"]) {
+      assert.equal(resolveModelSelection(empty, {}, { model }).ok, false);
+    }
+    const stale = resolveModelSelection({ ...catalog, stale: true }, {}, { model: "claude-opus-5.5" });
+    assert.ok(!stale.ok);
+    assert.match(stale.error, /couldn't confirm/);
+  });
+
   it("passes selections through when no catalog is available", () => {
     const result = resolveModelSelection(null, { reasoningEffort: "max" }, { model: "some-new-model" });
     assert.ok(result.ok);
@@ -317,7 +327,7 @@ const liveReply = {
   auto_tiers: desktopReply.auto_tiers,
 };
 
-describe("desktop model picker parity", () => {
+describe("model picker catalog coverage", () => {
   const live = normalizeDesktopCatalog(liveReply);
   const prefs = {
     recentModels: ["claude-opus-5.5", "mai-code-2-flash", "gemini-4-argon", "gpt-6.1-sol"],
@@ -326,33 +336,9 @@ describe("desktop model picker parity", () => {
     experiments: ["dynamic_auto_tiers"],
   };
 
-  it("lists the same featured and More models, in the same order, as the desktop picker", () => {
+  it("includes every offered model once without a model-specific allowlist", () => {
     const picker = buildModelPicker(live, { prefs });
-    assert.deepEqual(picker.featured, [
-      "claude-opus-5.5",
-      "claude-sonnet-5.5",
-      "gpt-6.1-sol",
-      "gpt-6-astra",
-      "gpt-5.6-sol",
-      "gpt-5.6-sol-fast",
-      "gpt-6.1-terra",
-      "mai-code-2-flash",
-      "gemini-4-argon",
-      "gemini-3.8-flash",
-      "grok-4.7",
-    ]);
-    assert.deepEqual(picker.more, [
-      "claude-haiku-5.5",
-      "claude-haiku-4.5",
-      "claude-sonnet-5",
-      "gpt-6-luna",
-      "gpt-5.6-luna",
-      "gpt-6-sol",
-      "gpt-5.6-terra",
-      "gpt-5.3-codex",
-      "mai-code-1.1-flash",
-      "grok-4.6",
-    ]);
+    assert.deepEqual([...picker.featured, ...picker.more].sort(), LIVE_MODELS.map(([id]) => id).sort());
     assert.deepEqual(picker.disabled, [{ id: "gpt-9-preview", reason: "Ask an admin." }]);
     assert.deepEqual(picker.recent, ["claude-opus-5.5", "mai-code-2-flash", "gemini-4-argon"]);
     assert.equal(live.models.find((m) => m.id === "gpt-5.6-sol-fast")!.name, "GPT-5.6 Sol Fast");
@@ -411,5 +397,71 @@ describe("desktop model picker parity", () => {
     const remembered = resolveModelSelection(live, {}, { model: "gpt-6-sol" }, { effortByModel: { "gpt-6-sol": "xhigh" } });
     assert.ok(remembered.ok);
     assert.equal(remembered.selection.reasoningEffort, "xhigh");
+  });
+
+  it("honors revised capabilities even for models that used to have fixed overrides", () => {
+    for (const id of ["claude-opus-4.7", "kimi-k3", "new-vendor-next"]) {
+      const offered = normalizeDesktopCatalog({ models: [{
+        id, name: "Updated model", supportedReasoningEfforts: ["low", "future-effort"],
+        defaultReasoningEffort: "future-effort", supportedContextTiers: ["default", "extended-next"],
+      }] });
+      const model = offered.models[0];
+      assert.deepEqual(model.efforts, ["low", "future-effort"]);
+      assert.equal(model.defaultEffort, "future-effort");
+      assert.deepEqual(model.contextTiers?.map((t) => t.id), ["default", "extended-next"]);
+      const selection = resolveModelSelection(offered, {}, { model: id, contextTier: "extended-next" });
+      assert.ok(selection.ok);
+      assert.equal(selection.selection.contextTier, "extended-next");
+      assert.equal(selection.selection.reasoningEffort, "future-effort");
+      assert.equal(resolveModelSelection(offered, {}, { model: id, contextTier: "invented" }).ok, false);
+    }
+  });
+
+  it("prefers session-published capabilities and policy over account-wide cached details", () => {
+    const session = applySessionModels(live, { models: [{
+      id: "claude-opus-5.5", name: "Session offering", supportedReasoningEfforts: [],
+      supportedContextTiers: [], modelPickerCategory: "lightweight",
+    }, {
+      id: "gpt-9-preview", name: "Session-enabled model", policy: { state: "enabled" },
+      supportedReasoningEfforts: ["future-effort"],
+    }] });
+    assert.deepEqual(session.models[0].efforts, []);
+    assert.deepEqual(session.models[0].contextTiers, []);
+    assert.equal(session.models[0].name, "Session offering");
+    assert.equal(session.models[0].category, "lightweight");
+    assert.equal(session.models[1].enabled, true);
+    assert.equal(session.models[1].policyTerms, undefined);
+    const abbreviated = applySessionModels(live, { models: [{ id: "gpt-9-preview" }] });
+    assert.equal(abbreviated.models[0].enabled, false, "omitted policy inherits the account's restriction");
+    assert.equal(abbreviated.models[0].policyTerms, "Ask an admin.");
+  });
+
+  it("inherits omitted session pricing without losing context options, while honoring changed limits", () => {
+    const account = normalizeDesktopCatalog({ models: [{
+      id: "context-model", name: "Context model",
+      capabilities: { limits: { max_context_window_tokens: 1000000, max_output_tokens: 128000 } },
+      billing: { tokenPrices: { contextMax: 200000, longContext: { contextMax: 1000000 } } },
+    }] });
+    const abbreviated = {
+      id: "context-model", name: "Context model", billing: {},
+      capabilities: { limits: { max_context_window_tokens: 1000000, max_output_tokens: 128000 } },
+    };
+    const session = applySessionModels(account, { models: [abbreviated] });
+    assert.deepEqual(session.models[0].contextTiers, account.models[0].contextTiers);
+    const revised = applySessionModels(account, { models: [{
+      ...abbreviated, capabilities: { limits: { max_output_tokens: 256000 } },
+    }] });
+    assert.deepEqual(revised.models[0].contextTiers?.map((t) => t.contextLabel), ["456K", "1.3M"]);
+    const withdrawn = applySessionModels(account, { models: [{ ...abbreviated, billing: { tokenPrices: {} } }] });
+    assert.deepEqual(withdrawn.models[0].contextTiers, [], "explicitly removed prices aren't filled back in");
+  });
+
+  it("lists new visible routing kinds without a fixed tier-name or execution-kind whitelist", () => {
+    const next = normalizeDesktopCatalog({ models: [], auto_tiers: { defaultTier: "new-routing", tiers: [
+      { id: "new-routing", displayName: "New routing", type: "next-generation", status: { pickerVisible: true } },
+      { id: "hidden", type: "next-generation", status: { pickerVisible: false } },
+    ] } });
+    assert.deepEqual(buildModelPicker(next).autoTiers, ["new-routing"]);
+    assert.equal(buildModelPicker(next).defaultAutoTier, "new-routing");
   });
 });

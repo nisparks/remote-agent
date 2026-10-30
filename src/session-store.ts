@@ -242,7 +242,7 @@ export function readRecordedModelState(eventsPath: string): RecordedModelState {
           else found.reasoningEffort = true;
         }
         if (!found.contextTier && "contextTier" in data) {
-          state.contextTier = data.contextTier === "long_context" ? "long_context" : "default";
+          state.contextTier = typeof data.contextTier === "string" && data.contextTier ? data.contextTier : "default";
           found.contextTier = true;
         }
         if (!found.reasoningEffort && "reasoningEffort" in data) {
