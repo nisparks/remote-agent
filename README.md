@@ -178,7 +178,7 @@ If you run GitHub Copilot across multiple machines (for example, a primary Windo
   - If the desktop cannot confirm the catalog, **Cached options** is shown and model changes are refused until capabilities can be refreshed. Retired current selections remain visible as disabled placeholders, not available choices.
   - Switches made from the phone don't update the desktop's recent-models list.
   - The level picker shows **Level?** when the desktop app hasn't recorded the session's level (it doesn't record level-only changes); pick a level to set it.
-  - Changes made while Copilot is mid-turn are held and shown with a dashed outline; they take effect when the turn ends, and the newest choice wins.
+  - Changes made while Copilot is mid-turn are held and shown with a dashed outline and **Applies after this turn**; they take effect when the turn ends (a steer joins the current turn, so it doesn't end it), and the newest choice wins.
   - Turning on Fusion while long context is on first switches the current model back to its standard window, because Copilot refuses routing levels with long context. If the session is busy, both steps run once the turn ends.
   - If the desktop app ever reports that it is "waiting to confirm an earlier model change", that session won't accept changes or messages until the GitHub Copilot app is restarted on the desktop.
 

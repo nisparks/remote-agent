@@ -851,10 +851,14 @@ export class RemoteAgentServer {
       if (pushed && pushed !== cached) return pushed.catalog;
       const message = err instanceof Error ? err.message : String(err);
       const catalog: ModelCatalog = { ...account, autoTiers: [], sessionId, stale: true };
-      // The app's wording for a session whose runtime isn't loaded right now.
-      if (/after the cloud session is connected/i.test(message) && account.autoTiers.length > 0) {
-        catalog.autoTiers = account.autoTiers;
-        catalog.autoTiersUnverified = true;
+      // The app's wording for a session whose runtime isn't loaded right now. That's a known state, not a
+      // failure: the account's fresh catalog applies, and Auto levels are confirmed by loading the session.
+      if (/after the cloud session is connected/i.test(message)) {
+        catalog.stale = account.stale;
+        if (account.autoTiers.length > 0) {
+          catalog.autoTiers = account.autoTiers;
+          catalog.autoTiersUnverified = true;
+        }
       } else {
         logEvent("info", "session model list unavailable", { sessionId, error: message });
       }

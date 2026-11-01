@@ -1384,9 +1384,12 @@ function renderModelCatalogStatus() {
   const loading = modelCatalogRequest?.host === host ||
     (sessionModelCatalogLoading?.sessionId === state.activeSessionId && sessionModelCatalogLoading?.host === host);
   const stale = catalog?.stale || sessionError || (modelCatalogHost === host && modelCatalogError);
-  el.textContent = loading ? "Refreshing options..." : !catalog ? "Options unavailable" : stale ? "Cached options" : "";
+  const pending = Boolean(state.activeSession?.pendingModel);
+  el.textContent = loading ? "Refreshing options..." : !catalog ? "Options unavailable" : stale ? "Cached options"
+    : pending ? "Applies after this turn" : "";
   el.title = sessionError || (modelCatalogHost === host && modelCatalogError) ||
-    (stale ? "The desktop hasn't confirmed these options. They'll refresh on reconnect." : "");
+    (stale ? "The desktop hasn't confirmed these options. They'll refresh on reconnect."
+      : pending ? "Steering joins the current turn; the new model and level take effect once the turn ends." : "");
   el.style.display = el.textContent ? "" : "none";
 }
 
@@ -1504,8 +1507,10 @@ function renderModelControls() {
     fusionToggle.title = pending
       ? "Switches when the current turn ends"
       : isAuto ? "Turn off Copilot Fusion and use a specific model" : "Let Copilot Fusion choose the models";
+    // Sessions that publish no levels still accept plain Copilot Fusion; otherwise a usable level is needed.
+    const tierIds = picker ? picker.autoTiers || [] : (catalog?.autoTiers || []).filter((t) => t.visible).map((t) => t.id);
     const canEnable = models.some((m) => m.id === "auto" && m.enabled) &&
-      (picker ? Boolean(picker.defaultAutoTier) : (catalog?.autoTiers || []).some((t) => t.enabled && t.visible));
+      (tierIds.length === 0 || (catalog?.autoTiers || []).some((t) => t.enabled && tierIds.includes(t.id)));
     fusionToggle.disabled = busy || (!isAuto && !canEnable);
   }
 

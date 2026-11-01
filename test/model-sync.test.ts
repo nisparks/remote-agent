@@ -27,6 +27,64 @@ function notification(ws: WebSocket, type: string) {
   });
 }
 
+it("turns on Copilot Fusion with its levels for a session the desktop hasn't loaded yet", async (t) => {
+  const account = {
+    models: [
+      { id: "auto", name: "Auto" },
+      { id: "manual", name: "Manual", supportedReasoningEfforts: ["low", "high"] },
+      { id: "other", name: "Other" },
+    ],
+    auto_tiers: { defaultTier: "standard", tiers: [
+      { id: "standard", displayName: "Standard", type: "auto", fusionTier: "standard" },
+      { id: "high", displayName: "High", type: "fusion" },
+    ] },
+  };
+  let loaded = false;
+  const sent: unknown[] = [];
+  t.mock.method(DesktopAppBridge.prototype, "start", () => {});
+  t.mock.method(DesktopAppBridge.prototype, "isConnected", () => true);
+  t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => false);
+  t.mock.method(DesktopAppBridge.prototype, "getQueuedSelection", () => undefined);
+  t.mock.method(DesktopAppBridge.prototype, "listModels", async () => account);
+  t.mock.method(DesktopAppBridge.prototype, "listSessionModels", async () => {
+    if (!loaded) throw new Error("Failed to list session models: invalid argument: Session model list is available after the cloud session is connected.");
+    return { ...account, session_id: "unloaded-session" };
+  });
+  t.mock.method(DesktopAppBridge.prototype, "resumeSession", async () => { loaded = true; });
+  t.mock.method(DesktopAppBridge.prototype, "setSessionModel", async (_id: string, sel: Record<string, unknown>) => {
+    sent.push(sel);
+    return { ...sel, queued: false };
+  });
+  t.mock.method(SessionStateStore.prototype, "getSessionModelConfig", () => ({ model: "manual", reasoningEffort: "high", contextTier: "default" }));
+  t.mock.method(SessionStateStore.prototype, "getRecordedModelState", () => ({ model: "manual", contextTier: "default" }));
+  const server = new RemoteAgentServer({
+    port: 0, host: "127.0.0.1", customToken: "fusion-unloaded-fixture",
+    allowLocalhostBypass: false, enableWanAutoStart: false,
+  });
+  const { port } = await server.start();
+  t.after(() => server.stop());
+  const base = `http://127.0.0.1:${port}`;
+  const headers = { Authorization: "Bearer fusion-unloaded-fixture", "Content-Type": "application/json" };
+
+  const shown = await (await fetch(`${base}/api/sessions/unloaded-session/models`, { headers })).json() as
+    ModelCatalog & { picker: ModelPickerView };
+  assert.notEqual(shown.stale, true, "an unloaded session is a known state, not an unconfirmed catalog");
+  assert.equal(shown.autoTiersUnverified, true);
+  assert.deepEqual(shown.picker.autoTiers, ["standard", "high"]);
+
+  const manual = await fetch(`${base}/api/sessions/unloaded-session/config`, {
+    method: "POST", headers, body: JSON.stringify({ model: "other" }),
+  });
+  assert.equal(manual.status, 200, await manual.clone().text());
+
+  const fusion = await fetch(`${base}/api/sessions/unloaded-session/config`, {
+    method: "POST", headers, body: JSON.stringify({ model: "auto", autoTier: "high" }),
+  });
+  assert.equal(fusion.status, 200, await fusion.clone().text());
+  assert.equal(loaded, true, "the session is loaded to confirm its levels before one is sent");
+  assert.deepEqual(sent.at(-1), { model: "auto", autoTier: "high" });
+});
+
 it("synchronizes changed desktop offerings through HTTP and WebSocket without applying stale choices", async (t) => {
   let bridge!: DesktopAppBridge;
   let connected = true;

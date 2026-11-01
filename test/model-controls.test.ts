@@ -284,6 +284,15 @@ describe("mobile Copilot Fusion controls", () => {
     assert.equal(ui.el("sessionFusionToggle").disabled, true);
   });
 
+  it("can turn on plain Copilot Fusion for a session that publishes no levels", async () => {
+    const ui = harness(manual, { ...catalog, autoTiers: [] }, { prefs: { experiments: ["dynamic_auto_tiers"] } });
+    const toggle = ui.el("sessionFusionToggle");
+    assert.equal(toggle.style.display, "");
+    assert.equal(toggle.disabled, false);
+    await toggle.dispatch("click");
+    assert.deepEqual(ui.calls.at(-1), { model: "auto" });
+  });
+
   it("lists models in the desktop's sections: featured, More models, and Disabled models", () => {
     const ui = harness(manual, catalog, { prefs: { recentModels: ["mai-code-2-flash"] } });
     const select = ui.el("sessionModelSelect").innerHTML;
