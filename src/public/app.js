@@ -737,6 +737,16 @@ function handleLiveWsMessage(msg) {
         renderTurns(true);
       }
     }
+  } else if (msg.type === "steering_failed" || msg.type === "steering_unconfirmed") {
+    if (msg.sessionId === state.activeSessionId) {
+      if (msg.type === "steering_failed") {
+        state.pendingSteering = state.pendingSteering.filter((x) => x.id !== msg.steeringItemId);
+      } else {
+        const item = state.pendingSteering.find((x) => x.id === msg.steeringItemId);
+        if (item) item.unconfirmed = true;
+      }
+      renderTurns(false);
+    }
   } else if (msg.type === "session_file_updated") {
     if (msg.sessionId === state.activeSessionId) {
       scheduleActiveSessionRefresh(250);
@@ -2617,8 +2627,9 @@ function renderTurns(scrollBottom = false) {
 
   const pendingHtml = (state.pendingSteering || [])
     .map((item) => {
-      const modeLabel =
-        item.deliveryMode === "enqueue"
+      const modeLabel = item.unconfirmed
+        ? "Desktop hasn't confirmed this yet"
+        : item.deliveryMode === "enqueue"
           ? "Queued for next turn"
           : "Steering · admits at next step";
       const attThumbs = Array.isArray(item.attachments) && item.attachments.length > 0
@@ -2798,17 +2809,25 @@ function renderActionBanner() {
       banner.style.display = "none";
       banner.innerHTML = "";
       renderSessionHeader();
-      state.pendingSteering.push({
+      const localItem = {
         id: `local-${Date.now()}`,
         prompt: answer,
         deliveryMode: "immediate",
         createdAt: new Date().toISOString(),
-      });
+      };
+      state.pendingSteering.push(localItem);
       renderTurns(true);
-      await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/respond-input`, {
-        method: "POST",
-        body: { requestId: req.requestId, answer, wasFreeform },
-      });
+      try {
+        await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/respond-input`, {
+          method: "POST",
+          body: { requestId: req.requestId, answer, wasFreeform },
+          timeoutMs: 45_000,
+        });
+      } catch (err) {
+        state.pendingSteering = state.pendingSteering.filter((x) => x.id !== localItem.id);
+        renderTurns(false);
+        alert(`Answer not sent: ${err.message}`);
+      }
       scheduleActiveSessionRefresh(350);
     };
 
@@ -2840,21 +2859,24 @@ function renderActionBanner() {
       </div>
     `;
 
-    document.getElementById("approvePlanBtn")?.addEventListener("click", async () => {
-      await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/respond-plan`, {
-        method: "POST",
-        body: { requestId: plan.requestId, approved: true },
-      });
+    const answerPlan = async (body) => {
+      try {
+        await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/respond-plan`, {
+          method: "POST",
+          body: { requestId: plan.requestId, ...body },
+          timeoutMs: 45_000,
+        });
+      } catch (err) {
+        alert(`Plan response not sent: ${err.message}`);
+      }
       scheduleActiveSessionRefresh(200);
-    });
+    };
 
-    document.getElementById("rejectPlanBtn")?.addEventListener("click", async () => {
+    document.getElementById("approvePlanBtn")?.addEventListener("click", () => answerPlan({ approved: true }));
+
+    document.getElementById("rejectPlanBtn")?.addEventListener("click", () => {
       const feedback = document.getElementById("planFeedbackInput")?.value?.trim() || "";
-      await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/respond-plan`, {
-        method: "POST",
-        body: { requestId: plan.requestId, approved: false, feedback },
-      });
-      scheduleActiveSessionRefresh(200);
+      answerPlan({ approved: false, feedback });
     });
     return;
   }
@@ -4777,6 +4799,7 @@ function setupEventListeners() {
     const deliveryMode = document.getElementById("deliveryModeSelect")?.value || "immediate";
     const mode = document.getElementById("sessionModeSelect")?.value || undefined;
     const attachments = [...state.stagedAttachments];
+    const sessionId = state.activeSessionId;
 
     input.value = "";
     state.stagedAttachments = [];
@@ -4794,16 +4817,31 @@ function setupEventListeners() {
     renderTurns(true);
 
     try {
-      await apiFetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/message`, {
+      const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/message`, {
         method: "POST",
         body: { prompt, deliveryMode, mode, attachments },
-        timeoutMs: attachments.length > 0 ? 180_000 : 30_000,
+        timeoutMs: attachments.length > 0 ? 180_000 : 45_000,
       });
+      if (result && result.confirmed === false) {
+        const item = state.pendingSteering.find((x) => x.id === optimisticItem.id);
+        if (item) {
+          item.unconfirmed = true;
+          renderTurns(false);
+        }
+      }
       scheduleActiveSessionRefresh(300);
     } catch (err) {
       state.pendingSteering = state.pendingSteering.filter((x) => x.id !== optimisticItem.id);
+      // Put the message back so it can be resent instead of retyped.
+      if (state.activeSessionId === sessionId) {
+        if (input && !input.value.trim()) input.value = rawPrompt;
+        if (state.stagedAttachments.length === 0) {
+          state.stagedAttachments = attachments;
+          renderStagedAttachments();
+        }
+      }
       renderTurns(false);
-      alert(`Failed to send prompt: ${err.message}`);
+      alert(`Message not sent: ${err.message}`);
     }
   };
 
@@ -4977,6 +5015,7 @@ function setupEventListeners() {
         {
           method: "POST",
           body: { deliveryMode: "immediate" },
+          timeoutMs: 45_000,
         }
       );
       await loadSessionDetail(state.activeSessionId, false);

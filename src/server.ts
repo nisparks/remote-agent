@@ -114,6 +114,8 @@ export class RemoteAgentServer {
       deliveryMode: DeliveryMode;
       attachments?: Array<{ name: string; url: string }>;
       createdAt: string;
+      /** The desktop app didn't confirm taking the message in time; it may still arrive. */
+      unconfirmed?: boolean;
     }>
   >();
   private resolvedRequestIds = new Set<string>();
@@ -494,6 +496,16 @@ export class RemoteAgentServer {
         notification: msg,
       });
     });
+  }
+
+  /** Forgets a message the desktop app refused and tells phones to take it off the pending list. */
+  private dropSteeringItem(sessionId: string, steeringItemId: string, error: string): void {
+    const list = this.pendingSteering.get(sessionId) || [];
+    this.pendingSteering.set(
+      sessionId,
+      list.filter((item) => item.id !== steeringItemId)
+    );
+    this.broadcast({ type: "steering_failed", sessionId, steeringItemId, error });
   }
 
   private getUiVersion(): string {
@@ -1860,7 +1872,14 @@ export class RemoteAgentServer {
             }
           }
 
-          const steeringItem = {
+          const steeringItem: {
+            id: string;
+            prompt: string;
+            deliveryMode: DeliveryMode;
+            attachments?: Array<{ name: string; url: string }>;
+            createdAt: string;
+            unconfirmed?: boolean;
+          } = {
             id: `steer-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             prompt,
             deliveryMode: (body.deliveryMode || "immediate") as DeliveryMode,
@@ -1877,16 +1896,32 @@ export class RemoteAgentServer {
           });
 
           if (this.bridge.isConnected()) {
-            const result = await this.bridge.sendMessage({
-              sessionId,
-              prompt,
-              deliveryMode: body.deliveryMode || "immediate",
-              mode: body.mode,
-              attachmentPaths,
-            });
+            let result: Awaited<ReturnType<DesktopAppBridge["sendMessage"]>>;
+            try {
+              result = await this.bridge.sendMessage({
+                sessionId,
+                prompt,
+                deliveryMode: body.deliveryMode || "immediate",
+                mode: body.mode,
+                attachmentPaths,
+              });
+            } catch (err) {
+              const error = err instanceof Error ? err.message : String(err);
+              logEvent("warn", "message not delivered", { sessionId, error });
+              this.dropSteeringItem(sessionId, steeringItem.id, error);
+              this.sendJson(res, 502, { error: `The desktop app didn't take the message: ${error}` });
+              return;
+            }
+            if (!result.confirmed) {
+              logEvent("warn", "message delivery unconfirmed", { sessionId });
+              steeringItem.unconfirmed = true;
+              this.broadcast({ type: "steering_unconfirmed", sessionId, steeringItemId: steeringItem.id });
+            }
             this.sendJson(res, 200, {
               ok: true,
               method: result.method,
+              confirmed: result.confirmed,
+              messageId: result.messageId,
               attachmentPaths,
               steeringItem,
             });
@@ -1959,11 +1994,19 @@ export class RemoteAgentServer {
           // If the session was interrupted/idle when ask_user was left open, respond_to_user_input
           // alone won't wake a dead CLI turn — also dispatch send_message so the session resumes with the answer!
           if (!summary?.isRunning && this.bridge.isConnected()) {
-            await this.bridge.sendMessage({
-              sessionId,
-              prompt: body.answer,
-              deliveryMode: "immediate",
-            });
+            try {
+              await this.bridge.sendMessage({
+                sessionId,
+                prompt: body.answer,
+                deliveryMode: "immediate",
+              });
+            } catch (err) {
+              const error = err instanceof Error ? err.message : String(err);
+              logEvent("warn", "input answer not delivered", { sessionId, error });
+              this.dropSteeringItem(sessionId, steeringItem.id, error);
+              this.sendJson(res, 502, { error: `The desktop app didn't take the answer: ${error}` });
+              return;
+            }
             ok = true;
           }
 
@@ -2232,13 +2275,14 @@ export class RemoteAgentServer {
 
           const combinedPrompt = lines.join("\n");
 
+          let confirmed = true;
           if (this.bridge.isConnected()) {
-            await this.bridge.sendMessage({
+            ({ confirmed } = await this.bridge.sendMessage({
               sessionId,
               prompt: combinedPrompt,
               deliveryMode: body.deliveryMode || "immediate",
               attachmentPaths,
-            });
+            }));
           } else {
             const allSessions = this.store.listSessions();
             const summary = allSessions.find((s) => s.id === sessionId);
@@ -2257,6 +2301,7 @@ export class RemoteAgentServer {
 
           this.sendJson(res, 200, {
             ok: true,
+            confirmed,
             dispatchedCount: queued.length,
             prompt: combinedPrompt,
           });

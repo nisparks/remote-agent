@@ -8,6 +8,8 @@ import type { DeliveryMode, SessionMode } from "./types.js";
 const RUN_DIR = path.join(os.homedir(), ".copilot", "run");
 // `session.model_change` sources that mean someone chose a model in the desktop app itself.
 const EXTERNAL_MODEL_SOURCES = new Set(["model_picker", "model_command", "settings_command", "config_command"]);
+// Loading a session with a long history before it takes a message can take a while.
+const SEND_CONFIRM_TIMEOUT_MS = 20_000;
 
 export interface DesktopConnectionInfo {
   port: number;
@@ -372,7 +374,7 @@ export class DesktopAppBridge extends EventEmitter {
     deliveryMode?: DeliveryMode;
     mode?: SessionMode;
     attachmentPaths?: string[];
-  }): Promise<{ ok: boolean; method: "desktop-ws" }> {
+  }): Promise<{ ok: boolean; method: "desktop-ws"; confirmed: boolean; messageId?: string }> {
     if (!this.connected) {
       throw new Error("Desktop App WebSocket is not connected");
     }
@@ -402,11 +404,20 @@ export class DesktopAppBridge extends EventEmitter {
       payload.attachments = attachments;
     }
 
-    const ok = this.sendRaw(payload);
-    if (!ok) {
-      throw new Error("Failed to dispatch send_message to Desktop App");
+    // The app answers `session_message_sent` once the session has taken the message (loading it first if
+    // needed) and `error` when it can't deliver it. Without waiting, a dropped message looks sent.
+    let reply: Record<string, unknown>;
+    try {
+      reply = await this.request(payload, SEND_CONFIRM_TIMEOUT_MS, (m) =>
+        m.type === "session_message_sent" || m.type === "session_message_delivery_unknown"
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/^Timed out waiting/.test(message)) return { ok: true, method: "desktop-ws", confirmed: false };
+      throw new Error(message.replace(/^Failed to send message:\s*/i, "") || message);
     }
-    return { ok: true, method: "desktop-ws" };
+    const messageId = typeof reply.message_id === "string" ? reply.message_id : undefined;
+    return { ok: true, method: "desktop-ws", confirmed: reply.type === "session_message_sent", messageId };
   }
 
   respondToUserInput(params: {
