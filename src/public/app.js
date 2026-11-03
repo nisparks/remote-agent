@@ -19,6 +19,7 @@ const state = {
   reviews: [],
   diff: null,
   streaming: null,
+  streamingSeq: 0,
   pendingSteering: [],
   revealedTimestampTurnIds: new Set(),
   sessionCache: new Map(),
@@ -605,6 +606,7 @@ function connectWebSocket(force = false) {
     conn.hadSuccessfulConnection = true;
     setConnectionState("online");
     conn.heartbeatTimer = setInterval(() => sendHeartbeat(10_000), 15_000);
+    sendWatch();
     if (wasDisconnected) refreshAfterReconnect();
   };
 
@@ -651,15 +653,73 @@ function connectWebSocket(force = false) {
   };
 }
 
-let refreshDebounce = null;
+let refreshTimer = null;
+let refreshDue = 0;
+// Throttle, not debounce: a busy session emits events faster than any debounce window, which used to
+// postpone the refresh indefinitely. A pending refresh is only ever moved earlier.
 function scheduleActiveSessionRefresh(delay = 300) {
-  if (refreshDebounce) clearTimeout(refreshDebounce);
-  refreshDebounce = setTimeout(() => {
-    loadSessionsList(false);
+  const due = Date.now() + delay;
+  if (refreshTimer && refreshDue <= due) return;
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshDue = due;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    scheduleSessionsListRefresh(0);
     if (state.activeSessionId) {
       loadSessionDetail(state.activeSessionId, false);
     }
   }, delay);
+}
+
+let listRefreshTimer = null;
+let listRefreshDue = 0;
+let lastListRefreshAt = 0;
+// Every active session reports file writes about once a second; refetch the list at most every 1.5s.
+function scheduleSessionsListRefresh(delay = 250) {
+  const due = Math.max(Date.now() + delay, lastListRefreshAt + 1500);
+  if (listRefreshTimer && listRefreshDue <= due) return;
+  if (listRefreshTimer) clearTimeout(listRefreshTimer);
+  listRefreshDue = due;
+  listRefreshTimer = setTimeout(() => {
+    listRefreshTimer = null;
+    lastListRefreshAt = Date.now();
+    loadSessionsList(false);
+  }, Math.max(0, due - Date.now()));
+}
+
+/** Tells the server which session this phone has open, so it only streams that one. */
+function sendWatch() {
+  const ws = state.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify({ type: "watch", sessionId: state.activeSessionId || "" }));
+  } catch {}
+}
+
+function applyLiveUpdate(msg) {
+  const seq = Number(msg.seq) || 0;
+  if (seq < (state.streamingSeq || 0)) return;
+  state.streamingSeq = seq;
+  const live = msg.live;
+  if (!live) {
+    state.streaming = null;
+  } else {
+    const prev = state.streaming;
+    const hasText = live.content !== undefined || live.reasoning !== undefined;
+    if (!hasText && (prev?.textSeq || 0) !== (live.textSeq || 0)) {
+      // We missed a frame that carried text (slow link); ask for a full snapshot.
+      sendWatch();
+    }
+    state.streaming = {
+      intent: live.intent || "",
+      phase: live.phase || null,
+      updatedAt: live.updatedAt,
+      textSeq: hasText ? live.textSeq || 0 : prev?.textSeq || 0,
+      content: hasText ? live.content || "" : prev?.content || "",
+      reasoning: hasText ? live.reasoning || "" : prev?.reasoning || "",
+    };
+  }
+  renderStreamingTurn();
 }
 
 function handleLiveWsMessage(msg) {
@@ -667,6 +727,10 @@ function handleLiveWsMessage(msg) {
     // The desktop server restarted while we were away; refetch anything we may have missed.
     if (conn.serverStartedAt && conn.serverStartedAt !== msg.serverStartedAt) {
       refreshAfterReconnect();
+    }
+    if (conn.serverStartedAt !== msg.serverStartedAt) {
+      // Live sequence numbers restart with the server.
+      state.streamingSeq = 0;
     }
     conn.serverStartedAt = msg.serverStartedAt;
   }
@@ -728,7 +792,7 @@ function handleLiveWsMessage(msg) {
     syncArrangeSelects();
     renderSessionsList();
   } else if (msg.type === "sessions_updated") {
-    loadSessionsList(false);
+    scheduleSessionsListRefresh(150);
   } else if (msg.type === "steering_queued") {
     if (msg.sessionId === state.activeSessionId && msg.steeringItem) {
       const exists = state.pendingSteering.some((x) => x.id === msg.steeringItem.id || x.prompt === msg.steeringItem.prompt);
@@ -751,30 +815,34 @@ function handleLiveWsMessage(msg) {
     if (msg.sessionId === state.activeSessionId) {
       scheduleActiveSessionRefresh(250);
     } else {
-      loadSessionsList(false);
+      scheduleSessionsListRefresh();
     }
+  } else if (msg.type === "session_live") {
+    if (msg.sessionId === state.activeSessionId) applyLiveUpdate(msg);
   } else if (msg.type === "session_event") {
     const { sessionId, event } = msg;
     if (sessionId !== state.activeSessionId || !event) return;
     const evType = event.type || "";
-    const evData = event.data || {};
-
-    if (evType === "assistant.message_delta") {
-      if (!state.streaming) state.streaming = { content: "", reasoning: "" };
-      state.streaming.content += String(evData.deltaContent || "");
-      renderStreamingTurn();
-    } else if (evType === "assistant.reasoning_delta") {
-      if (!state.streaming) state.streaming = { content: "", reasoning: "" };
-      state.streaming.reasoning += String(evData.deltaContent || evData.delta || "");
-      renderStreamingTurn();
-    } else if (
+    if (event.agentId) {
+      // Sub-agent progress: refresh its stream at a calmer pace; it never touches the root's live card.
+      if (/^(assistant\.message|assistant\.turn_end|tool\.execution_complete|subagent\.)/.test(evType)) {
+        scheduleActiveSessionRefresh(1500);
+      }
+      return;
+    }
+    if (
       evType === "assistant.message" ||
       evType === "user.message" ||
       evType === "tool.execution_complete" ||
-      evType === "assistant.turn_end"
+      evType === "assistant.turn_end" ||
+      evType === "session.idle" ||
+      evType === "session.error" ||
+      evType === "abort" ||
+      evType.startsWith("subagent.")
     ) {
-      state.streaming = null;
       scheduleActiveSessionRefresh(200);
+    } else if (evType === "tool.execution_start" || evType === "session.title_changed") {
+      scheduleActiveSessionRefresh(800);
     }
   }
 }
@@ -1071,9 +1139,7 @@ function applySessionPayload(data, scrollBottom = false) {
   state.todos = data.todos || [];
   state.reviews = data.reviews || [];
   state.pendingSteering = data.pendingSteering || [];
-  if (data.streaming) {
-    state.streaming = data.streaming;
-  }
+  adoptDetailStreaming(data);
 
   try {
     localStorage.setItem(
@@ -1112,6 +1178,8 @@ async function selectSession(sessionId) {
   updateJumpToBottomButton();
   localStorage.setItem("ra_active_session_id", sessionId);
   state.streaming = null;
+  state.streamingSeq = 0;
+  sendWatch();
   state.diff = null;
   document.getElementById("sessionsPanel")?.classList.remove("mobile-open");
   renderSessionsList();
@@ -1149,7 +1217,72 @@ async function selectSession(sessionId) {
   }
 }
 
-async function loadSessionDetail(sessionId, scrollBottom = false) {
+/** Takes the detail's live snapshot unless a newer session_live already arrived over the socket. */
+function adoptDetailStreaming(data) {
+  // Cached copies are old by definition; the socket's watch reply brings the current live state.
+  if (!data || data.cachedAt) return;
+  if (data.session?.id && data.session.id !== state.activeSessionId) return;
+  const seq = Number(data.liveSeq) || 0;
+  if (seq < (state.streamingSeq || 0)) return;
+  state.streamingSeq = seq;
+  state.streaming = data.streaming || null;
+}
+
+// Cheap fingerprint of what the stream renders, so unchanged refreshes skip the DOM rebuild while
+// tool status flips, longer replies, and sub-agent progress still redraw.
+function detailSignature(d) {
+  const turns = d?.turns || [];
+  const recent = turns
+    .slice(-4)
+    .map((t) =>
+      [
+        t.id,
+        (t.content || "").length,
+        (t.reasoningText || "").length,
+        (t.artifacts || []).length,
+        (t.toolCalls || []).map((c) => `${c.status || ""}${c.resultPreview ? 1 : 0}${(c.artifacts || []).length}`).join(""),
+      ].join(":")
+    )
+    .join("|");
+  const subs = (d?.subAgents || []).map((a) => `${a.status || ""}${(a.turns || []).length}`).join(",");
+  return [
+    turns.length,
+    recent,
+    (d?.artifacts || []).length,
+    subs,
+    (d?.detachedShells || []).map((s) => `${s.state || ""}${(s.logPreview || "").length}`).join(","),
+    (d?.pendingSteering || []).map((p) => `${p.id}${p.unconfirmed ? 1 : 0}`).join(","),
+    (d?.todos || []).map((t) => t.status).join(""),
+    (d?.reviews || []).length,
+  ].join("#");
+}
+
+// One detail request per session at a time. Asks that arrive mid-flight coalesce into a single
+// follow-up, spaced so a busy session can't keep the phone downloading back to back.
+const DETAIL_MIN_INTERVAL_MS = 700;
+const detailLoads = new Map();
+
+function loadSessionDetail(sessionId, scrollBottom = false) {
+  const inflight = detailLoads.get(sessionId);
+  if (inflight) {
+    inflight.dirty = true;
+    inflight.followUpScroll = inflight.followUpScroll || scrollBottom;
+    return inflight.promise;
+  }
+  const entry = { dirty: false, followUpScroll: false, promise: null };
+  detailLoads.set(sessionId, entry);
+  const startedAt = Date.now();
+  entry.promise = fetchSessionDetail(sessionId, scrollBottom).finally(() => {
+    detailLoads.delete(sessionId);
+    if (entry.dirty && state.activeSessionId === sessionId) {
+      const wait = Math.max(0, DETAIL_MIN_INTERVAL_MS - (Date.now() - startedAt));
+      setTimeout(() => loadSessionDetail(sessionId, entry.followUpScroll), wait);
+    }
+  });
+  return entry.promise;
+}
+
+async function fetchSessionDetail(sessionId, scrollBottom) {
   try {
     const data = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
     const prevCached = state.sessionCache.get(sessionId);
@@ -1157,22 +1290,14 @@ async function loadSessionDetail(sessionId, scrollBottom = false) {
     if (state.activeSessionId !== sessionId) return;
 
     // If we already rendered from cache and nothing changed, skip full DOM rebuild
-    if (
-      !scrollBottom &&
-      prevCached &&
-      prevCached.turns?.length === data.turns?.length &&
-      prevCached.artifacts?.length === data.artifacts?.length &&
-      prevCached.subAgents?.length === data.subAgents?.length &&
-      prevCached.detachedShells?.length === data.detachedShells?.length &&
-      prevCached.pendingSteering?.length === data.pendingSteering?.length &&
-      prevCached.turns?.[prevCached.turns.length - 1]?.content ===
-        data.turns?.[data.turns.length - 1]?.content &&
-      prevCached.turns?.[prevCached.turns.length - 1]?.toolCalls?.length ===
-        data.turns?.[data.turns.length - 1]?.toolCalls?.length
-    ) {
+    if (!scrollBottom && prevCached && detailSignature(prevCached) === detailSignature(data)) {
       state.activeSession = data.session;
+      state.todos = data.todos || [];
+      state.reviews = data.reviews || [];
+      adoptDetailStreaming(data);
       renderSessionHeader();
       renderActionBanner();
+      renderStreamingTurn();
       if (state.stickToBottom) {
         scrollStreamToBottomIfSticky(false);
       }
@@ -2734,38 +2859,61 @@ function renderTurns(scrollBottom = false) {
   }
 }
 
+function describeLivePhase(phase) {
+  if (!phase) return "";
+  const what = [phase.kind, phase.role].filter(Boolean).join(" · ");
+  const status =
+    phase.status === "completed" ? "done" : phase.status === "failed" ? "failed" : phase.activity === "model_output" ? "writing" : "working";
+  const size = typeof phase.bytes === "number" && phase.bytes > 0 ? ` · ${(phase.bytes / 1024).toFixed(phase.bytes < 10240 ? 1 : 0)} KB` : "";
+  return `Copilot Fusion${what ? ` ${what}` : ""} — ${status}${size}`;
+}
+
 function renderStreamingTurn() {
   const slot = document.getElementById("streamingTurnSlot");
   if (!slot) return;
-  if (!state.streaming || (!state.streaming.content && !state.streaming.reasoning)) {
+  const live = state.streaming;
+  // The live card is the root agent's; sub-agent and shell views have their own streams.
+  if (!live || state.activeSubAgentId || state.activeDetachedShellId) {
+    slot.innerHTML = "";
+    return;
+  }
+  const phaseText = describeLivePhase(live.phase);
+  const status = [live.intent, phaseText].filter(Boolean).join(" • ");
+  if (!live.content && !live.reasoning && !status) {
     slot.innerHTML = "";
     return;
   }
   slot.innerHTML = `
     <div class="native-step-block">
       ${
-        state.streaming.reasoning
+        status && !live.content
+          ? `<div class="native-cli-row live-status">
+              <span class="native-cli-icon">⚡</span>
+              <span class="native-cli-title" style="color:var(--accent);">Working</span>
+              <span class="native-cli-sub">${escapeHtml(status)}</span>
+            </div>`
+          : ""
+      }
+      ${
+        live.reasoning
           ? `<details class="native-cli-row" open>
               <summary>
                 <span class="native-cli-icon thought">💭</span>
                 <span class="native-cli-title" style="color:#7dd3fc;">Thinking...</span>
-                <span class="native-cli-sub">${escapeHtml(
-                  state.streaming.reasoning.replace(/\s+/g, " ").trim().slice(-90)
-                )}</span>
+                <span class="native-cli-sub">${escapeHtml(live.reasoning.replace(/\s+/g, " ").trim().slice(-90))}</span>
               </summary>
-              <div class="reasoning-content" style="padding:6px 4px 2px;">${escapeHtml(
-                state.streaming.reasoning
-              )}</div>
+              <div class="reasoning-content" style="padding:6px 4px 2px;">${escapeHtml(live.reasoning)}</div>
             </details>`
           : ""
       }
       ${
-        state.streaming.content
+        live.content
           ? `<div class="turn-card assistant" style="border-color: var(--accent);">
               <div class="turn-meta">
                 <span class="turn-role">⚡ Copilot Streaming Live...</span>
+                ${status ? `<span>${escapeHtml(status)}</span>` : ""}
               </div>
-              <div class="turn-content">${renderMarkdown(state.streaming.content)}</div>
+              <div class="turn-content">${renderMarkdown(live.content)}</div>
             </div>`
           : ""
       }

@@ -11,6 +11,7 @@ import zlib from "node:zlib";
 import { WebSocketServer, type WebSocket as WsClient } from "ws";
 import { AuthManager } from "./auth.js";
 import { DesktopAppBridge } from "./desktop-bridge.js";
+import { LiveActivityTracker } from "./live-activity.js";
 import { describeError, enableFileLogging, getLogFilePath, logEvent } from "./logger.js";
 import {
   applySessionModels,
@@ -42,6 +43,48 @@ const MODEL_CATALOG_CACHE_PATH = path.join(os.homedir(), ".copilot", "remote-age
 // Set on a client socket once it carries an HTTP request or WebSocket upgrade.
 const REQUEST_SEEN = Symbol("remoteAgent.requestSeen");
 type MarkedSocket = net.Socket & { [REQUEST_SEEN]?: boolean; _parent?: net.Socket };
+
+const LIVE_MIN_INTERVAL_MS = 350;
+// A phone this far behind is on a slow link; skip live frames for it rather than queue more.
+const LIVE_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
+/**
+ * Desktop events a phone reacts to. Everything else (token deltas, Fusion activity ticks, shell output,
+ * usage and model telemetry) runs to megabytes a minute and is summarized by session_live instead.
+ */
+const FORWARDED_EVENT_TYPES = new Set([
+  "user.message",
+  "assistant.turn_start",
+  "assistant.turn_end",
+  "assistant.message",
+  "tool.execution_start",
+  "tool.execution_complete",
+  "session.idle",
+  "session.error",
+  "abort",
+  "subagent.started",
+  "subagent.completed",
+  "subagent.failed",
+  "session.title_changed",
+  "session.model_change",
+]);
+
+/** The event's identity plus its short scalar fields; phones refetch details for the full content. */
+function compactEvent(event: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of ["type", "id", "timestamp", "agentId", "parentId"]) {
+    if (event[key] !== undefined) out[key] = event[key];
+  }
+  const data = event.data;
+  if (data && typeof data === "object") {
+    const small: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(data as Record<string, unknown>)) {
+      if (typeof value === "number" || typeof value === "boolean") small[key] = value;
+      else if (typeof value === "string" && value.length <= 200) small[key] = value;
+    }
+    out.data = small;
+  }
+  return out;
+}
 
 /** A model change refused before reaching the desktop app, with the reason to show the user. */
 class ModelChangeRefused extends Error {
@@ -125,6 +168,13 @@ export class RemoteAgentServer {
   private wsHeartbeatTimer: NodeJS.Timeout | null = null;
   private pendingFileBroadcasts = new Map<string, NodeJS.Timeout>();
   private lastFileBroadcastAt = new Map<string, number>();
+  private readonly live = new LiveActivityTracker();
+  /** Session each phone has open. Phones that never said get every session's events (older UIs). */
+  private clientWatch = new WeakMap<WsClient, string>();
+  private liveTimers = new Map<string, NodeJS.Timeout>();
+  private lastLiveSentAt = new Map<string, number>();
+  private lastLiveTextSeq = new Map<string, number>();
+  private sessionsUpdatedTimer: NodeJS.Timeout | null = null;
   private readonly startedAt = new Date().toISOString();
   private port: number;
   private host: string;
@@ -398,6 +448,11 @@ export class RemoteAgentServer {
             const parsed = JSON.parse(String(raw));
             if (parsed?.type === "ping") {
               ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+            } else if (parsed?.type === "watch") {
+              const sessionId = typeof parsed.sessionId === "string" ? parsed.sessionId.slice(0, 200) : "";
+              this.clientWatch.set(ws, sessionId);
+              // Catch the phone up on anything already in flight for the session it just opened.
+              if (sessionId) ws.send(JSON.stringify(this.livePayload(sessionId, true)));
             }
           } catch {}
         });
@@ -452,6 +507,7 @@ export class RemoteAgentServer {
         this.modelIntents.clear();
         this.afterModelChange();
       }
+      if (!(status as { connected?: boolean }).connected) this.clearAllLive();
     });
 
     this.bridge.on("workspaces_updated", () => {
@@ -459,6 +515,11 @@ export class RemoteAgentServer {
         type: "sessions_updated",
         timestamp: new Date().toISOString(),
       });
+    });
+
+    this.bridge.on("busy_changed", () => {
+      this.store.invalidateSessionsList();
+      this.scheduleSessionsUpdated();
     });
 
     this.bridge.on("external_model_change", ({ sessionId }: { sessionId: string }) => {
@@ -483,11 +544,7 @@ export class RemoteAgentServer {
           );
         }
       }
-      this.broadcast({
-        type: "session_event",
-        sessionId,
-        event,
-      });
+      this.forwardSessionEvent(sessionId, event);
     });
 
     this.bridge.on("desktop_notification", (msg) => {
@@ -602,16 +659,117 @@ export class RemoteAgentServer {
     }
   }
 
+  /** Sends to phones viewing this session, plus any that never declared what they view. */
+  private broadcastToWatchers(sessionId: string, payload: Record<string, unknown>, maxBuffered = Infinity): void {
+    let raw: string | null = null;
+    for (const client of this.clients) {
+      if (client.readyState !== 1) continue;
+      const watching = this.clientWatch.get(client);
+      if (watching !== undefined && watching !== sessionId) continue;
+      if ((client as unknown as { bufferedAmount?: number }).bufferedAmount! > maxBuffered) continue;
+      try {
+        client.send((raw ??= JSON.stringify(payload)));
+      } catch {
+        // Ignore send error
+      }
+    }
+  }
+
+  /**
+   * Relays one desktop event to phones. Only the events a phone acts on are sent, trimmed to small
+   * fields, and only to phones viewing that session; streaming text goes out as throttled session_live.
+   */
+  private forwardSessionEvent(sessionId: string, event: Record<string, unknown> | null | undefined): void {
+    if (!sessionId || !event) return;
+    if (this.live.apply(sessionId, event)) this.scheduleLiveBroadcast(sessionId);
+    const type = String(event.type || "");
+    if (!FORWARDED_EVENT_TYPES.has(type)) return;
+    this.broadcastToWatchers(sessionId, {
+      type: "session_event",
+      sessionId,
+      event: compactEvent(event),
+    });
+  }
+
+  private livePayload(sessionId: string, withText: boolean): Record<string, unknown> {
+    const state = this.live.get(sessionId);
+    if (!state) return { type: "session_live", sessionId, seq: this.live.seqOf(sessionId), live: null };
+    const live: Record<string, unknown> = {
+      intent: state.intent,
+      phase: state.phase,
+      updatedAt: state.updatedAt,
+      textSeq: state.textSeq,
+    };
+    if (withText) {
+      live.content = state.content;
+      live.reasoning = state.reasoning;
+    }
+    return { type: "session_live", sessionId, seq: this.live.seqOf(sessionId), live };
+  }
+
+  // At most one session_live per session every ~350ms, with a guaranteed trailing send.
+  private scheduleLiveBroadcast(sessionId: string): void {
+    if (this.liveTimers.has(sessionId)) return;
+    const sinceLast = Date.now() - (this.lastLiveSentAt.get(sessionId) || 0);
+    const delay = sinceLast >= LIVE_MIN_INTERVAL_MS ? 0 : LIVE_MIN_INTERVAL_MS - sinceLast;
+    const timer = setTimeout(() => {
+      this.liveTimers.delete(sessionId);
+      this.lastLiveSentAt.set(sessionId, Date.now());
+      const state = this.live.get(sessionId);
+      const textSeq = state?.textSeq ?? 0;
+      const withText = textSeq !== this.lastLiveTextSeq.get(sessionId);
+      this.lastLiveTextSeq.set(sessionId, textSeq);
+      if (!state) {
+        this.lastLiveSentAt.delete(sessionId);
+        this.lastLiveTextSeq.delete(sessionId);
+      }
+      this.broadcastToWatchers(sessionId, this.livePayload(sessionId, withText), LIVE_MAX_BUFFERED_BYTES);
+    }, delay);
+    timer.unref();
+    this.liveTimers.set(sessionId, timer);
+  }
+
+  private clearAllLive(): void {
+    const ids = this.live.clearAll();
+    for (const id of ids) this.scheduleLiveBroadcast(id);
+  }
+
+  // Busy flips can come in bursts across sessions; coalesce into one list refresh.
+  private scheduleSessionsUpdated(): void {
+    if (this.sessionsUpdatedTimer) return;
+    this.sessionsUpdatedTimer = setTimeout(() => {
+      this.sessionsUpdatedTimer = null;
+      this.broadcast({ type: "sessions_updated", timestamp: new Date().toISOString() });
+    }, 250);
+    this.sessionsUpdatedTimer.unref();
+  }
+
   private sendJson(res: http.ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
     const data = JSON.stringify(body);
-    res.writeHead(status, {
+    const headers: Record<string, string | number> = {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Robots-Tag": "noindex, nofollow",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       ...extraHeaders,
-    });
+    };
+    const acceptEncoding = String((res as { req?: http.IncomingMessage }).req?.headers["accept-encoding"] || "");
+    if (data.length > 8 * 1024 && /\bgzip\b/.test(acceptEncoding) && !headers["Content-Encoding"]) {
+      // Session details run to megabytes; over a phone's WAN link that's most of the wait.
+      zlib.gzip(Buffer.from(data, "utf8"), { level: 4 }, (err, gz) => {
+        if (res.headersSent || res.destroyed) return;
+        if (err) {
+          res.writeHead(status, headers);
+          res.end(data);
+          return;
+        }
+        res.writeHead(status, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding", "Content-Length": gz.length });
+        res.end(gz);
+      });
+      return;
+    }
+    res.writeHead(status, headers);
     res.end(data);
   }
 
@@ -1697,7 +1855,8 @@ export class RemoteAgentServer {
           const details = this.store.getSessionConversationAndArtifacts(sessionId, summary.cwd);
           const todos = this.store.getSessionTodos(sessionId);
           const reviews = this.store.listReviewComments(sessionId);
-          const streaming = this.bridge.getStreamingState(sessionId);
+          const streaming = this.live.get(sessionId);
+          const liveSeq = this.live.seqOf(sessionId);
 
           // Reconcile pending steering messages against admitted user turns in events.jsonl
           const userTurns = details.turns.filter((t) => t.role === "user");
@@ -1774,6 +1933,7 @@ export class RemoteAgentServer {
             todos,
             reviews,
             streaming,
+            liveSeq,
             pendingSteering: currentSteering,
           });
           return;
@@ -1937,11 +2097,7 @@ export class RemoteAgentServer {
             cwd: summary?.cwd,
             attachmentPaths,
             onEvent: (event) => {
-              this.broadcast({
-                type: "session_event",
-                sessionId,
-                event,
-              });
+              this.forwardSessionEvent(sessionId, event as Record<string, unknown>);
             },
           });
 

@@ -1704,8 +1704,9 @@ export class SessionStateStore {
     const subAgentsByCallId = new Map<string, SubAgentItem>();
     const subAgentsByAgentId = new Map<string, SubAgentItem>();
     const subAgentsByName = new Map<string, SubAgentItem>();
+    // Sub-agent turns interleave with root turns, so turn attribution is scoped per agent ("" = root/legacy).
     const parentByTurnKey = new Map<string, string>();
-    let currentTurnParentCallId: string | undefined;
+    const currentTurnParentCallIdByAgent = new Map<string, string>();
     let awaitingUserInput: PendingUserInput | null = null;
     let awaitingPlanApproval: PendingPlanApproval | null = null;
     let awaitingPermission: PendingPermissionRequest | null = null;
@@ -1766,10 +1767,15 @@ export class SessionStateStore {
             const pCallId =
               (typeof data.parentToolCallId === "string" && data.parentToolCallId) ||
               (evAgentId ? subAgentsByAgentId.get(evAgentId)?.toolCallId || evAgentId : undefined);
-            currentTurnParentCallId = pCallId;
+            const agentKey = evAgentId || "";
+            if (pCallId) {
+              currentTurnParentCallIdByAgent.set(agentKey, pCallId);
+            } else {
+              currentTurnParentCallIdByAgent.delete(agentKey);
+            }
             if (pCallId) {
               if (data.turnId !== undefined) {
-                parentByTurnKey.set(`${data.interactionId || ""}:${data.turnId}`, pCallId);
+                parentByTurnKey.set(`${agentKey}:${data.interactionId || ""}:${data.turnId}`, pCallId);
               }
               const sa = subAgentsByCallId.get(pCallId) || (evAgentId ? subAgentsByAgentId.get(evAgentId) : undefined);
               if (sa) {
@@ -1777,7 +1783,7 @@ export class SessionStateStore {
               }
             }
           } else if (type === "assistant.turn_end") {
-            currentTurnParentCallId = undefined;
+            currentTurnParentCallIdByAgent.delete(evAgentId || "");
           } else if (type === "user.message") {
             awaitingUserInput = null;
             const rawContent = String(data.content || "");
@@ -1819,12 +1825,13 @@ export class SessionStateStore {
               ? (data.toolRequests as Array<Record<string, unknown>>)
               : [];
 
-            const turnKey = `${data.interactionId || ""}:${data.turnId ?? ""}`;
+            const agentKey = evAgentId || "";
+            const turnKey = `${agentKey}:${data.interactionId || ""}:${data.turnId ?? ""}`;
             const turnParentCallId =
               (typeof data.parentToolCallId === "string" && data.parentToolCallId) ||
               (evAgentId ? subAgentsByAgentId.get(evAgentId)?.toolCallId || evAgentId : undefined) ||
               parentByTurnKey.get(turnKey) ||
-              currentTurnParentCallId ||
+              currentTurnParentCallIdByAgent.get(agentKey) ||
               undefined;
 
             // Preserve each assistant step chronologically so thoughts, tool calls, and messages appear in exact native order

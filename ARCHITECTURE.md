@@ -78,13 +78,22 @@ flowchart TB
 ### 4.1 Desktop App WebSocket Bridge (`DesktopAppBridge`)
 - Automatically discovers `~/.copilot/run/ws.port` and `~/.copilot/run/ws.token`.
 - Maintains a persistent, auto-reconnecting WebSocket connection to `github.exe`.
-- Forwards live `session_event`, `workspace_list`, `user_input_request`, `exit_plan_mode_request`, and `session_state_result` messages to connected mobile clients.
+- Forwards `workspace_list`, `user_input_request`, `exit_plan_mode_request`, and `session_state_result` messages to connected mobile clients. Session events reach phones in summarized form (see 4.1.1).
 - Executes mobile-initiated actions directly inside the Desktop App:
   - **Send Prompt / Comment**: `send_message` with `delivery_mode: "immediate"` (steers active session at next turn boundary) or `"enqueue"` (waits for current turn to finish).
   - **Send Annotated Images / Camera Photos**: Writes base64 image uploads from mobile to `~/.copilot/attachments/remote-agent/<session-id>/<timestamp>.png` and attaches them via `attachments: [{ type: "file", path }]`.
   - **Answer Blocked Questions**: `respond_to_user_input` (`session_id`, `request_id`, `answer`, `was_freeform`).
   - **Approve / Reject Plans**: `respond_to_exit_plan_mode` (`session_id`, `request_id`, `approved`, `feedback`, `selected_action`).
   - **Switch Mode / Model / Abort**: `set_session_mode`, `set_session_model`, `abort_session`.
+
+#### 4.1.1 Live progress to phones
+The desktop emits megabytes of events a minute (token deltas, Fusion `assistant.fusion_phase_activity` ticks, shell output). Phones get a summary instead of the raw stream:
+- **Watch**: a phone sends `{ type: "watch", sessionId }` for the session it shows and immediately receives that session's current `session_live` state. Phones that never send `watch` keep receiving events for every session.
+- **`session_live`**: `LiveActivityTracker` folds root-agent events (`assistant.message_delta`/`reasoning_delta`, whole `model.message`/`assistant.reasoning`, `assistant.intent`, Fusion phases) into one snapshot per session: `{ intent, phase, content, reasoning, textSeq }`. Updates go out at most every 350 ms, include text only when it changed, and are ordered by `seq` so phones drop stale ones. `live: null` means the turn ended.
+- **Compact `session_event`**: only events a phone reacts to (messages, turn boundaries, tool start/complete, idle/error/abort, sub-agent lifecycle, title/model changes) are forwarded. Each carries only short scalar fields, and the phone refetches session detail for content.
+- **Backpressure**: sockets with more than 2 MB buffered skip live frames rather than queue more.
+- **Busy status**: root `session.idle`/turn events update the session's running state at once, and the sessions list is pushed as `sessions_updated` (coalesced over 250 ms).
+- Session detail responses include the current `streaming` snapshot and `liveSeq`. JSON bodies over 8 KB are gzip-compressed for clients that accept it.
 
 ### 4.2 Session State Watcher & Artifact Indexer (`SessionStateStore`)
 - Reads `~/.copilot/data.db` (read-only) and scans `~/.copilot/session-state/` to build a unified list of all sessions (active, idle, project worktrees, and general chats).

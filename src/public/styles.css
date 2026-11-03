@@ -771,6 +771,13 @@ html, body {
 .native-cli-row > summary::-webkit-details-marker {
   display: none;
 }
+.native-cli-row.live-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  line-height: 1.4;
+}
 .native-cli-icon {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 10px;

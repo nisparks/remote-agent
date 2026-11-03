@@ -45,10 +45,6 @@ export class DesktopAppBridge extends EventEmitter {
   private busySessions = new Map<string, boolean>();
   /** The last model this bridge asked each session to switch to, to tell the app's echoes apart. */
   private lastSentModels = new Map<string, { model: string; at: number }>();
-  private streamingBuffers = new Map<
-    string,
-    { content: string; reasoning: string; updatedAt: number }
-  >();
 
   start(): void {
     this.stopping = false;
@@ -91,16 +87,6 @@ export class DesktopAppBridge extends EventEmitter {
 
   getLiveWorkspaces(): Map<string, Record<string, unknown>> {
     return this.liveWorkspaces;
-  }
-
-  getStreamingState(sessionId: string): { content: string; reasoning: string } | null {
-    const entry = this.streamingBuffers.get(sessionId);
-    if (!entry) return null;
-    if (Date.now() - entry.updatedAt > 120_000) {
-      this.streamingBuffers.delete(sessionId);
-      return null;
-    }
-    return { content: entry.content, reasoning: entry.reasoning };
   }
 
   private readConnectionInfo(): DesktopConnectionInfo | null {
@@ -225,36 +211,21 @@ export class DesktopAppBridge extends EventEmitter {
       if (sessionId) {
         if (!ev.agentId) {
           // Root turn events (sub-agents carry an agentId) say whether the session is mid-turn.
-          if (evType === "assistant.turn_start" || evType === "user.message") this.busySessions.set(sessionId, true);
-          else if (evType === "session.idle") this.busySessions.set(sessionId, false);
+          const busy =
+            evType === "assistant.turn_start" || evType === "user.message"
+              ? true
+              : evType === "session.idle"
+                ? false
+                : undefined;
+          if (busy !== undefined && this.busySessions.get(sessionId) !== busy) {
+            this.busySessions.set(sessionId, busy);
+            // workspace_list pushes can lag a turn; keep the session list's running flag current.
+            const liveSession = this.liveWorkspaces.get(sessionId)?.session as Record<string, unknown> | undefined;
+            if (liveSession && typeof liveSession === "object") liveSession.isRunning = busy;
+            this.emit("busy_changed", { sessionId, busy });
+          }
         }
-        if (evType === "assistant.message_delta") {
-          const delta = String(evData.deltaContent || "");
-          const buf = this.streamingBuffers.get(sessionId) || {
-            content: "",
-            reasoning: "",
-            updatedAt: Date.now(),
-          };
-          buf.content += delta;
-          buf.updatedAt = Date.now();
-          this.streamingBuffers.set(sessionId, buf);
-        } else if (evType === "assistant.reasoning_delta") {
-          const delta = String(evData.deltaContent || evData.delta || "");
-          const buf = this.streamingBuffers.get(sessionId) || {
-            content: "",
-            reasoning: "",
-            updatedAt: Date.now(),
-          };
-          buf.reasoning += delta;
-          buf.updatedAt = Date.now();
-          this.streamingBuffers.set(sessionId, buf);
-        } else if (
-          evType === "assistant.message" ||
-          evType === "assistant.turn_end" ||
-          evType === "user.message"
-        ) {
-          this.streamingBuffers.delete(sessionId);
-        } else if (evType === "session.model_change" && !ev.agentId) {
+        if (evType === "session.model_change" && !ev.agentId) {
           // Sub-agent switches (with an agentId) don't change the session's own model.
           const queued = this.queuedSelections.get(sessionId);
           this.queuedSelections.delete(sessionId);
