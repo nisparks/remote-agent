@@ -456,6 +456,48 @@ describe("model picker catalog coverage", () => {
     assert.deepEqual(withdrawn.models[0].contextTiers, [], "explicitly removed prices aren't filled back in");
   });
 
+  it("publishes AI credit rates per 1M tokens, splitting long context only when it's priced differently", () => {
+    const priced = normalizeDesktopCatalog({ models: [
+      { id: "flat", name: "Flat", billing: { tokenPrices: {
+        batchSize: 1000000, inputPrice: 200, outputPrice: 1000, cachePrice: 10, cacheReadPrice: 99,
+        cacheWritePrice: 250, cacheWrite1hPrice: 400, contextMax: 200000,
+        longContext: { inputPrice: 200, outputPrice: 1000, cachePrice: 10, cacheWritePrice: 250, contextMax: 936000 },
+      } } },
+      { id: "tiered", name: "Tiered", billing: { tokenPrices: {
+        batchSize: 1000, inputPrice: 0.01, outputPrice: 0.05, cacheReadPrice: 0.001, contextMax: 100000,
+        longContext: { inputPrice: 0.05, outputPrice: 0.25, cacheReadPrice: 0.005, contextMax: 1000000 },
+      } } },
+      { id: "free", name: "Free", billing: { tokenPrices: { batchSize: 0, inputPrice: 0, outputPrice: 0, cachePrice: 0 } } },
+      { id: "context-only", name: "Context only", billing: { tokenPrices: { contextMax: 200000, longContext: { contextMax: 1000000 } } } },
+      { id: "unpriced", name: "Unpriced" },
+    ] });
+    const pricing = (id: string) => priced.models.find((m) => m.id === id)!.pricing;
+    assert.deepEqual(pricing("flat"), [
+      { id: "default", label: "Default context", input: 200, cachedInput: 10, cacheWrite: 250, output: 1000 },
+    ], "matching long-context rates collapse into one row; the 1-hour cache write isn't a listed rate");
+    assert.deepEqual(pricing("tiered"), [
+      { id: "default", label: "Default context", threshold: 100000, input: 10, cachedInput: 1, output: 50 },
+      { id: "long_context", label: "Long context", threshold: 100000, input: 50, cachedInput: 5, output: 250 },
+    ]);
+    assert.deepEqual(pricing("free"), [{ id: "default", label: "Default context", input: 0, cachedInput: 0, output: 0 }]);
+    assert.equal(pricing("context-only"), undefined);
+    assert.equal(pricing("unpriced"), undefined);
+  });
+
+  it("keeps account rates when a session abbreviates billing, and drops them when it withdraws prices", () => {
+    const account = normalizeDesktopCatalog({ models: [{
+      id: "priced", name: "Priced", billing: { tokenPrices: { batchSize: 1000000, inputPrice: 100, outputPrice: 500 } },
+    }] });
+    const kept = applySessionModels(account, { models: [{ id: "priced", name: "Priced", billing: {} }] });
+    assert.deepEqual(kept.models[0].pricing, account.models[0].pricing);
+    const revised = applySessionModels(account, { models: [{
+      id: "priced", name: "Priced", billing: { tokenPrices: { batchSize: 1000000, inputPrice: 120, outputPrice: 600 } },
+    }] });
+    assert.deepEqual(revised.models[0].pricing?.map((t) => [t.input, t.output]), [[120, 600]]);
+    const withdrawn = applySessionModels(account, { models: [{ id: "priced", name: "Priced", billing: { tokenPrices: {} } }] });
+    assert.equal(withdrawn.models[0].pricing, undefined);
+  });
+
   it("lists new visible routing kinds without a fixed tier-name or execution-kind whitelist", () => {
     const next = normalizeDesktopCatalog({ models: [], auto_tiers: { defaultTier: "new-routing", tiers: [
       { id: "new-routing", displayName: "New routing", type: "next-generation", status: { pickerVisible: true } },

@@ -850,17 +850,21 @@ function handleLiveWsMessage(msg) {
 }
 
 // --- Back Gesture / History Overlay Management ---
+const OVERLAY_MODALS = ["newSessionModal", "modelRatesModal", "imageModal", "stlModal", "docModal", "qrModal"];
+// Full-screen dialogs that keep focus and screen readers out of the app behind them.
+const INERT_MODALS = new Set(["newSessionModal", "modelRatesModal"]);
+
 function pushOverlayHistory(name) {
   state.overlayDepth += 1;
   window.history.pushState({ overlay: name, depth: state.overlayDepth }, "");
 }
 
 function closeAnyOpenOverlay() {
-  for (const id of ["newSessionModal", "imageModal", "stlModal", "docModal", "qrModal"]) {
+  for (const id of OVERLAY_MODALS) {
     const el = document.getElementById(id);
     if (el && el.classList.contains("open")) {
       el.classList.remove("open");
-      if (id === "newSessionModal") document.querySelector(".app-shell")?.removeAttribute("inert");
+      if (INERT_MODALS.has(id)) document.querySelector(".app-shell")?.removeAttribute("inert");
       return true;
     }
   }
@@ -887,7 +891,7 @@ function closeModalWithHistory(modalId) {
   const el = document.getElementById(modalId);
   if (el && el.classList.contains("open")) {
     el.classList.remove("open");
-    if (modalId === "newSessionModal") document.querySelector(".app-shell")?.removeAttribute("inert");
+    if (INERT_MODALS.has(modalId)) document.querySelector(".app-shell")?.removeAttribute("inert");
     if (state.overlayDepth > 0 && window.history.state?.overlay) {
       state.overlayDepth = Math.max(0, state.overlayDepth - 1);
       window.history.back();
@@ -908,7 +912,7 @@ window.__handleAndroidBack = () => {
 
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    for (const id of ["newSessionModal", "imageModal", "stlModal", "docModal", "qrModal"]) {
+    for (const id of OVERLAY_MODALS) {
       const el = document.getElementById(id);
       if (el && el.classList.contains("open")) {
         e.preventDefault();
@@ -1689,6 +1693,176 @@ function renderModelCatalogStatus() {
     (stale ? "The desktop hasn't confirmed these options. They'll refresh on reconnect."
       : pending ? "Steering joins the current turn; the new model and level take effect once the turn ends." : "");
   el.style.display = el.textContent ? "" : "none";
+  renderModelRates();
+}
+
+// --- AI credit rates: each model's per-token prices, from the desktop's live Copilot catalog ---
+let modelRatesUnit = (() => {
+  try {
+    return localStorage.getItem("ra_model_rates_unit") === "usd" ? "usd" : "credits";
+  } catch {
+    return "credits";
+  }
+})();
+let modelRatesSignature = "";
+
+/** A rate per 1M tokens: AI credits worded like the desktop's model details, or USD (1 AI credit = $0.01). */
+function formatModelRate(credits, unit = "credits") {
+  if (typeof credits !== "number" || !Number.isFinite(credits)) return "—";
+  if (unit === "usd") {
+    const usd = credits / 100;
+    if (usd > 0 && usd < 0.001) return "<$0.001";
+    const digits = usd === 0 || usd >= 1 ? 2 : usd >= 0.1 ? 3 : 4;
+    return `$${usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: digits })}`;
+  }
+  if (credits > 0 && credits < 0.01) return "<0.01";
+  return credits.toLocaleString(undefined, { maximumFractionDigits: credits >= 100 ? 0 : credits >= 10 ? 1 : 2 });
+}
+
+function tokenCountLabel(tokens) {
+  if (tokens >= 1_000_000) return `${Number((tokens / 1_000_000).toFixed(1))}M`;
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+  return String(tokens);
+}
+
+function modelRateTable(model, unit) {
+  const tiers = model.pricing || [];
+  if (tiers.length === 0) return `<p class="rates-note">Rates not published.</p>`;
+  const columns = [
+    ["input", "Input"],
+    ["cachedInput", "Cached"],
+    ...(tiers.some((t) => t.cacheWrite !== undefined) ? [["cacheWrite", "Cache write"]] : []),
+    ["output", "Output"],
+  ];
+  const rows = tiers
+    .map((t) => {
+      // Long-context rates apply once the prompt passes the threshold.
+      const size = t.threshold
+        ? `${t.id === "long_context" ? ">" : "≤"} ${tokenCountLabel(t.threshold)}`
+        : tiers.length > 1 ? t.label : "Any size";
+      const cells = columns.map(([key]) => `<td>${escapeHtml(formatModelRate(t[key], unit))}</td>`).join("");
+      return `<tr><th scope="row">${escapeHtml(size)}</th>${cells}</tr>`;
+    })
+    .join("");
+  const head = columns.map(([, label]) => `<th scope="col">${label}</th>`).join("");
+  return `<table class="rates-table"><thead><tr><th scope="col">Prompt</th>${head}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function modelRateCard(model, { current, reason, unit }) {
+  const unavailable = model.enabled === false;
+  const tags = [
+    current ? `<span class="rates-tag current">In use</span>` : "",
+    model.badge ? `<span class="rates-tag" title="Premium request multiplier">${escapeHtml(model.badge)}</span>` : "",
+    model.discountPercent ? `<span class="rates-tag deal">${escapeHtml(String(model.discountPercent))}% off</span>` : "",
+    unavailable ? `<span class="rates-tag muted">Not available</span>` : "",
+  ].join("");
+  const why = unavailable ? reason || model.policyTerms : "";
+  return `<article class="rates-card${current ? " current" : ""}${unavailable ? " unavailable" : ""}"${current ? ' id="modelRatesCurrent"' : ""}>
+    <div class="rates-card-head"><strong>${escapeHtml(model.name || model.id)}</strong><span class="rates-tags">${tags}</span></div>
+    ${modelRateTable(model, unit)}${why ? `<p class="rates-note">${escapeHtml(why)}</p>` : ""}
+  </article>`;
+}
+
+/** Auto / Copilot Fusion: no per-token price of its own, only the discounts and offers the catalog lists. */
+function autoRateCard(catalog, selection) {
+  const auto = (catalog.models || []).find((m) => m.id === "auto");
+  if (!auto) return "";
+  const hasFusion = offersCopilotFusion(catalog);
+  const label = catalog.picker?.autoLabel || (hasFusion ? "Copilot Fusion" : "Auto");
+  const current = selection?.model === "auto";
+  const listed = catalog.picker?.autoTiers || (catalog.autoTiers || []).filter((t) => t.visible).map((t) => t.id);
+  const levels = (catalog.autoTiers || []).filter((t) => t.enabled && listed.includes(t.id));
+  const levelHtml = levels
+    .map((t) => {
+      const inUse = current && t.id === selection.autoTier;
+      const deal = t.promo?.discountPercent ? ` <span class="rates-tag deal">${escapeHtml(String(t.promo.discountPercent))}% off</span>` : "";
+      return `<li${inUse ? ' class="current"' : ""}><strong>${escapeHtml(t.name)}</strong>${inUse ? ` <span class="rates-tag current">In use</span>` : ""}${deal}${
+        t.promo?.message ? `<div class="rates-note">${escapeHtml(t.promo.message)}</div>` : ""
+      }</li>`;
+    })
+    .join("");
+  // Like the desktop picker, Fusion shows its levels' offers rather than Auto's own discount.
+  const discount = !hasFusion && auto.discountPercent ? `<span class="rates-tag deal">${escapeHtml(String(auto.discountPercent))}% off</span>` : "";
+  return `<article class="rates-card${current ? " current" : ""}${auto.enabled === false ? " unavailable" : ""}"${current ? ' id="modelRatesCurrent"' : ""}>
+    <div class="rates-card-head"><strong>${escapeHtml(label)}</strong><span class="rates-tags">${current ? `<span class="rates-tag current">In use</span>` : ""}${discount}</span></div>
+    <p class="rates-note">No fixed per-token rate: cost follows the models it chooses for each request.</p>
+    ${levelHtml ? `<ul class="rates-levels">${levelHtml}</ul>` : ""}
+  </article>`;
+}
+
+/** The desktop picker's order: featured models, "More models", then disabled ones. */
+function modelRatesOrder(catalog, currentModel) {
+  const models = (catalog.models || []).filter((m) => m.id !== "auto");
+  const byId = new Map(models.map((m) => [m.id, m]));
+  const picker = catalog.picker;
+  const ids = picker
+    ? [...(picker.featured || []), ...(picker.more || []), ...(picker.disabled || []).map((d) => d.id)]
+    : [...models.filter((m) => m.enabled !== false), ...models.filter((m) => m.enabled === false)].map((m) => m.id);
+  if (currentModel && byId.has(currentModel) && !ids.includes(currentModel)) ids.unshift(currentModel);
+  return [...new Set(ids)].map((id) => byId.get(id)).filter(Boolean);
+}
+
+function renderModelRates({ scrollToCurrent = false } = {}) {
+  const modal = document.getElementById("modelRatesModal");
+  const list = document.getElementById("modelRatesList");
+  const source = document.getElementById("modelRatesSource");
+  if (!modal?.classList.contains("open") || !list || !source) return;
+  const host = state.activePeerId || "";
+  const catalog = activeModelCatalog();
+  const loading = modelCatalogRequest?.host === host ||
+    (sessionModelCatalogLoading?.sessionId === state.activeSessionId && sessionModelCatalogLoading?.host === host);
+  const selection = state.activeSessionId ? state.activeSession?.pendingModel || state.activeSession || null : null;
+  const hostname = state.hostStatus?.hostname || "";
+  const signature = JSON.stringify([catalogSignature(catalog), modelRatesUnit, selection?.model || "", selection?.autoTier || "",
+    loading, modelCatalogHost === host ? modelCatalogError : "", hostname]);
+  if (signature === modelRatesSignature && !scrollToCurrent) return;
+  modelRatesSignature = signature;
+
+  for (const [id, unit] of [["modelRatesUnitCredits", "credits"], ["modelRatesUnitUsd", "usd"]]) {
+    const button = document.getElementById(id);
+    button?.setAttribute("aria-pressed", String(modelRatesUnit === unit));
+    button?.classList.toggle("btn-primary", modelRatesUnit === unit);
+  }
+  if (!catalog) {
+    const error = modelCatalogHost === host ? modelCatalogError : "";
+    source.textContent = loading ? "Loading rates from the desktop..." : error ? `Couldn't load rates: ${error}` : "Rates unavailable.";
+    list.innerHTML = "";
+    return;
+  }
+  const scope = catalog === state.modelCatalog ? "" : " for this session";
+  source.textContent = `${modelRatesUnit === "usd" ? "USD" : "AI credits"} per 1M tokens · 1 AI credit = $0.01 · ` +
+    `From ${hostname ? `${hostname}'s` : "the desktop's"} Copilot catalog${scope}${catalog.stale ? " (cached)" : ""}.`;
+  const reasons = new Map((catalog.picker?.disabled || []).map((d) => [d.id, d.reason]));
+  const cards = modelRatesOrder(catalog, selection?.model).map((m) =>
+    modelRateCard(m, { current: selection?.model === m.id, reason: reasons.get(m.id), unit: modelRatesUnit })
+  );
+  list.innerHTML = autoRateCard(catalog, selection) + cards.join("") ||
+    `<p class="rates-note">The desktop hasn't listed any models.</p>`;
+  if (scrollToCurrent) document.getElementById("modelRatesCurrent")?.scrollIntoView?.({ block: "center" });
+}
+
+function openModelRates() {
+  const modal = document.getElementById("modelRatesModal");
+  if (!modal) return;
+  if (!modal.classList.contains("open")) {
+    modal.classList.add("open");
+    pushOverlayHistory("modelRatesModal");
+  }
+  document.querySelector(".app-shell")?.setAttribute("inert", "");
+  renderModelRates({ scrollToCurrent: true });
+  void loadModelCatalog();
+  if (state.activeSessionId) void loadSessionModelCatalog(state.activeSessionId);
+  document.getElementById("closeModelRatesBtn")?.focus();
+}
+
+function setModelRatesUnit(unit) {
+  modelRatesUnit = unit === "usd" ? "usd" : "credits";
+  try {
+    localStorage.setItem("ra_model_rates_unit", modelRatesUnit);
+  } catch {
+    // Private mode or a full store: the choice just won't be remembered.
+  }
+  renderModelRates();
 }
 
 function defaultEffortFor(model) {
@@ -4144,7 +4318,9 @@ function renderQuotaDrawerCard() {
       <span>Used: <strong>${p.percentUsed}%</strong> (${formatCompactNum(p.used)} / ${formatCompactNum(p.entitlement)})</span>
       <span style="color:#4ade80;font-weight:600;">${p.percentRemaining}% left</span>
     </div>
+    <button id="drawerModelRatesBtn" class="btn btn-sm quota-rates-btn" type="button">AI credit rates per model</button>
   `;
+  document.getElementById("drawerModelRatesBtn")?.addEventListener("click", openModelRates);
 }
 
 function renderTodosAndMcps() {
@@ -4212,7 +4388,18 @@ function renderTodosAndMcps() {
       `
       : "";
 
-    quotaEl.innerHTML = quotaCardHtml + sessionUsageHtml + planDocHtml;
+    const ratesCardHtml = `
+        <div class="turn-card" style="padding: 11px 14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong>🏷️ AI credit rates per model</strong>
+            <button id="openModelRatesFromQuotaBtn" class="btn btn-sm" type="button">View rates</button>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary);">Input, cached, and output prices for every model this desktop offers.</div>
+        </div>
+      `;
+
+    quotaEl.innerHTML = quotaCardHtml + ratesCardHtml + sessionUsageHtml + planDocHtml;
+    document.getElementById("openModelRatesFromQuotaBtn")?.addEventListener("click", openModelRates);
     document.getElementById("openPlanMdBtn")?.addEventListener("click", () => {
       if (planArt) openDocViewerModal(planArt);
     });
@@ -5082,6 +5269,11 @@ function setupEventListeners() {
   document.getElementById("sessionContextTierSelect")?.addEventListener("change", (e) => {
     updateSessionConfig({ contextTier: e.target.value });
   });
+
+  document.getElementById("sessionModelRatesBtn")?.addEventListener("click", openModelRates);
+  document.getElementById("closeModelRatesBtn")?.addEventListener("click", () => closeModalWithHistory("modelRatesModal"));
+  document.getElementById("modelRatesUnitCredits")?.addEventListener("click", () => setModelRatesUnit("credits"));
+  document.getElementById("modelRatesUnitUsd")?.addEventListener("click", () => setModelRatesUnit("usd"));
 
   document.getElementById("abortSessionBtn")?.addEventListener("click", async () => {
     if (!state.activeSessionId) return;

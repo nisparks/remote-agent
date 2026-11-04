@@ -841,6 +841,10 @@ html, body {
   background: #21262d;
   overflow: hidden;
 }
+.quota-rates-btn {
+  align-self: flex-start;
+  margin-top: 2px;
+}
 .quota-bar-fill {
   height: 100%;
   border-radius: 999px;
@@ -1151,6 +1155,16 @@ html, body {
   background: var(--bg-elevated);
   color: var(--text-primary);
 }
+button.composer-icon-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+}
+button.composer-icon-btn:focus-visible {
+  outline: 2px solid #58a6ff;
+  outline-offset: 2px;
+}
 .composer-meta-select {
   background: transparent;
   border: none;
@@ -1172,6 +1186,35 @@ html, body {
 .new-session-help { color: var(--text-secondary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .new-session-status { font-size: 13px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .new-session-status.error { color: var(--danger, #f85149); }
+/* AI credit rates per model */
+.modal-body.rates-body { overflow-y: auto; align-items: stretch; justify-content: flex-start; padding: 0; }
+.rates-panel { width: 100%; max-width: 640px; margin: 0 auto; padding: 14px 12px calc(16px + var(--safe-bottom)); box-sizing: border-box; }
+.rates-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.rates-toolbar .rates-help { flex: 1 1 220px; margin: 0; }
+.rates-units { display: inline-flex; gap: 4px; flex-shrink: 0; }
+.rates-units .btn { min-height: 32px; }
+.rates-help { color: var(--text-secondary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.rates-help a { color: var(--accent-hover); }
+.rates-list { display: flex; flex-direction: column; gap: 10px; }
+.rates-card { border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-card); padding: 10px 12px; min-width: 0; }
+.rates-card.current { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.rates-card.unavailable { opacity: 0.7; }
+.rates-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; font-size: 13.5px; }
+.rates-tags { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.rates-tag { font-size: 10.5px; line-height: 1; padding: 3px 6px; border-radius: 999px; border: 1px solid var(--border-strong); color: var(--text-secondary); white-space: nowrap; }
+.rates-tag.current { border-color: var(--accent); color: var(--accent-hover); }
+.rates-tag.deal { border-color: rgba(63, 185, 80, 0.6); color: var(--success); }
+.rates-tag.muted { color: var(--text-muted); }
+.rates-note { margin: 4px 0 0; color: var(--text-secondary); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.rates-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12px; font-variant-numeric: tabular-nums; }
+.rates-table th, .rates-table td { padding: 5px 4px; text-align: right; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.rates-table thead th { border-top: 0; color: var(--text-muted); font-size: 10.5px; font-weight: 600; vertical-align: bottom; }
+.rates-table th:first-child { text-align: left; width: 26%; }
+.rates-table tbody th { color: var(--text-secondary); font-weight: 500; }
+.rates-table td { color: var(--text-primary); }
+.rates-levels { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
+.rates-levels li { padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; }
+.rates-levels li.current { border-color: var(--accent); }
 .composer-meta-select option,
 .composer-meta-select optgroup {
   background: var(--bg-elevated);

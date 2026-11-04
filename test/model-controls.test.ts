@@ -54,6 +54,7 @@ class Element {
     toggle: (name: string, value: boolean) => value ? this.classes.add(name) : this.classes.delete(name),
     add: (name: string) => this.classes.add(name),
     remove: (name: string) => this.classes.delete(name),
+    contains: (name: string) => this.classes.has(name),
   };
   setAttribute(name: string, value: string) { this.attributes.set(name, value); }
   addEventListener(name: string, fn: (event: { target: Element }) => unknown) {
@@ -85,10 +86,11 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
   };
   const context = vm.createContext({
     localStorage: { getItem: () => null },
-    window: { addEventListener() {} },
+    window: { addEventListener() {}, history: { state: null, pushState() {}, back() {} } },
     console: { warn() {} },
     document: {
       getElementById: (id: string) => elements.get(id) || null,
+      querySelector: () => null,
       querySelectorAll: () => [],
       addEventListener() {},
     },
@@ -127,6 +129,7 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
       }
     },
     activeCatalog: activeModelCatalog,
+    formatRate: formatModelRate,
     selection() { return state.activeSession; },
     description() { return describeModelSelection(state.activeSession); }
   })`, context) as {
@@ -138,6 +141,7 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
     event: (event: Record<string, unknown>) => void;
     settled: () => Promise<void>;
     activeCatalog: () => ModelCatalog;
+    formatRate: (credits: number | undefined, unit?: string) => string;
     selection: () => Session;
     description: () => string;
   };
@@ -418,5 +422,93 @@ describe("mobile Copilot Fusion controls", () => {
     }
     assert.equal(reads.length, 10);
     assert.ok(reads.every((url) => url.endsWith("?refresh=1")));
+  });
+});
+
+describe("mobile AI credit rates", () => {
+  const tieredPrices = {
+    batchSize: 1000000, inputPrice: 10, cachePrice: 1, cacheWritePrice: 12.5, outputPrice: 50, contextMax: 100000,
+    longContext: { inputPrice: 50, cachePrice: 5, cacheWritePrice: 62.5, outputPrice: 250, contextMax: 1000000 },
+  };
+  const rawPriced = (flatInput = 175) => ({
+    models: [
+      { id: "auto", name: "Auto", billing: { discountPercent: 10 } },
+      { id: "tiered-model", name: "Tiered Model", supportedReasoningEfforts: ["low", "high"], billing: { multiplier: 1, tokenPrices: tieredPrices } },
+      { id: "flat-model", name: "Flat Model", billing: { tokenPrices: { batchSize: 1000000, inputPrice: flatInput, cachePrice: 17.5, outputPrice: 1400 } } },
+      { id: "free-model", name: "Free Model", billing: { tokenPrices: { batchSize: 0, inputPrice: 0, cachePrice: 0, outputPrice: 0 } } },
+      { id: "unpriced-model", name: "Unpriced Model" },
+      {
+        id: "blocked-model", name: "Blocked Model", policy: { state: "disabled", terms: "Ask an admin." },
+        billing: { tokenPrices: { batchSize: 1000000, inputPrice: 400, outputPrice: 2000 } },
+      },
+    ],
+    auto_tiers: {
+      defaultTier: "balance",
+      tiers: [
+        { id: "balance", displayName: "Standard", type: "auto",
+          billing: { promo: { discountPercent: 30, message: "30% off Fusion usage.", endsAt: "2999-01-01T00:00:00Z" } } },
+        { id: "hydrafusion", displayName: "High", type: "fusion" },
+        { id: "fast", displayName: "Fast", type: "auto", status: { pickerVisible: false } },
+      ],
+    },
+  });
+  const priced = normalizeDesktopCatalog(rawPriced());
+  const cards = (html: string) => html.split("<article").slice(1);
+  const card = (html: string, name: string) => cards(html).find((c) => c.includes(`<strong>${name}</strong>`)) || "";
+
+  it("formats rates like the desktop's model details, or in USD at 1 AI credit = $0.01", () => {
+    const ui = harness(manual, priced);
+    assert.deepEqual([200, 12.5, 1.234, 0, 0.004, undefined].map((v) => ui.formatRate(v)), ["200", "12.5", "1.23", "0", "<0.01", "—"]);
+    assert.deepEqual([200, 12.5, 1.25, 0, 0.05].map((v) => ui.formatRate(v, "usd")), ["$2.00", "$0.125", "$0.0125", "$0.00", "<$0.001"]);
+  });
+
+  it("opens from the composer with every listed model's published rates and the current model highlighted", async () => {
+    const ui = harness({ model: "tiered-model", reasoningEffort: "high" }, priced);
+    await ui.el("sessionModelRatesBtn").dispatch("click");
+    assert.ok(ui.el("modelRatesModal").classes.has("open"));
+    assert.match(ui.el("modelRatesSource").textContent, /^AI credits per 1M tokens · 1 AI credit = \$0\.01/);
+    const html = ui.el("modelRatesList").innerHTML;
+
+    const fusion = cards(html)[0];
+    assert.match(fusion, /<strong>Copilot Fusion<\/strong>/);
+    assert.match(fusion, /No fixed per-token rate/);
+    assert.match(fusion, /Standard<\/strong> <span class="rates-tag deal">30% off/);
+    assert.match(fusion, /30% off Fusion usage\./);
+    assert.match(fusion, /High/);
+    assert.doesNotMatch(fusion, /Fast|10% off/);
+
+    const tiered = card(html, "Tiered Model");
+    assert.match(tiered, /class="rates-card current"[^>]*id="modelRatesCurrent"/);
+    assert.match(tiered, /In use/);
+    assert.match(tiered, /Cache write/);
+    assert.match(tiered, /≤ 100K<\/th><td>10<\/td><td>1<\/td><td>12\.5<\/td><td>50<\/td>/);
+    assert.match(tiered, /&gt; 100K<\/th><td>50<\/td><td>5<\/td><td>62\.5<\/td><td>250<\/td>/);
+
+    const flat = card(html, "Flat Model");
+    assert.doesNotMatch(flat, /Cache write/, "unpublished columns are left out");
+    assert.match(flat, new RegExp(`Any size</th><td>175</td><td>17\\.5</td><td>${ui.formatRate(1400)}</td>`));
+    assert.match(card(html, "Free Model"), /<td>0<\/td><td>0<\/td><td>0<\/td>/);
+    assert.match(card(html, "Unpriced Model"), /Rates not published\./);
+    const blocked = cards(html).at(-1)!;
+    assert.match(blocked, /Blocked Model[\s\S]*Not available[\s\S]*Ask an admin\./);
+    assert.match(blocked, /<td>400<\/td><td>—<\/td><td>2,?000<\/td>/);
+  });
+
+  it("switches to USD, follows catalog updates, and closes", async () => {
+    const ui = harness({ model: "auto", autoTier: "hydrafusion" }, priced);
+    await ui.el("sessionModelRatesBtn").dispatch("click");
+    assert.match(cards(ui.el("modelRatesList").innerHTML)[0], /<li class="current"><strong>High<\/strong> <span class="rates-tag current">In use/);
+
+    await ui.el("modelRatesUnitUsd").dispatch("click");
+    assert.equal(ui.el("modelRatesUnitUsd").attributes.get("aria-pressed"), "true");
+    assert.equal(ui.el("modelRatesUnitCredits").attributes.get("aria-pressed"), "false");
+    assert.match(ui.el("modelRatesSource").textContent, /^USD per 1M tokens/);
+    assert.match(card(ui.el("modelRatesList").innerHTML, "Tiered Model"), /<td>\$0\.10<\/td><td>\$0\.01<\/td><td>\$0\.125<\/td><td>\$0\.50<\/td>/);
+
+    ui.catalog(normalizeDesktopCatalog(rawPriced(250)));
+    assert.match(card(ui.el("modelRatesList").innerHTML, "Flat Model"), /Any size<\/th><td>\$2\.50<\/td>/);
+
+    await ui.el("closeModelRatesBtn").dispatch("click");
+    assert.ok(!ui.el("modelRatesModal").classes.has("open"));
   });
 });

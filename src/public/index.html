@@ -194,6 +194,9 @@
                   <option value="default">Standard ctx</option>
                   <option value="long_context">Long ctx</option>
                 </select>
+                <button id="sessionModelRatesBtn" type="button" class="composer-icon-btn" title="AI credit rates per model" aria-label="AI credit rates per model">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
+                </button>
                 <span id="sessionModelCatalogStatus" class="composer-context-text" role="status" style="display: none;"></span>
                 <select id="deliveryModeSelect" class="composer-meta-select" title="Message delivery mode">
                   <option value="immediate">Steer now</option>
@@ -260,6 +263,28 @@
         <div id="newSessionStatus" class="new-session-status" role="status" aria-live="polite"></div>
         <button id="createSessionBtn" class="btn btn-primary" type="submit">Create chat</button>
       </form>
+    </div>
+  </div>
+
+  <div id="modelRatesModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modelRatesTitle">
+    <div class="modal-header">
+      <strong id="modelRatesTitle">AI credit rates</strong>
+      <button id="closeModelRatesBtn" class="btn btn-sm" type="button">Close</button>
+    </div>
+    <div class="modal-body rates-body">
+      <div class="rates-panel">
+        <div class="rates-toolbar">
+          <p id="modelRatesSource" class="rates-help" role="status"></p>
+          <div class="rates-units" role="group" aria-label="Show rates in">
+            <button id="modelRatesUnitCredits" class="btn btn-sm" type="button" aria-pressed="true">AI credits</button>
+            <button id="modelRatesUnitUsd" class="btn btn-sm" type="button" aria-pressed="false">USD</button>
+          </div>
+        </div>
+        <div id="modelRatesList" class="rates-list"></div>
+        <p class="rates-help">
+          <a href="https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing" target="_blank" rel="noopener">How AI credits are billed (GitHub Docs)</a>
+        </p>
+      </div>
     </div>
   </div>
 

@@ -10,6 +10,19 @@ export interface CatalogContextTier {
   contextLabel: string | null;
 }
 
+/** Published AI credit rates for one context tier, per 1M tokens (1 AI credit = $0.01 USD). */
+export interface CatalogPriceTier {
+  /** "default", or "long_context" for prompts beyond `threshold`. */
+  id: string;
+  label: string;
+  /** Prompt size in input tokens that splits the default and long-context rates. */
+  threshold?: number;
+  input?: number;
+  cachedInput?: number;
+  cacheWrite?: number;
+  output?: number;
+}
+
 export interface CatalogModel {
   id: string;
   name: string;
@@ -42,6 +55,8 @@ export interface CatalogModel {
   /** The tag the desktop shows beside the name: "Research preview" or a multiplier such as "3x". */
   badge?: string;
   discountPercent?: number;
+  /** The service's per-token AI credit rates, by context tier. Undefined when it publishes none. */
+  pricing?: CatalogPriceTier[];
 }
 
 export interface CatalogAutoTier {
@@ -260,6 +275,47 @@ function contextInfo(m: Record<string, unknown>): {
   };
 }
 
+/** A published price as AI credits per 1M tokens. Prices are quoted per `batchSize` tokens; without one, as-is. */
+function perMillion(price: unknown, batchSize: number | undefined): number | undefined {
+  const value = finite(price);
+  if (value === undefined || value < 0) return undefined;
+  const rate = batchSize !== undefined && batchSize > 0 ? (value * 1_000_000) / batchSize : value;
+  return Math.round(rate * 1e6) / 1e6;
+}
+
+const RATE_KEYS = ["input", "cachedInput", "cacheWrite", "output"] as const;
+type Rates = Partial<Record<(typeof RATE_KEYS)[number], number>>;
+
+function tierRates(raw: Record<string, unknown>, batchSize: number | undefined): Rates {
+  const all: Rates = {
+    input: perMillion(raw.inputPrice, batchSize),
+    cachedInput: perMillion(raw.cachePrice ?? raw.cacheReadPrice, batchSize),
+    cacheWrite: perMillion(raw.cacheWritePrice, batchSize),
+    output: perMillion(raw.outputPrice, batchSize),
+  };
+  return Object.fromEntries(Object.entries(all).filter(([, v]) => v !== undefined));
+}
+
+/**
+ * The model's AI credit rates, as the desktop's model details price them. A separate long-context row
+ * appears only when its rates differ; the default tier's `contextMax` is the prompt size that splits them.
+ */
+function priceTiers(m: Record<string, unknown>): CatalogPriceTier[] | undefined {
+  const prices = obj(m.billing).tokenPrices;
+  if (!isObj(prices)) return undefined;
+  const batchSize = finite(prices.batchSize);
+  const base = tierRates(prices, batchSize);
+  const longRaw = isObj(prices.longContext) ? prices.longContext : undefined;
+  const long = longRaw ? tierRates(longRaw, finite(longRaw.batchSize) ?? batchSize) : {};
+  const split = Object.keys(long).length > 0 && RATE_KEYS.some((k) => long[k] !== base[k]);
+  const threshold = split ? finite(prices.contextMax) : undefined;
+  const at = threshold !== undefined && threshold > 0 ? { threshold } : {};
+  const tiers: CatalogPriceTier[] = [];
+  if (Object.keys(base).length > 0) tiers.push({ id: "default", label: "Default context", ...at, ...base });
+  if (split) tiers.push({ id: "long_context", label: "Long context", ...at, ...long });
+  return tiers.length > 0 ? tiers : undefined;
+}
+
 /** A promotion the desktop would show: a valid discount (or a "spotlight" with a message) that hasn't ended. */
 function activePromo(raw: unknown): { discountPercent: number; message?: string; startsAt?: string; endsAt: string } | undefined {
   if (!isObj(raw)) return undefined;
@@ -335,6 +391,7 @@ export function normalizeModel(raw: unknown): CatalogModel | null {
     multiplier,
     badge: id === AUTO_MODEL_ID ? undefined : multiplier !== undefined ? `${multiplier}x` : undefined,
     discountPercent: promo && promo.discountPercent > 0 ? promo.discountPercent : num(billing.discountPercent),
+    pricing: priceTiers(m),
   };
 }
 
@@ -434,6 +491,7 @@ export function applySessionModels(account: ModelCatalog, raw: unknown, sessionI
       contextLabel: context.contextLabel ?? undefined, contextTiers: context.tiers, contextLimits,
       ...(has(billing, "multiplier") ? { multiplier: own.multiplier, badge: own.badge } : {}),
       ...(has(billing, "promo", "discountPercent") ? { discountPercent: own.discountPercent } : {}),
+      ...(has(billing, "tokenPrices") ? { pricing: own.pricing } : {}),
       ...(!enabled ? { discountPercent: undefined } : {}),
     });
   }
