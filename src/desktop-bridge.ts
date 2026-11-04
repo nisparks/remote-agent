@@ -17,6 +17,20 @@ export interface DesktopConnectionInfo {
   token: string;
 }
 
+export interface DesktopProject {
+  id: string;
+  name: string;
+  containerKind: "repository" | "folder";
+  mainRepoPath: string;
+  githubOwner?: string;
+  githubRepo?: string;
+}
+
+export interface CreatedWorkspace {
+  id: string;
+  displayPath: string;
+}
+
 export class DesktopAppBridge extends EventEmitter {
   private ws: WebSocket | null = null;
   private connected = false;
@@ -53,6 +67,7 @@ export class DesktopAppBridge extends EventEmitter {
 
   stop(): void {
     this.stopping = true;
+    this.emit("disconnected");
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -156,6 +171,7 @@ export class DesktopAppBridge extends EventEmitter {
       };
 
       ws.onclose = () => {
+        this.emit("disconnected");
         this.connected = false;
         this.ws = null;
         this.emit("status", { connected: false, port: null, pid: null });
@@ -172,8 +188,10 @@ export class DesktopAppBridge extends EventEmitter {
   }
 
   private handleServerMessage(msg: Record<string, unknown>): void {
+    this.emit("desktop_message", msg);
     const type = String(msg.type || "");
-    const reqId = typeof msg.request_id === "string" ? msg.request_id : undefined;
+    const reqId = typeof msg.request_id === "string" ? msg.request_id
+      : typeof msg.client_request_id === "string" ? msg.client_request_id : undefined;
     const isOwnReply = reqId !== undefined && this.pendingRequests.has(reqId);
 
     if (reqId && this.pendingRequests.has(reqId)) {
@@ -336,6 +354,130 @@ export class DesktopAppBridge extends EventEmitter {
         reject(new Error("Failed to send message over Desktop WebSocket"));
       }
     });
+  }
+
+  /** Inventory and workspace-ready notifications do not always echo request_id. */
+  private waitForReply(
+    payload: Record<string, unknown>,
+    accept: (message: Record<string, unknown>) => boolean,
+    timeoutMs = 15_000
+  ): Promise<Record<string, unknown>> {
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.off("desktop_message", onMessage);
+        this.off("disconnected", onDisconnect);
+      };
+      const fail = (error: Error) => { cleanup(); reject(error); };
+      const onDisconnect = () => fail(new Error("Desktop disconnected during creation. Check the session list before trying again."));
+      const onMessage = (message: Record<string, unknown>) => {
+        try {
+          if (message.type === "error" && message.request_id === payload.request_id) {
+            throw new Error(String(message.message || "Desktop request failed"));
+          }
+          if (accept(message)) { cleanup(); resolve(message); }
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
+        }
+      };
+      const timer = setTimeout(() => fail(new Error(`Timed out waiting for Desktop response to ${payload.type}. Check the session list before trying again.`)), timeoutMs);
+      this.on("desktop_message", onMessage);
+      this.on("disconnected", onDisconnect);
+      if (!this.sendRaw(payload)) fail(new Error("Desktop GitHub Copilot app is not connected"));
+    });
+  }
+
+  async listProjects(): Promise<DesktopProject[]> {
+    const reply = await this.waitForReply(
+      // Creation only needs local identity/path fields. Hydration waits for remote GitHub metadata.
+      { type: "list_projects", request_id: crypto.randomUUID() },
+      (m) => m.type === "project_list" && Array.isArray(m.projects)
+    );
+    return (reply.projects as unknown[]).flatMap((value) => {
+      if (!value || typeof value !== "object") return [];
+      const p = value as Record<string, unknown>;
+      if (typeof p.id !== "string" || typeof p.name !== "string" || typeof p.mainRepoPath !== "string" ||
+          !path.isAbsolute(p.mainRepoPath) || !["repository", "folder"].includes(String(p.containerKind))) return [];
+      return [{
+        id: p.id, name: p.name, mainRepoPath: p.mainRepoPath,
+        containerKind: p.containerKind as DesktopProject["containerKind"],
+        githubOwner: typeof p.githubOwner === "string" ? p.githubOwner : undefined,
+        githubRepo: typeof p.githubRepo === "string" ? p.githubRepo : undefined,
+      }];
+    });
+  }
+
+  async getStorageLocation(): Promise<string> {
+    const reply = await this.waitForReply(
+      { type: "get_storage_location", request_id: crypto.randomUUID() },
+      (m) => m.type === "storage_location"
+    );
+    if (typeof reply.path !== "string" || !path.isAbsolute(reply.path)) {
+      throw new Error("Desktop did not provide a local project storage directory");
+    }
+    return reply.path;
+  }
+
+  async registerProject(payload: Record<string, unknown>): Promise<DesktopProject> {
+    const reply = await this.request({ ...payload, open_session: false }, 300_000,
+      (m) => ["project_created", "project_create_failed", "project_requires_init"].includes(String(m.type)));
+    if (reply.type !== "project_created") {
+      throw new Error(String(reply.message || "The desktop could not register this project."));
+    }
+    const p = reply.project as Partial<DesktopProject> | undefined;
+    if (!p?.id || !p.name || !p.mainRepoPath || !["repository", "folder"].includes(String(p.containerKind))) {
+      throw new Error("Desktop returned an incomplete project. Check its repository list before trying again.");
+    }
+    return p as DesktopProject;
+  }
+
+  async createWorkspace(project: DesktopProject, requestId: string, name: string): Promise<CreatedWorkspace> {
+    let workspace: CreatedWorkspace | undefined;
+    let ready = false;
+    await this.waitForReply({
+      type: project.containerKind === "folder" ? "create_folder_workspace" : "create_worktree_workspace",
+      project_id: project.id, workspace_id: requestId, request_id: requestId, name, defer_init: false,
+    }, (m) => {
+      if (m.type === "workspace_created" && m.request_id === requestId) {
+        const w = m.workspace as Record<string, unknown> | undefined;
+        if (w?.id !== requestId || typeof w.displayPath !== "string") {
+          throw new Error("Desktop returned an incomplete workspace");
+        }
+        workspace = { id: requestId, displayPath: w.displayPath };
+        ready ||= w.isInitialized === true || project.containerKind === "folder";
+      }
+      if (m.type === "workspace_init_progress" && m.workspace_id === requestId) {
+        if (m.step === "failed" || m.step === "session_start_canceled") {
+          throw new Error(String(m.error || m.message || "Workspace initialization failed"));
+        }
+        ready ||= m.step === "ready";
+      }
+      return Boolean(workspace && ready);
+    }, 300_000);
+    return workspace!;
+  }
+
+  async createSession(params: { requestId: string; workspace?: CreatedWorkspace; name: string }): Promise<string> {
+    const reply = await this.request({
+      type: "create_session", request_id: params.requestId, client_request_id: params.requestId,
+      // "/" is the desktop protocol's sentinel for an app-managed standalone chat directory.
+      cwd: params.workspace?.displayPath ?? "/",
+      workspace_id: params.workspace?.id,
+      session_type: params.workspace ? "project" : "general_chat",
+      working_directory_name_hint: params.name,
+      readable_working_directory: true,
+    }, 120_000, (m) => m.type === "session_created" && m.provisional !== true);
+    if (typeof reply.session_id !== "string" || !reply.session_id) {
+      throw new Error("Desktop did not confirm a session ID. Check the session list before trying again.");
+    }
+    return reply.session_id;
+  }
+
+  async renameSession(sessionId: string, title: string): Promise<void> {
+    await this.waitForReply(
+      { type: "rename_session", session_id: sessionId, title, request_id: crypto.randomUUID() },
+      (m) => m.type === "session_title_updated" && m.session_id === sessionId && m.title === title
+    );
   }
 
   async sendMessage(params: {

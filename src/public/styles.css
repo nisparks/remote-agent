@@ -1161,6 +1161,17 @@ html, body {
   cursor: pointer;
   max-width: 100%;
 }
+.new-session-button { width: 100%; min-height: 38px; margin: 8px 0; }
+.modal-body.new-session-body { overflow-y: auto; align-items: flex-start; justify-content: flex-start; }
+.new-session-form { width: 100%; max-width: 520px; margin: 0 auto; padding: 20px; box-sizing: border-box; }
+.new-session-form fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.new-session-form label { display: block; margin: 14px 0 6px; font-size: 13px; font-weight: 600; }
+.new-session-form .search-input { width: 100%; min-height: 42px; box-sizing: border-box; }
+.new-session-form [hidden] { display: none; }
+.new-session-form > button { width: 100%; min-height: 42px; margin-top: 16px; }
+.new-session-help { color: var(--text-secondary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.new-session-status { font-size: 13px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.new-session-status.error { color: var(--danger, #f85149); }
 .composer-meta-select option,
 .composer-meta-select optgroup {
   background: var(--bg-elevated);

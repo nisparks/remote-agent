@@ -10,6 +10,7 @@ Monitor, inspect (high-res images, 3D `.stl` meshes, Markdown docs, and Git diff
 
 | Feature | What It Does |
 | :--- | :--- |
+| **New chats and development projects** | Start a standalone chat, a blank local Git project, a new session in an existing desktop project, a repository clone, or a folder-backed session from the phone. Execution and MCPs stay on the selected desktop. |
 | **🔌 Live Desktop App & SDK Bridge** | Connects directly to the GitHub Copilot Desktop App's local WebSocket bus (`~/.copilot/run/ws.port` & `ws.token`) and `@github/copilot-sdk` (`CopilotClient`). Dynamically discovers your configured MCP servers from `~/.copilot/mcp-config.json` and streams live tokens, reasoning traces, tool executions, and MCP calls in real time. |
 | **🔍 Transparent Native CLI Step Stream** | Mirrors the native GitHub Copilot CLI/Desktop timeline with borderless `💭 Thought`, `>_` shell, `TS`/`JS`/`PY` file view/edit, and `MCP` rows. Toggle between **Trace: Smart** (active turn expanded, older multi-step batches folded) and **Trace: Full** with 1 tap. |
 | **📜 Smart Sticky Auto-Scroll** | Automatically scrolls as new tokens and tool steps stream in when you are at the bottom; pauses auto-scroll the moment you scroll up to read history and shows a floating **`↓ Latest activity`** button. |
@@ -91,6 +92,20 @@ No installation is needed—the full companion UI runs in any modern browser:
 3. *(Optional)* On Chromebook/Chrome, click the **Install icon (`⊕`)** in the address bar to install **Copilot Remote Agent** as a standalone desktop window.
 
 ---
+
+### Start a New Chat or Project
+
+Open the sessions drawer and tap **+ New chat or project**. Select the desktop first if you have more than one paired.
+
+- **Standalone chat** creates a fresh chat with the desktop's tools and MCPs.
+- **Blank local Git project** creates a new folder under the desktop Copilot app's configured project storage location and initializes Git. It does not publish a GitHub repository or overwrite an existing folder.
+- **Existing desktop project** starts a new isolated worktree for a repository, or another folder session for a folder-backed project.
+- **Clone a repository** accepts `owner/repo` or an HTTPS repository URL, using the selected desktop account and credentials. Embedded credentials in URLs are not accepted.
+- **Existing desktop folder** opens an absolute path on the desktop, not a folder on your phone.
+
+After creation, the new session opens automatically. Choose the model, reasoning level and execution mode in the normal composer, then send your first message. No prompt runs merely because you created a session.
+
+Creation continues on the desktop if you close the dialog or lose connectivity. Reopen **New** to check the same request; retries do not create duplicates. If the bridge restarts mid-creation, it reports an interrupted result and any known project/workspace path instead of automatically recreating it. Existing files are left intact on failure. The GitHub Copilot desktop app must be running; creation uses its native session lifecycle rather than the SDK fallback.
 
 ### Step 3: Set Up Remote WAN Access (Control from Anywhere on 5G / LTE)
 

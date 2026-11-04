@@ -211,7 +211,9 @@ async function apiFetch(path, options = {}) {
   }
   const data = await res.json();
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    const error = new Error(data.error || `HTTP ${res.status}`);
+    error.status = res.status;
+    throw error;
   }
   return data;
 }
@@ -854,10 +856,11 @@ function pushOverlayHistory(name) {
 }
 
 function closeAnyOpenOverlay() {
-  for (const id of ["imageModal", "stlModal", "docModal", "qrModal"]) {
+  for (const id of ["newSessionModal", "imageModal", "stlModal", "docModal", "qrModal"]) {
     const el = document.getElementById(id);
     if (el && el.classList.contains("open")) {
       el.classList.remove("open");
+      if (id === "newSessionModal") document.querySelector(".app-shell")?.removeAttribute("inert");
       return true;
     }
   }
@@ -884,6 +887,7 @@ function closeModalWithHistory(modalId) {
   const el = document.getElementById(modalId);
   if (el && el.classList.contains("open")) {
     el.classList.remove("open");
+    if (modalId === "newSessionModal") document.querySelector(".app-shell")?.removeAttribute("inert");
     if (state.overlayDepth > 0 && window.history.state?.overlay) {
       state.overlayDepth = Math.max(0, state.overlayDepth - 1);
       window.history.back();
@@ -904,7 +908,7 @@ window.__handleAndroidBack = () => {
 
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    for (const id of ["imageModal", "stlModal", "docModal", "qrModal"]) {
+    for (const id of ["newSessionModal", "imageModal", "stlModal", "docModal", "qrModal"]) {
       const el = document.getElementById(id);
       if (el && el.classList.contains("open")) {
         e.preventDefault();
@@ -1106,6 +1110,165 @@ function renderHostSwitcherStrip() {
       alert(`Failed to add desktop host: ${err.message}`);
     }
   });
+}
+
+let creationView = null;
+let creationViewSequence = 0;
+
+function renderCreationFields() {
+  const project = document.getElementById("newSessionKind").value === "project";
+  const source = document.getElementById("newProjectSource").value;
+  document.getElementById("newProjectFields").hidden = !project;
+  for (const [id, value] of [["newProjectExistingFields", "existing"], ["newProjectCloneFields", "clone"], ["newProjectFolderFields", "folder"]]) {
+    document.getElementById(id).hidden = source !== value;
+  }
+  const blank = project && source === "blank";
+  document.getElementById("newSessionNameLabel").textContent = blank ? "Project name" : "Name (optional)";
+  document.getElementById("newSessionName").required = blank;
+  document.getElementById("newSessionHelp").textContent = !project
+    ? "A standalone chat with this desktop's tools and MCPs. Choose your model and send the first message after creation."
+    : blank
+      ? `Creates a new Git repository in ${creationView?.options?.storagePath || "the desktop's project directory"}. Nothing is published to GitHub.`
+      : source === "existing"
+        ? "Repositories get an isolated worktree. Folder projects use their existing folder."
+        : source === "clone"
+          ? "Clones to the desktop's project directory using its configured credentials, then opens an isolated worktree."
+          : "Uses an existing folder on the desktop, not on your phone. No files are moved or overwritten.";
+  if (!creationView?.busy) document.getElementById("createSessionBtn").textContent = project ? "Create project session" : "Create chat";
+}
+
+function creationStatus(message, error = false) {
+  const status = document.getElementById("newSessionStatus");
+  status.textContent = message;
+  status.classList.toggle("error", error);
+}
+
+function creationStillVisible(view) {
+  return creationView === view && state.activePeerId === view.peer &&
+    document.getElementById("newSessionModal").classList.contains("open");
+}
+
+async function openNewSession() {
+  const peer = state.activePeerId;
+  const view = { peer, key: `ra_creation_v1:${peer || "local"}`, sequence: ++creationViewSequence, options: null, request: null, busy: false };
+  creationView = view;
+  const modal = document.getElementById("newSessionModal");
+  if (!modal.classList.contains("open")) { modal.classList.add("open"); pushOverlayHistory("newSessionModal"); }
+  document.querySelector(".app-shell")?.setAttribute("inert", "");
+  document.getElementById("newSessionHost").textContent = `Runs on ${state.hostStatus?.hostname || "the selected desktop"}, with its tools and MCPs.`;
+  document.getElementById("newSessionFields").disabled = true;
+  document.getElementById("createSessionBtn").disabled = true;
+  creationStatus("Loading desktop projects...");
+  try {
+    const saved = localStorage.getItem(view.key);
+    if (saved) {
+      view.request = JSON.parse(saved);
+      await monitorCreation(view);
+      return;
+    }
+    view.options = await apiFetch("/api/creation-options", { timeoutMs: 25_000 });
+    if (!creationStillVisible(view)) return;
+    document.getElementById("newProjectId").innerHTML = `<option value="">Choose a project</option>` +
+      view.options.projects.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.containerKind)})</option>`).join("");
+    document.getElementById("newProjectAccount").innerHTML = `<option value="">Desktop default account</option>` +
+      view.options.accounts.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.login)}${a.host ? ` (${escapeHtml(a.host)})` : ""}</option>`).join("");
+    document.getElementById("newSessionFields").disabled = false;
+    document.getElementById("createSessionBtn").disabled = false;
+    creationStatus("");
+    renderCreationFields();
+    document.getElementById("newSessionKind").focus();
+  } catch (error) {
+    if (!creationStillVisible(view)) return;
+    creationStatus(error.message, true);
+    document.getElementById("createSessionBtn").textContent = "Retry";
+    document.getElementById("createSessionBtn").disabled = false;
+  }
+}
+
+function creationRequestId() {
+  // crypto.randomUUID is unavailable on the Android app's plain-HTTP LAN origin.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+async function submitNewSession(event) {
+  event.preventDefault();
+  const view = creationView;
+  if (!view || view.busy) return;
+  if (!creationStillVisible(view)) {
+    creationStatus("The selected desktop changed. Close and reopen New.", true);
+    return;
+  }
+  if (!view.options && !view.request) return openNewSession();
+  if (!view.request) {
+    const value = (id) => document.getElementById(id).value.trim();
+    const kind = value("newSessionKind");
+    view.request = {
+      requestId: creationRequestId(), kind, name: value("newSessionName"),
+      ...(kind === "project" ? {
+        source: value("newProjectSource"), projectId: value("newProjectId"),
+        url: value("newProjectUrl"), path: value("newProjectPath"), accountId: value("newProjectAccount"),
+      } : {}),
+    };
+  }
+  await monitorCreation(view);
+}
+
+async function monitorCreation(view) {
+  view.busy = true;
+  document.getElementById("newSessionFields").disabled = true;
+  document.getElementById("createSessionBtn").disabled = true;
+  document.getElementById("createSessionBtn").textContent = "Creating...";
+  creationStatus("Starting on the desktop...");
+  try {
+    localStorage.setItem(view.key, JSON.stringify(view.request));
+    let response = await apiFetch("/api/session-creations", { method: "POST", body: view.request });
+    while (creationStillVisible(view)) {
+      const op = response.operation;
+      creationStatus(op.message + (op.path ? `\n${op.path}` : ""), op.status === "failed" || op.status === "interrupted");
+      if (op.status === "complete") {
+        localStorage.removeItem(view.key);
+        view.request = null;
+        closeModalWithHistory("newSessionModal");
+        await loadSessionsList(false);
+        if (state.activePeerId === view.peer) {
+          await selectSession(op.sessionId);
+          document.querySelector('.view-tab[data-tab="stream"]')?.click();
+          document.getElementById("promptInput")?.focus();
+          showToast(op.message);
+        }
+        return;
+      }
+      if (op.status !== "running") {
+        localStorage.removeItem(view.key);
+        view.request = null;
+        // Keep the failure visible; another attempt must be an explicit new action.
+        document.getElementById("createSessionBtn").textContent = "Start another";
+        view.options = null;
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      if (!creationStillVisible(view)) return;
+      response = await apiFetch(`/api/session-creations/${encodeURIComponent(view.request.requestId)}`);
+    }
+  } catch (error) {
+    if (!creationStillVisible(view)) return;
+    if ([400, 409, 429, 503].includes(error.status)) {
+      localStorage.removeItem(view.key);
+      view.request = null;
+    }
+    creationStatus(`${error.message}${view.request ? "\nRetry checks the same request; it will not create a duplicate." : ""}`, true);
+    document.getElementById("createSessionBtn").textContent = "Retry";
+  } finally {
+    view.busy = false;
+    if (creationStillVisible(view)) {
+      document.getElementById("newSessionFields").disabled = Boolean(view.request) || !view.options;
+      document.getElementById("createSessionBtn").disabled = false;
+    }
+  }
 }
 
 async function loadSessionsList(autoSelectFirst = true) {
@@ -4472,6 +4635,11 @@ async function openQrModal(isUnauthenticated = false) {
 
 // --- Event Listeners Setup ---
 function setupEventListeners() {
+  document.getElementById("newSessionBtn").addEventListener("click", openNewSession);
+  document.getElementById("closeNewSessionBtn").addEventListener("click", () => closeModalWithHistory("newSessionModal"));
+  document.getElementById("newSessionKind").addEventListener("change", renderCreationFields);
+  document.getElementById("newProjectSource").addEventListener("change", renderCreationFields);
+  document.getElementById("newSessionForm").addEventListener("submit", submitNewSession);
   const toggleMobileDrawer = () => {
     const panel = document.getElementById("sessionsPanel");
     if (!panel) return;

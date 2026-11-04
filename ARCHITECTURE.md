@@ -95,6 +95,17 @@ The desktop emits megabytes of events a minute (token deltas, Fusion `assistant.
 - **Busy status**: root `session.idle`/turn events update the session's running state at once, and the sessions list is pushed as `sessions_updated` (coalesced over 250 ms).
 - Session detail responses include the current `streaming` snapshot and `liveSeq`. JSON bodies over 8 KB are gzip-compressed for clients that accept it.
 
+#### 4.1.2 Remote session creation
+
+`SessionCreationService` coordinates native desktop creation without writing to the desktop database or sending a kickoff prompt:
+- `GET /api/creation-options` reads the desktop's registered local repositories/folders, project storage location and configured GitHub accounts.
+- `POST /api/session-creations` accepts a client-generated UUID `requestId`, `kind` (`chat` or `project`), a name, and project-source fields. It returns an operation immediately; `GET /api/session-creations/:id` provides progress and the resulting `sessionId`.
+- Blank projects create a new, non-existing child directory under the desktop storage root, then use `init_project_from_path`. Clone and existing-folder registration use `create_project_from_clone` and `create_project_from_folder`.
+- Repository sessions use `create_worktree_workspace`; folder sessions use `create_folder_workspace`. The bridge waits for workspace readiness, not just `workspace_create_accepted`, before issuing `create_session`. Standalone chats use `create_session` with the native `general_chat` type and app-managed working directory.
+- Model choices, MCP loading, account handling and repository trust remain owned by the desktop. The existing composer configures and sends the first prompt after the confirmed session is opened.
+- Atomic receipts in `~/.copilot/remote-agent-cache/creation/` deduplicate matching requests, including across bridge restarts. An unfinished receipt after restart is reported as interrupted; it is never blindly replayed. Partial resources remain intact and their known IDs/paths are returned.
+- All routes use the existing authentication and peer proxy. The browser retains the pending request per desktop and polls in short requests, so repository cloning does not depend on one long-lived WAN HTTP response.
+
 ### 4.2 Session State Watcher & Artifact Indexer (`SessionStateStore`)
 - Reads `~/.copilot/data.db` (read-only) and scans `~/.copilot/session-state/` to build a unified list of all sessions (active, idle, project worktrees, and general chats).
 - Parses `events.jsonl` into structured conversation turns (`user.message`, `assistant.message`, `reasoningText`, `toolRequests`, `toolResults`, `usage`, sub-agent calls, and pending `ask_user` / `exit_plan_mode` states).
@@ -196,4 +207,3 @@ flowchart LR
    - Mobile clients connected to the primary desktop over a single WAN port (`4321`) can switch between all linked machines in one tap without requiring separate router port-forwards or TLS certificates per machine.
 3. **Optional Local Model & Compute Offload**:
    - Compute-heavy or GPU-backed servers can also host custom model providers (`llama.cpp`, `vLLM`, `Ollama`) or remote HTTP/SSE MCP servers registered in `~/.copilot/mcp-config.json`.
-

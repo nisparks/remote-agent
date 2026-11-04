@@ -23,6 +23,7 @@ import {
 } from "./model-catalog.js";
 import { CopilotSdkEngine } from "./sdk-engine.js";
 import { SessionStateStore } from "./session-store.js";
+import { CreationError, SessionCreationService } from "./session-creation.js";
 import { TlsManager } from "./tls.js";
 import type { DeliveryMode, DesktopHostStatus, SessionMode } from "./types.js";
 import { WanTunnelManager } from "./wan-tunnel.js";
@@ -136,6 +137,7 @@ export interface RemoteAgentServerOptions {
   enableWanAutoStart?: boolean;
   /** WAN access log path; null disables. Defaults to ~/.copilot/remote-agent-access.log unless port is 0 (tests). */
   accessLogPath?: string | null;
+  creationStateDir?: string;
 }
 
 export class RemoteAgentServer {
@@ -146,6 +148,7 @@ export class RemoteAgentServer {
   private auth: AuthManager;
   private store: SessionStateStore;
   private bridge: DesktopAppBridge;
+  private creation: SessionCreationService;
   private sdk: CopilotSdkEngine;
   private wan: WanTunnelManager;
   private clients = new Set<WsClient>();
@@ -210,6 +213,10 @@ export class RemoteAgentServer {
     this.store.onStaleDetailServed = (sessionId, retryInMs) =>
       this.scheduleSessionFileUpdate(sessionId, "events.jsonl", retryInMs);
     this.bridge = new DesktopAppBridge();
+    this.creation = new SessionCreationService(this.bridge, () => {
+      this.store.invalidateSessionsList();
+      this.scheduleSessionsUpdated();
+    }, options.creationStateDir);
     this.sdk = new CopilotSdkEngine();
     this.wan = new WanTunnelManager();
 
@@ -1827,6 +1834,35 @@ export class RemoteAgentServer {
       if (pathname === "/api/sessions" && method === "GET") {
         const sessions = this.store.listSessions(this.bridge.getLiveWorkspaces());
         this.sendJson(res, 200, { sessions });
+        return;
+      }
+
+      if (pathname === "/api/creation-options" && method === "GET") {
+        if (!this.bridge.isConnected()) {
+          this.sendJson(res, 503, { error: "Open GitHub Copilot on the selected desktop before creating a session." });
+          return;
+        }
+        const [projects, storagePath] = await Promise.all([this.bridge.listProjects(), this.bridge.getStorageLocation()]);
+        this.sendJson(res, 200, { projects, storagePath, accounts: this.store.getGitHubAccounts() });
+        return;
+      }
+
+      const creationMatch = pathname.match(/^\/api\/session-creations(?:\/([^/]+))?$/);
+      if (creationMatch && (method === "GET" || method === "POST")) {
+        try {
+          if (method === "POST" && !creationMatch[1]) {
+            const operation = this.creation.start(await this.readJsonBody(req, 16 * 1024));
+            this.sendJson(res, operation.status === "running" ? 202 : 200, { operation });
+          } else if (method === "GET" && creationMatch[1]) {
+            const operation = this.creation.get(decodeURIComponent(creationMatch[1]));
+            this.sendJson(res, operation ? 200 : 404, operation ? { operation } : { error: "Creation request not found." });
+          } else {
+            this.sendJson(res, 405, { error: "Unsupported creation request." });
+          }
+        } catch (error) {
+          if (!(error instanceof CreationError)) throw error;
+          this.sendJson(res, error.status, { error: error.message });
+        }
         return;
       }
 
