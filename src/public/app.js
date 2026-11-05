@@ -3339,12 +3339,14 @@ function renderActionBanner() {
       permissions.map((request) => {
         const reply = permissionReplyState.get(permissionReplyKey(s.id, request.requestId));
         const details = request.request || {};
-        const preview = details.fullCommandText || details.path || details.url ||
+        const preview = details.fullCommandText || details.fileName || details.path || details.url ||
           (details.args ? JSON.stringify(details.args, null, 2) : "");
+        const changes = details.diff || details.newFileContents;
         return `<section class="permission-card">
           <strong>${escapeHtml(request.toolName || request.kind || "Tool")}${request.agentId ? " (sub-agent)" : ""}</strong>
           ${details.intention ? `<div>${escapeHtml(details.intention)}</div>` : ""}
           ${preview ? `<pre class="permission-details">${escapeHtml(String(preview))}</pre>` : ""}
+          ${typeof changes === "string" ? `<details><summary>Proposed file changes</summary><pre class="permission-details">${escapeHtml(changes)}</pre></details>` : ""}
           <details><summary>Full permission details</summary><pre class="permission-details">${escapeHtml(JSON.stringify({
             request: details, prompt: request.prompt,
           }, null, 2))}</pre></details>

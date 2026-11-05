@@ -73,9 +73,45 @@ it("shows every permission with escaped details and one-time buttons without sen
   assert.match(ui.banner.innerHTML, /&lt;script&gt;unsafe&lt;\/script&gt;/);
   assert.doesNotMatch(ui.banner.innerHTML, /<script>/);
   assert.match(ui.banner.innerHTML, /Full permission details/);
+  assert.doesNotMatch(ui.banner.innerHTML, /Proposed file changes/);
   assert.equal(ui.banner.buttons.length, 4);
   assert.equal(ui.calls.length, 0);
   assert.match(ui.card(), /Permission/);
+});
+
+it("shows the write target and escaped diff separately from raw permission JSON", () => {
+  const ui = harness();
+  ui.set([{
+    requestId: "write", kind: "write", toolName: "write",
+    request: {
+      intention: "Create file",
+      fileName: "C:\\repo\\pyproject.toml",
+      diff: "+ name = '<script>unsafe</script>'",
+      newFileContents: "full file fallback",
+    },
+  }]);
+  const preview = ui.banner.innerHTML.split("<summary>Full permission details</summary>")[0];
+  assert.match(preview, /<pre class="permission-details">C:\\repo\\pyproject\.toml<\/pre>/);
+  assert.match(preview, /<summary>Proposed file changes<\/summary>/);
+  assert.match(preview, /\+ name = '&lt;script&gt;unsafe&lt;\/script&gt;'/);
+  assert.doesNotMatch(preview, /<script>|full file fallback/);
+  assert.equal(ui.banner.buttons.length, 2);
+  assert.equal(ui.calls.length, 0);
+});
+
+it("shows proposed file contents when a write request publishes no diff", () => {
+  const ui = harness();
+  for (const contents of ["<img src=x onerror=alert(1)>", ""]) {
+    ui.set([{
+      requestId: "write", kind: "write", toolName: "write",
+      request: { fileName: "C:\\repo\\new.txt", newFileContents: contents },
+    }]);
+    const preview = ui.banner.innerHTML.split("<summary>Full permission details</summary>")[0];
+    assert.match(preview, /<summary>Proposed file changes<\/summary>/);
+    assert.doesNotMatch(preview, /<img /);
+    if (contents) assert.match(preview, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  }
+  assert.equal(ui.calls.length, 0);
 });
 
 it("keeps controls disabled through refreshes and removes only the confirmed request", async () => {
