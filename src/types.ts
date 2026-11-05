@@ -4,6 +4,20 @@ export function isSessionMode(value: unknown): value is SessionMode {
 }
 export type DeliveryMode = "immediate" | "enqueue";
 
+/** Native tool-permission mode. Independent of agent mode: Autopilot with "manual" denies unapproved tools. */
+export type PermissionMode = "manual" | "assisted" | "allow-all";
+export const PERMISSION_MODES: readonly PermissionMode[] = ["manual", "assisted", "allow-all"];
+export function isPermissionMode(value: unknown): value is PermissionMode {
+  return value === "manual" || value === "assisted" || value === "allow-all";
+}
+
+export interface SessionPermissionState {
+  /** What the runtime enforces; the only value that decides whether tools are denied. */
+  effective: PermissionMode;
+  requested?: PermissionMode;
+  available: PermissionMode[];
+}
+
 export type ArtifactCategory = "image" | "3d" | "document" | "data" | "code" | "other";
 
 export interface ArtifactItem {
@@ -192,6 +206,8 @@ export interface RemoteSessionSummary {
   awaitingPlanApproval?: PendingPlanApproval | null;
   awaitingPermission?: PendingPermissionRequest | null;
   pendingPermissions?: PendingPermissionRequest[];
+  /** Tool-permission mode as last reported by the desktop; null while unknown. */
+  permissionMode?: SessionPermissionState | null;
   counts: {
     turns: number;
     artifacts: number;

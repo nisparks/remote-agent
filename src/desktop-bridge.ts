@@ -3,7 +3,14 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isSessionMode, type DeliveryMode, type SessionMode } from "./types.js";
+import {
+  isPermissionMode,
+  isSessionMode,
+  type DeliveryMode,
+  type PermissionMode,
+  type SessionMode,
+  type SessionPermissionState,
+} from "./types.js";
 
 const RUN_DIR = path.join(os.homedir(), ".copilot", "run");
 // `session.model_change` sources that mean someone chose a model in the desktop app itself.
@@ -31,6 +38,18 @@ export interface CreatedWorkspace {
   displayPath: string;
 }
 
+/** A request the desktop refused for a reason the user can fix (unavailable option, change in flight). */
+export class DesktopConflictError extends Error {}
+
+interface TrackedPermissionState extends SessionPermissionState {
+  /** Only a projection reports which modes the session's policy allows. */
+  availableReported: boolean;
+  incarnation?: string;
+  revision?: number;
+}
+
+const DEFAULT_AVAILABLE_PERMISSION_MODES: PermissionMode[] = ["manual", "allow-all"];
+
 export class DesktopAppBridge extends EventEmitter {
   private ws: WebSocket | null = null;
   private connected = false;
@@ -51,6 +70,9 @@ export class DesktopAppBridge extends EventEmitter {
   private liveWorkspaces = new Map<string, Record<string, unknown>>();
   private sessionModes = new Map<string, SessionMode>();
   private modeChanges = new Set<string>();
+  private permissionStates = new Map<string, TrackedPermissionState>();
+  private permissionChanges = new Set<string>();
+  private permissionModeIntents = new Map<string, number>();
   private sessionAutoTiers = new Map<string, string>();
   /** Changes the app queued because the session was mid-turn; cleared when the runtime applies one. */
   private queuedSelections = new Map<
@@ -89,6 +111,8 @@ export class DesktopAppBridge extends EventEmitter {
     }
     this.connected = false;
     this.sessionModes.clear();
+    this.permissionStates.clear();
+    this.permissionModeIntents.clear();
   }
 
   isConnected(): boolean {
@@ -115,6 +139,64 @@ export class DesktopAppBridge extends EventEmitter {
     if (this.sessionModes.get(sessionId) === mode) return;
     this.sessionModes.set(sessionId, mode);
     this.emit("mode_changed", { sessionId, mode });
+  }
+
+  getSessionPermissionState(sessionId: string): SessionPermissionState | undefined {
+    const tracked = this.permissionStates.get(sessionId);
+    if (!tracked) return undefined;
+    return {
+      effective: tracked.effective,
+      ...(tracked.requested ? { requested: tracked.requested } : {}),
+      available: [...tracked.available],
+    };
+  }
+
+  private recordPermissionState(
+    sessionId: string,
+    update: { effective?: PermissionMode; requested?: PermissionMode; available?: PermissionMode[]; incarnation?: string; revision?: number }
+  ): void {
+    const previous = this.permissionStates.get(sessionId);
+    const effective = update.effective ?? previous?.effective;
+    // Without an enforced mode there is nothing trustworthy to show yet.
+    if (!effective) return;
+    const next: TrackedPermissionState = {
+      effective,
+      requested: update.requested ?? previous?.requested,
+      available: update.available ?? previous?.available ?? [...DEFAULT_AVAILABLE_PERMISSION_MODES],
+      availableReported: Boolean(update.available) || Boolean(previous?.availableReported),
+      incarnation: update.incarnation ?? previous?.incarnation,
+      revision: update.revision ?? previous?.revision,
+    };
+    this.permissionStates.set(sessionId, next);
+    if (
+      previous?.effective !== next.effective ||
+      previous?.requested !== next.requested ||
+      previous?.available.join() !== next.available.join()
+    ) {
+      this.emit("permission_mode_changed", { sessionId, permissionMode: this.getSessionPermissionState(sessionId) });
+    }
+  }
+
+  private applyPermissionProjection(sessionId: string, value: unknown): void {
+    if (!value || typeof value !== "object") return;
+    const state = value as Record<string, unknown>;
+    const incarnation = typeof state.incarnation === "string" ? state.incarnation : undefined;
+    const revision = typeof state.revision === "number" ? state.revision : undefined;
+    const previous = this.permissionStates.get(sessionId);
+    if (
+      incarnation && previous?.incarnation === incarnation &&
+      revision !== undefined && previous.revision !== undefined && revision <= previous.revision
+    ) {
+      return;
+    }
+    const available = Array.isArray(state.available_modes) ? state.available_modes.filter(isPermissionMode) : [];
+    this.recordPermissionState(sessionId, {
+      effective: isPermissionMode(state.effective_mode) ? state.effective_mode : undefined,
+      requested: isPermissionMode(state.requested_mode) ? state.requested_mode : undefined,
+      available: available.length ? available : undefined,
+      incarnation,
+      revision,
+    });
   }
 
   private readConnectionInfo(): DesktopConnectionInfo | null {
@@ -193,6 +275,8 @@ export class DesktopAppBridge extends EventEmitter {
         this.sessionAutoTiers.clear();
         this.busySessions.clear();
         this.sessionModes.clear();
+        this.permissionStates.clear();
+        this.permissionModeIntents.clear();
         this.scheduleReconnect(3000);
       };
     } catch {
@@ -325,6 +409,21 @@ export class DesktopAppBridge extends EventEmitter {
       if (typeof msg.session_id === "string" && isSessionMode(mode)) {
         this.recordSessionMode(msg.session_id, mode);
       }
+    } else if (type === "session_permission_projection" && typeof msg.session_id === "string") {
+      this.applyPermissionProjection(msg.session_id, msg.state);
+    } else if (type === "session_permission_mode_changed" && typeof msg.session_id === "string") {
+      // `permission_mode` is what was asked for; only `effective_permission_mode` says what is enforced.
+      const available = Array.isArray(msg.available_permission_modes)
+        ? msg.available_permission_modes.filter(isPermissionMode)
+        : [];
+      if (isPermissionMode(msg.permission_mode)) {
+        this.permissionModeIntents.set(msg.session_id, (this.permissionModeIntents.get(msg.session_id) ?? 0) + 1);
+      }
+      this.recordPermissionState(msg.session_id, {
+        effective: isPermissionMode(msg.effective_permission_mode) ? msg.effective_permission_mode : undefined,
+        requested: isPermissionMode(msg.permission_mode) ? msg.permission_mode : undefined,
+        available: available.length ? available : undefined,
+      });
     } else if (
       type === "user_input_request" ||
       type === "exit_plan_mode_request" ||
@@ -475,7 +574,13 @@ export class DesktopAppBridge extends EventEmitter {
     return workspace!;
   }
 
-  async createSession(params: { requestId: string; workspace?: CreatedWorkspace; name: string }): Promise<string> {
+  async createSession(params: {
+    requestId: string;
+    workspace?: CreatedWorkspace;
+    name: string;
+    permissionMode: PermissionMode;
+  }): Promise<string> {
+    if (!isPermissionMode(params.permissionMode)) throw new Error("Choose tool permissions for the new session.");
     const reply = await this.request({
       type: "create_session", request_id: params.requestId, client_request_id: params.requestId,
       // "/" is the desktop protocol's sentinel for an app-managed standalone chat directory.
@@ -484,6 +589,10 @@ export class DesktopAppBridge extends EventEmitter {
       session_type: params.workspace ? "project" : "general_chat",
       working_directory_name_hint: params.name,
       readable_working_directory: true,
+      // Without this the runtime starts in Manual, and Autopilot then denies every unapproved tool. An
+      // explicit choice is not inherited from the desktop default, as in the desktop's own picker.
+      permission_mode: params.permissionMode,
+      permission_mode_inherited: false,
     }, 120_000, (m) => m.type === "session_created" && m.provisional !== true);
     if (typeof reply.session_id !== "string" || !reply.session_id) {
       throw new Error("Desktop did not confirm a session ID. Check the session list before trying again.");
@@ -631,6 +740,74 @@ export class DesktopAppBridge extends EventEmitter {
     } finally {
       this.modeChanges.delete(sessionId);
     }
+  }
+
+  /** Asks the desktop which tool-permission mode the session enforces (pushes a projection too). */
+  async getSessionPermissionMode(sessionId: string): Promise<SessionPermissionState> {
+    const reply = await this.request(
+      { type: "get_session_permission_mode", session_id: sessionId },
+      10_000,
+      (m) => m.type === "command_result"
+    );
+    if (typeof reply.error === "string" && reply.error) throw new Error(reply.error);
+    if (!isPermissionMode(reply.data)) throw new Error("The desktop returned an invalid permission mode.");
+    this.recordPermissionState(sessionId, { effective: reply.data });
+    return this.getSessionPermissionState(sessionId)!;
+  }
+
+  /** Same request as the desktop's own permission picker; resolves only once the runtime enforces `mode`. */
+  async setSessionPermissionMode(sessionId: string, mode: PermissionMode): Promise<SessionPermissionState> {
+    if (!isPermissionMode(mode)) throw new DesktopConflictError("Invalid tool-permission mode.");
+    if (this.permissionChanges.has(sessionId)) {
+      throw new DesktopConflictError("A tool-permission change is already awaiting desktop confirmation.");
+    }
+    const known = this.permissionStates.get(sessionId);
+    if (known?.availableReported && !known.available.includes(mode)) {
+      throw new DesktopConflictError(`The desktop doesn't offer ${mode} for this session.`);
+    }
+    this.permissionModeIntents.set(sessionId, (this.permissionModeIntents.get(sessionId) ?? 0) + 1);
+    this.permissionChanges.add(sessionId);
+    try {
+      const reply = await this.request({
+        type: "set_session_auto_approve",
+        session_id: sessionId,
+        auto_approve: mode === "allow-all",
+        permission_mode: mode,
+      }, 15_000, (m) => m.type === "command_result");
+      if (typeof reply.error === "string" && reply.error) throw new Error(reply.error);
+      if (!isPermissionMode(reply.data)) throw new Error("The desktop returned an invalid permission mode.");
+      this.recordPermissionState(sessionId, { effective: reply.data, requested: mode });
+      if (reply.data !== mode) {
+        throw new Error(`The desktop enforces ${reply.data}, not the requested ${mode}. Check its permission policy.`);
+      }
+      return this.getSessionPermissionState(sessionId)!;
+    } finally {
+      this.permissionChanges.delete(sessionId);
+    }
+  }
+
+  /** For a session that may still be starting: confirms `mode`, applying it if the runtime started otherwise. */
+  async ensureSessionPermissionMode(sessionId: string, mode: PermissionMode, attempts = 4): Promise<SessionPermissionState> {
+    let lastError: unknown = new Error("The desktop did not confirm the tool permissions.");
+    const initialIntent = this.permissionModeIntents.get(sessionId) ?? 0;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt) await new Promise((resolve) => setTimeout(resolve, 1000));
+      let current: SessionPermissionState;
+      try {
+        current = await this.getSessionPermissionMode(sessionId);
+      } catch (error) {
+        lastError = error;
+        if (!this.connected || error instanceof DesktopConflictError) break;
+        continue;
+      }
+      if (current.effective === mode) return current;
+      if ((this.permissionModeIntents.get(sessionId) ?? 0) !== initialIntent && current.requested !== mode) {
+        throw new Error("Tool permissions changed while confirming the new session; keeping the latest desktop selection.");
+      }
+      // A set can time out after reaching the desktop. Never retry an uncertain permission write.
+      return await this.setSessionPermissionMode(sessionId, mode);
+    }
+    throw lastError;
   }
 
   /** The desktop app's live model catalog: `{ type: "models_list", models, auto_tiers }`. */

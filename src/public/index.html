@@ -258,10 +258,35 @@
           </div>
           <label id="newSessionNameLabel" for="newSessionName">Name (optional)</label>
           <input id="newSessionName" class="search-input" maxlength="100" placeholder="What are you working on?" />
+          <label for="newSessionPermissionMode">Tool permissions</label>
+          <select id="newSessionPermissionMode" class="search-input" required>
+            <option value="">Choose tool permissions</option>
+            <option value="manual">Always ask</option>
+            <option value="allow-all">Approve all</option>
+          </select>
+          <p id="newSessionPermissionHelp" class="new-session-help"></p>
           <p id="newSessionHelp" class="new-session-help"></p>
         </fieldset>
         <div id="newSessionStatus" class="new-session-status" role="status" aria-live="polite"></div>
         <button id="createSessionBtn" class="btn btn-primary" type="submit">Create chat</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="permissionModeModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="permissionModeTitle">
+    <div class="modal-header">
+      <strong id="permissionModeTitle">Tool permissions</strong>
+      <button id="closePermissionModeBtn" class="btn btn-sm" type="button">Close</button>
+    </div>
+    <div class="modal-body new-session-body">
+      <form id="permissionModeForm" class="new-session-form">
+        <p id="permissionModeSession" class="new-session-help"></p>
+        <fieldset id="permissionModeFields">
+          <legend class="permission-mode-legend">How this session handles tool, file and URL requests</legend>
+          <div id="permissionModeOptions" class="permission-mode-options"></div>
+        </fieldset>
+        <div id="permissionModeStatus" class="new-session-status" role="status" aria-live="polite"></div>
+        <button id="applyPermissionModeBtn" class="btn btn-primary" type="submit">Apply</button>
       </form>
     </div>
   </div>

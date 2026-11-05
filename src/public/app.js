@@ -213,6 +213,7 @@ async function apiFetch(path, options = {}) {
   if (!res.ok) {
     const error = new Error(data.error || `HTTP ${res.status}`);
     error.status = res.status;
+    error.data = data;
     throw error;
   }
   return data;
@@ -767,6 +768,8 @@ function handleLiveWsMessage(msg) {
       if (msg.sessionId === state.activeSessionId) renderSessionHeader();
       scheduleSessionsListRefresh(150);
     }
+  } else if (msg.type === "session_permission_updated") {
+    if (typeof msg.sessionId === "string") applyPermissionModeConfirmation(msg.sessionId, msg.permissionMode);
   } else if (msg.type === "model_switch_failed") {
     if (msg.sessionId === state.activeSessionId) {
       showToast(`Couldn't change the model: ${msg.error}`, "error", 8000);
@@ -863,9 +866,9 @@ function handleLiveWsMessage(msg) {
 }
 
 // --- Back Gesture / History Overlay Management ---
-const OVERLAY_MODALS = ["newSessionModal", "modelRatesModal", "imageModal", "stlModal", "docModal", "qrModal"];
+const OVERLAY_MODALS = ["newSessionModal", "permissionModeModal", "modelRatesModal", "imageModal", "stlModal", "docModal", "qrModal"];
 // Full-screen dialogs that keep focus and screen readers out of the app behind them.
-const INERT_MODALS = new Set(["newSessionModal", "modelRatesModal"]);
+const INERT_MODALS = new Set(["newSessionModal", "permissionModeModal", "modelRatesModal"]);
 
 function pushOverlayHistory(name) {
   state.overlayDepth += 1;
@@ -1193,6 +1196,10 @@ async function openNewSession() {
       view.options.projects.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.containerKind)})</option>`).join("");
     document.getElementById("newProjectAccount").innerHTML = `<option value="">Desktop default account</option>` +
       view.options.accounts.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.login)}${a.host ? ` (${escapeHtml(a.host)})` : ""}</option>`).join("");
+    const rememberedPermission = localStorage.getItem(NEW_SESSION_PERMISSION_KEY);
+    document.getElementById("newSessionPermissionMode").value =
+      rememberedPermission === "manual" || rememberedPermission === "allow-all" ? rememberedPermission : "";
+    renderNewSessionPermissionHelp();
     document.getElementById("newSessionFields").disabled = false;
     document.getElementById("createSessionBtn").disabled = false;
     creationStatus("");
@@ -1227,8 +1234,19 @@ async function submitNewSession(event) {
   if (!view.request) {
     const value = (id) => document.getElementById(id).value.trim();
     const kind = value("newSessionKind");
+    const permissionMode = value("newSessionPermissionMode");
+    if (permissionMode !== "manual" && permissionMode !== "allow-all") {
+      creationStatus("Choose the new session's tool permissions.", true);
+      document.getElementById("newSessionPermissionMode").focus();
+      return;
+    }
+    try {
+      localStorage.setItem(NEW_SESSION_PERMISSION_KEY, permissionMode);
+    } catch {
+      // The choice just won't be preselected next time.
+    }
     view.request = {
-      requestId: creationRequestId(), kind, name: value("newSessionName"),
+      requestId: creationRequestId(), kind, name: value("newSessionName"), permissionMode,
       ...(kind === "project" ? {
         source: value("newProjectSource"), projectId: value("newProjectId"),
         url: value("newProjectUrl"), path: value("newProjectPath"), accountId: value("newProjectAccount"),
@@ -1259,7 +1277,7 @@ async function monitorCreation(view) {
           await selectSession(op.sessionId);
           document.querySelector('.view-tab[data-tab="stream"]')?.click();
           document.getElementById("promptInput")?.focus();
-          showToast(op.message);
+          showToast(op.message, op.warning ? "warn" : "info", op.warning ? 10_000 : 4000);
         }
         return;
       }
@@ -1609,7 +1627,13 @@ async function updateSessionMode(mode) {
     if (state.activePeerId === peer) {
       const applied = request.latestMode || result.mode;
       applySessionModeConfirmation(sessionId, applied);
-      if (modelControlKey() === key) showToast(`Desktop mode: ${applied}.`, applied === mode ? "ok" : "warn");
+      if (modelControlKey() === key) {
+        if (applied === "autopilot" && autopilotRejectsTools(state.activeSession)) {
+          showToast("Autopilot is on, but Always ask rejects tool requests in Autopilot. Tap Tools to change tool permissions.", "warn", 9000);
+        } else {
+          showToast(`Desktop mode: ${applied}.`, applied === mode ? "ok" : "warn");
+        }
+      }
     }
   } catch (error) {
     if (modelControlKey() === key) showToast(`Couldn't change the mode: ${error.message}`, "error", 7000);
@@ -1622,6 +1646,188 @@ async function updateSessionMode(mode) {
       scheduleSessionsListRefresh(150);
     }
   }
+}
+
+// Tool permissions are separate from agent mode: Autopilot can't ask, so Always ask rejects its tool requests.
+const PERMISSION_MODE_ORDER = ["manual", "assisted", "allow-all"];
+const PERMISSION_MODE_INFO = {
+  manual: {
+    label: "Always ask",
+    detail: "Every tool, file and URL request waits for your approval. Autopilot can't ask, so it rejects them.",
+  },
+  assisted: {
+    label: "Assisted",
+    badge: "Experimental",
+    detail: "Uses AI to reduce approval prompts. Not a security boundary: it may approve dangerous or unintended actions.",
+  },
+  "allow-all": {
+    label: "Approve all",
+    detail: "Auto-approves every tool, file and URL request without asking. Needed for unattended Autopilot.",
+  },
+};
+const NEW_SESSION_PERMISSION_KEY = "ra_new_session_permission_mode";
+let permissionModeView = null;
+
+const permissionModeLabel = (mode) => PERMISSION_MODE_INFO[mode]?.label || "Unknown";
+
+function findSessionSummary(sessionId) {
+  if (state.activeSession?.id === sessionId) return state.activeSession;
+  return state.sessions.find((session) => session.id === sessionId) || state.sessionCache.get(sessionId)?.session || null;
+}
+
+function autopilotRejectsTools(session) {
+  return session?.mode === "autopilot" && session?.permissionMode?.effective === "manual";
+}
+
+function applyPermissionModeConfirmation(sessionId, permissionMode) {
+  if (!permissionMode || !PERMISSION_MODE_INFO[permissionMode.effective]) return;
+  const signature = JSON.stringify(permissionMode);
+  const holders = [
+    state.activeSession?.id === sessionId ? state.activeSession : null,
+    state.sessions.find((session) => session.id === sessionId),
+    state.sessionCache.get(sessionId)?.session,
+  ].filter(Boolean);
+  if (holders.every((holder) => JSON.stringify(holder.permissionMode ?? null) === signature)) return;
+  // Like a mode change, this makes in-flight list/detail responses stale.
+  sessionModeRevision++;
+  for (const holder of holders) holder.permissionMode = permissionMode;
+  if (sessionId === state.activeSessionId) renderWorkspaceStatusBar();
+  if (permissionModeView?.sessionId === sessionId) renderPermissionModeModal();
+}
+
+function toolPermissionPill(session) {
+  const effective = session?.permissionMode?.effective;
+  if (autopilotRejectsTools(session)) {
+    return `<button id="toolPermissionPill" class="ws-pill ws-pill-warn" aria-label="Tool permissions: Always ask. Autopilot rejects tool requests. Change tool permissions.">Tools <span>Always ask · blocks Autopilot</span></button>`;
+  }
+  const label = effective ? permissionModeLabel(effective) : "Unknown";
+  return `<button id="toolPermissionPill" class="ws-pill" aria-label="Tool permissions: ${escapeHtml(label)}. Change tool permissions.">Tools <span style="color:#94a3b8">${escapeHtml(label)}</span></button>`;
+}
+
+function permissionModeStatus(message, error = false) {
+  if (!permissionModeView) return;
+  permissionModeView.status = message;
+  permissionModeView.error = error;
+  renderPermissionModeModal();
+}
+
+function renderPermissionModeModal() {
+  const view = permissionModeView;
+  if (!view) return;
+  const session = findSessionSummary(view.sessionId);
+  const current = session?.permissionMode || null;
+  const effective = current?.effective;
+  const available = current?.available?.length ? current.available : ["manual", "allow-all"];
+  const modes = PERMISSION_MODE_ORDER.filter((mode) => available.includes(mode) || mode === effective);
+  const selected = view.selected || effective || "";
+
+  const details = [`${session?.title || "This session"} on ${state.hostStatus?.hostname || "the selected desktop"}.`];
+  if (session?.mode) details.push(`Agent mode: ${session.mode}.`);
+  if (effective) details.push(`Desktop enforces: ${permissionModeLabel(effective)}.`);
+  if (current?.requested && effective && current.requested !== effective) {
+    details.push(`${permissionModeLabel(current.requested)} was requested, but the desktop enforces ${permissionModeLabel(effective)}.`);
+  }
+  if (autopilotRejectsTools(session)) details.push("Autopilot rejects tool requests until you change this.");
+  document.getElementById("permissionModeSession").textContent = details.join(" ");
+
+  const options = document.getElementById("permissionModeOptions");
+  const focused = options.contains(document.activeElement) ? document.activeElement.value : null;
+  options.innerHTML = modes.map((mode) => {
+    const info = PERMISSION_MODE_INFO[mode];
+    return `<label class="permission-mode-option">
+      <input type="radio" name="permissionMode" value="${escapeHtml(mode)}"${mode === selected ? " checked" : ""} />
+      <div><strong>${escapeHtml(info.label)}${info.badge ? ` (${escapeHtml(info.badge)})` : ""}${
+        mode === effective ? `<span class="permission-mode-current">Current</span>` : ""
+      }</strong><span>${escapeHtml(info.detail)}</span></div>
+    </label>`;
+  }).join("");
+  if (focused) options.querySelector(`input[value="${CSS.escape(focused)}"]`)?.focus();
+
+  document.getElementById("permissionModeFields").disabled = view.busy;
+  const status = document.getElementById("permissionModeStatus");
+  status.textContent = view.status || (view.loading && !current ? "Checking the desktop..." : "");
+  status.classList.toggle("error", Boolean(view.error));
+  const apply = document.getElementById("applyPermissionModeBtn");
+  apply.disabled = view.busy || view.loading || !PERMISSION_MODE_INFO[selected] || selected === effective;
+  apply.textContent = view.busy ? "Waiting for the desktop..." : "Apply";
+}
+
+async function refreshPermissionModeView(view) {
+  view.loading = true;
+  renderPermissionModeModal();
+  try {
+    const result = await apiFetch(`/api/sessions/${encodeURIComponent(view.sessionId)}/permission-mode`);
+    if (state.activePeerId === view.peer) applyPermissionModeConfirmation(view.sessionId, result.permissionMode);
+  } catch (error) {
+    if (permissionModeView === view && !view.busy) {
+      view.status = `Couldn't read the current tool permissions: ${error.message}`;
+      view.error = true;
+    }
+  } finally {
+    view.loading = false;
+    if (permissionModeView === view) renderPermissionModeModal();
+  }
+}
+
+function openPermissionMode() {
+  const session = state.activeSession;
+  const modal = document.getElementById("permissionModeModal");
+  if (!session || !modal) return;
+  if (!modal.classList.contains("open")) {
+    modal.classList.add("open");
+    pushOverlayHistory("permissionModeModal");
+  }
+  document.querySelector(".app-shell")?.setAttribute("inert", "");
+  const view = { sessionId: session.id, peer: state.activePeerId, selected: null, busy: false, loading: false, status: "", error: false };
+  permissionModeView = view;
+  void refreshPermissionModeView(view);
+  document.getElementById("closePermissionModeBtn")?.focus();
+}
+
+async function applyPermissionMode(event) {
+  event.preventDefault();
+  const view = permissionModeView;
+  if (!view || view.busy) return;
+  const mode = view.selected;
+  if (!PERMISSION_MODE_INFO[mode]) return;
+  if (state.activePeerId !== view.peer) {
+    permissionModeStatus("The selected desktop changed. Close and reopen Tools.", true);
+    return;
+  }
+  view.busy = true;
+  permissionModeStatus(`Waiting for the desktop to enforce ${permissionModeLabel(mode)}...`);
+  try {
+    const result = await apiFetch(`/api/sessions/${encodeURIComponent(view.sessionId)}/permission-mode`, {
+      method: "POST", body: { mode }, timeoutMs: 25_000,
+    });
+    if (result?.ok !== true || result.permissionMode?.effective !== mode) {
+      throw new Error("The desktop did not confirm the tool permissions.");
+    }
+    if (state.activePeerId === view.peer) applyPermissionModeConfirmation(view.sessionId, result.permissionMode);
+    if (permissionModeView === view) {
+      view.selected = null;
+      view.status = `Desktop confirmed: ${permissionModeLabel(mode)}.`;
+      view.error = false;
+    }
+    if (view.sessionId === state.activeSessionId) showToast(`Tool permissions: ${permissionModeLabel(mode)}.`, "ok");
+  } catch (error) {
+    if (error.data?.permissionMode && state.activePeerId === view.peer) {
+      applyPermissionModeConfirmation(view.sessionId, error.data.permissionMode);
+    }
+    if (permissionModeView === view) {
+      view.status = error.message;
+      view.error = true;
+    }
+  } finally {
+    view.busy = false;
+    if (permissionModeView === view) renderPermissionModeModal();
+  }
+}
+
+function renderNewSessionPermissionHelp() {
+  const mode = document.getElementById("newSessionPermissionMode").value;
+  document.getElementById("newSessionPermissionHelp").textContent = PERMISSION_MODE_INFO[mode]?.detail ||
+    "Applies to this session and the sessions and agents it starts. You can change it later from Tools.";
 }
 
 function offersCopilotFusion(catalog = activeModelCatalog()) {
@@ -2509,6 +2715,7 @@ function renderSessionHeader() {
   }
 
   renderSessionModeControl();
+  renderWorkspaceStatusBar();
 
   renderModelControls();
   void loadSessionModelCatalog(state.activeSessionId);
@@ -2796,10 +3003,13 @@ function renderWorkspaceStatusBar() {
   const s = state.activeSession;
   if (!s) {
     bar.innerHTML = "";
+    bar.dataset.rendered = "";
     return;
   }
 
   const pills = [];
+  // Unattended Autopilot fails quietly without tool approval, so that warning leads.
+  if (autopilotRejectsTools(s)) pills.push(toolPermissionPill(s));
   const d = state.diff || s.diffStats;
   if (d && (d.filesChanged > 0 || d.insertions > 0 || d.deletions > 0)) {
     pills.push(
@@ -2847,13 +3057,20 @@ function renderWorkspaceStatusBar() {
     );
   }
 
+  if (!autopilotRejectsTools(s)) pills.push(toolPermissionPill(s));
+
   pills.push(
     `<button id="toggleTraceModePill" class="ws-pill" title="Toggle between Auto-grouped historical steps and Full expanded CLI trace">Trace <span style="color:#7dd3fc">${
       state.expandAllTrace ? "Full" : "Smart"
     }</span></button>`
   );
 
-  bar.innerHTML = pills.join("");
+  const html = pills.join("");
+  // Re-rendering on every refresh would swallow taps on the pills.
+  if (bar.dataset.rendered === html) return;
+  bar.dataset.rendered = html;
+  bar.innerHTML = html;
+  document.getElementById("toolPermissionPill")?.addEventListener("click", openPermissionMode);
   bar.querySelectorAll(".ws-pill[data-jump-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const targetTab = btn.getAttribute("data-jump-tab");
@@ -5033,6 +5250,16 @@ function setupEventListeners() {
   document.getElementById("newSessionKind").addEventListener("change", renderCreationFields);
   document.getElementById("newProjectSource").addEventListener("change", renderCreationFields);
   document.getElementById("newSessionForm").addEventListener("submit", submitNewSession);
+  document.getElementById("newSessionPermissionMode").addEventListener("change", renderNewSessionPermissionHelp);
+  document.getElementById("closePermissionModeBtn").addEventListener("click", () => closeModalWithHistory("permissionModeModal"));
+  document.getElementById("permissionModeForm").addEventListener("submit", applyPermissionMode);
+  document.getElementById("permissionModeOptions").addEventListener("change", (event) => {
+    if (!permissionModeView || event.target?.name !== "permissionMode") return;
+    permissionModeView.selected = event.target.value;
+    permissionModeView.status = "";
+    permissionModeView.error = false;
+    renderPermissionModeModal();
+  });
   const toggleMobileDrawer = () => {
     const panel = document.getElementById("sessionsPanel");
     if (!panel) return;

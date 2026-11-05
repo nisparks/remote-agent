@@ -30,10 +30,15 @@ function fixture(t: TestContext) {
   });
   t.mock.method(bridge, "createSession", async (params: Message) => { calls.push({ type: "session", ...params }); return "s1"; });
   t.mock.method(bridge, "renameSession", async () => {});
+  const ensured: Message[] = [];
+  t.mock.method(bridge, "ensureSessionPermissionMode", async (sessionId: string, mode: string) => {
+    ensured.push({ sessionId, mode });
+    return { effective: mode, available: ["manual", "allow-all"] };
+  });
   const directory = path.join(root, "receipts");
   let notifications = 0;
   const service = new SessionCreationService(bridge, () => { notifications++; }, directory);
-  return { root, directory, bridge, project, calls, service, notifications: () => notifications };
+  return { root, directory, bridge, project, calls, ensured, service, notifications: () => notifications };
 }
 
 async function settled(service: SessionCreationService, id: string) {
@@ -47,7 +52,7 @@ async function settled(service: SessionCreationService, id: string) {
 
 it("creates native chats without a workspace, kickoff prompt, or model override", async (t) => {
   const f = fixture(t);
-  const request = { requestId: crypto.randomUUID(), kind: "chat", name: "Idea" };
+  const request = { requestId: crypto.randomUUID(), kind: "chat", name: "Idea", permissionMode: "allow-all" };
   f.service.start(request);
   const op = await settled(f.service, request.requestId);
   assert.equal(op.status, "complete");
@@ -56,7 +61,44 @@ it("creates native chats without a workspace, kickoff prompt, or model override"
   assert.equal(f.calls[0].workspace, undefined);
   assert.equal(f.calls[0].model, undefined);
   assert.equal(f.calls[0].prompt, undefined);
+  assert.equal(f.calls[0].permissionMode, "allow-all");
+  assert.deepEqual(f.ensured, [{ sessionId: "s1", mode: "allow-all" }]);
+  assert.equal(op.permissionMode, "allow-all");
+  assert.equal(op.warning, undefined);
   assert.equal(f.notifications(), 1);
+});
+
+it("requires an explicit tool-permission choice and only offers manual or allow-all at creation", async (t) => {
+  const f = fixture(t);
+  for (const permissionMode of [undefined, "", "assisted", "approve", true]) {
+    assert.throws(
+      () => f.service.start({ requestId: crypto.randomUUID(), kind: "chat", permissionMode }),
+      (error: unknown) => error instanceof CreationError && error.status === 400 && /tool permissions/.test(error.message),
+    );
+  }
+  assert.equal(f.calls.length, 0);
+  const request = { requestId: crypto.randomUUID(), kind: "chat", permissionMode: "manual" };
+  f.service.start(request);
+  assert.equal((await settled(f.service, request.requestId)).permissionMode, "manual");
+  assert.equal(f.calls[0].permissionMode, "manual");
+  assert.throws(() => f.service.start({ ...request, permissionMode: "allow-all" }), (error: unknown) =>
+    error instanceof CreationError && error.status === 409);
+});
+
+it("completes with a visible warning when the desktop can't confirm tool permissions", async (t) => {
+  const f = fixture(t);
+  t.mock.method(f.bridge, "ensureSessionPermissionMode", async () => {
+    throw new Error("The desktop enforces manual, not the requested allow-all.");
+  });
+  const request = { requestId: crypto.randomUUID(), kind: "chat", name: "Idea", permissionMode: "allow-all" };
+  f.service.start(request);
+  const op = await settled(f.service, request.requestId);
+  assert.equal(op.status, "complete", "the session exists, so creation must not be reported as failed");
+  assert.equal(op.sessionId, "s1");
+  assert.equal(op.permissionMode, undefined);
+  assert.match(op.warning!, /not confirmed.*enforces manual/);
+  assert.match(op.message, /Check them in the session before using Autopilot/);
+  assert.equal(f.calls.length, 1, "a permission failure must never create a second session");
 });
 
 it("creates blank repositories, registered projects, HTTPS clones and existing folders", async (t) => {
@@ -68,7 +110,7 @@ it("creates blank repositories, registered projects, HTTPS clones and existing f
     { source: "folder", path: f.root },
   ];
   for (const input of requests) {
-    const request = { ...input, requestId: crypto.randomUUID(), kind: "project" };
+    const request = { ...input, requestId: crypto.randomUUID(), kind: "project", permissionMode: "allow-all" };
     f.service.start(request);
     const op = await settled(f.service, request.requestId);
     assert.equal(op.status, "complete", op.error);
@@ -86,7 +128,7 @@ it("creates blank repositories, registered projects, HTTPS clones and existing f
 
 it("deduplicates retries, persists receipts and refuses reuse for different inputs", async (t) => {
   const f = fixture(t);
-  const request = { requestId: crypto.randomUUID(), kind: "chat" };
+  const request = { requestId: crypto.randomUUID(), kind: "chat", permissionMode: "manual" };
   f.service.start(request);
   f.service.start(request);
   assert.equal((await settled(f.service, request.requestId)).status, "complete");
@@ -98,9 +140,9 @@ it("deduplicates retries, persists receipts and refuses reuse for different inpu
 
   const interruptedId = crypto.randomUUID();
   fs.writeFileSync(path.join(f.directory, `${interruptedId}.json`), JSON.stringify({
-    id: interruptedId, input: { kind: "chat", name: "New chat" }, status: "running",
+    id: interruptedId, input: { kind: "chat", name: "New chat", permissionMode: "manual" }, status: "running",
   }));
-  assert.equal(restarted.start({ requestId: interruptedId, kind: "chat" }).status, "interrupted");
+  assert.equal(restarted.start({ requestId: interruptedId, kind: "chat", permissionMode: "manual" }).status, "interrupted");
   assert.equal(f.calls.length, 1, "an ambiguous result after restart must never recreate a session");
 });
 
@@ -113,11 +155,11 @@ it("validates requests before side effects and never overwrites an existing blan
       .map((url) => ({ kind: "project", source: "clone", url })),
     { kind: "project", source: "folder", path: "relative" },
   ]) {
-    assert.throws(() => f.service.start({ requestId: crypto.randomUUID(), ...input }), CreationError);
+    assert.throws(() => f.service.start({ requestId: crypto.randomUUID(), permissionMode: "manual", ...input }), CreationError);
   }
   assert.equal(f.calls.length, 0);
   fs.mkdirSync(path.join(f.root, "exists"));
-  const request = { requestId: crypto.randomUUID(), kind: "project", source: "blank", name: "exists" };
+  const request = { requestId: crypto.randomUUID(), kind: "project", source: "blank", name: "exists", permissionMode: "manual" };
   f.service.start(request);
   assert.match((await settled(f.service, request.requestId)).error!, /already exists/);
   assert.equal(f.calls.length, 0);
@@ -126,7 +168,7 @@ it("validates requests before side effects and never overwrites an existing blan
 it("surfaces partial failures without deleting created resources or retrying", async (t) => {
   const f = fixture(t);
   t.mock.method(f.bridge, "createSession", async () => { throw new Error("Desktop refused account"); });
-  const request = { requestId: crypto.randomUUID(), kind: "project", source: "blank", name: "keep-me" };
+  const request = { requestId: crypto.randomUUID(), kind: "project", source: "blank", name: "keep-me", permissionMode: "manual" };
   f.service.start(request);
   const op = await settled(f.service, request.requestId);
   assert.equal(op.status, "failed");
@@ -189,11 +231,17 @@ it("handles uncorrelated inventory and final session confirmation from the deskt
     assert.equal(done({ type: "session_created", session_id: "s" }), true);
     return { type: "session_created", session_id: "s" };
   });
-  assert.equal(await bridge.createSession({ requestId: "r", name: "Chat" }), "s");
+  assert.equal(await bridge.createSession({ requestId: "r", name: "Chat", permissionMode: "allow-all" }), "s");
   assert.equal(payload.session_type, "general_chat");
   assert.equal(payload.cwd, "/");
   assert.equal(payload.workspace_id, undefined);
   assert.equal(payload.client_request_id, "r");
+  assert.equal(payload.permission_mode, "allow-all");
+  assert.equal(payload.permission_mode_inherited, false, "an explicit choice must not be replaced by the desktop default");
+  await assert.rejects(
+    bridge.createSession({ requestId: "r2", name: "Chat", permissionMode: "approve" as never }),
+    /tool permissions/,
+  );
 });
 
 it("authenticates creation routes, reports offline state and returns durable job status", async (t) => {
@@ -206,6 +254,8 @@ it("authenticates creation routes, reports offline state and returns durable job
   t.mock.method(DesktopAppBridge.prototype, "getStorageLocation", async () => root);
   t.mock.method(DesktopAppBridge.prototype, "createSession", async () => "created-session");
   t.mock.method(DesktopAppBridge.prototype, "renameSession", async () => {});
+  t.mock.method(DesktopAppBridge.prototype, "ensureSessionPermissionMode", async (_id: string, mode: string) =>
+    ({ effective: mode, available: ["manual", "allow-all"] }));
   const server = new RemoteAgentServer({
     port: 0, host: "127.0.0.1", customToken: "creation-fixture", allowLocalhostBypass: false,
     enableWanAutoStart: false, creationStateDir: root,
@@ -217,8 +267,11 @@ it("authenticates creation routes, reports offline state and returns durable job
   assert.equal((await fetch(`${base}/api/session-creations`, { method: "POST", body: "{}" })).status, 401);
   const options = await fetch(`${base}/api/creation-options`, { headers });
   assert.equal(options.status, 200);
-  const request = { requestId: crypto.randomUUID(), kind: "chat" };
+  const request = { requestId: crypto.randomUUID(), kind: "chat", permissionMode: "allow-all" };
   const post = () => fetch(`${base}/api/session-creations`, { method: "POST", headers, body: JSON.stringify(request) });
+  assert.equal((await fetch(`${base}/api/session-creations`, {
+    method: "POST", headers, body: JSON.stringify({ requestId: crypto.randomUUID(), kind: "chat" }),
+  })).status, 400, "creation without a tool-permission choice is rejected");
   assert.equal((await post()).status, 202);
   await sleep(20);
   const result = await fetch(`${base}/api/session-creations/${request.requestId}`, { headers });

@@ -25,9 +25,11 @@ class Element {
   focus() {}
 }
 
-function harness() {
+const PERMISSION_KEY = "ra_new_session_permission_mode";
+
+function harness(rememberedPermission: string | null = "allow-all") {
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => [m[1], new Element()]));
-  const storage = new Map<string, string>();
+  const storage = new Map<string, string>(rememberedPermission ? [[PERMISSION_KEY, rememberedPermission]] : []);
   const calls: Array<{ url: string; body?: Record<string, unknown> }> = [];
   const selected: string[] = [];
   const control = {
@@ -109,11 +111,39 @@ it("creates and selects the new session, preventing double submits", async () =>
   await ui.submit();
   assert.equal(ui.calls.filter((c) => c.body).length, 1);
   assert.match(String(ui.calls.at(-1)?.body?.requestId), /^[0-9a-f-]{36}$/);
+  assert.equal(ui.calls.at(-1)?.body?.permissionMode, "allow-all");
   assert.equal(ui.el("newSessionFields").disabled, true);
   release();
   await pending;
   assert.deepEqual(ui.selected, ["new-chat"]);
   assert.equal(ui.storage.has("ra_creation_v1:local"), false);
+});
+
+it("requires an explicit tool-permission choice, then sends and remembers it", async () => {
+  for (const remembered of [null, "assisted", "bogus"]) {
+    const ui = harness(remembered);
+    await ui.open();
+    assert.equal(ui.el("newSessionPermissionMode").value, "", `nothing preselected for ${remembered}`);
+    assert.match(ui.el("newSessionPermissionHelp").textContent, /sessions and agents it starts/);
+    const before = ui.calls.length;
+    await ui.submit();
+    assert.equal(ui.calls.length, before, "nothing is created without a choice");
+    assert.equal(ui.el("newSessionStatus").textContent, "Choose the new session's tool permissions.");
+  }
+
+  const ui = harness(null);
+  await ui.open();
+  ui.control.request = async () => ({ operation: { status: "complete", sessionId: "careful", message: "Ready" } });
+  ui.el("newSessionPermissionMode").value = "manual";
+  await ui.submit();
+  assert.equal(ui.calls.at(-1)?.body?.permissionMode, "manual");
+  assert.equal(ui.storage.get(PERMISSION_KEY), "manual");
+  assert.deepEqual(ui.selected, ["careful"]);
+
+  const remembered = harness("manual");
+  await remembered.open();
+  assert.equal(remembered.el("newSessionPermissionMode").value, "manual");
+  assert.match(remembered.el("newSessionPermissionHelp").textContent, /Autopilot can't ask/);
 });
 
 it("reuses the same persisted request after an uncertain network failure", async () => {
@@ -137,7 +167,7 @@ it("keeps the form editable after validation failure and shows native failures",
   await ui.submit();
   assert.equal(ui.el("newSessionFields").disabled, false);
   assert.equal(ui.request(), null);
-  assert.equal(ui.storage.size, 0);
+  assert.equal(ui.storage.has("ra_creation_v1:local"), false);
   ui.control.request = async () => ({
     operation: { status: "failed", message: "Authentication failed", path: "Created folder" },
   });

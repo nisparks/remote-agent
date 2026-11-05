@@ -1222,6 +1222,19 @@ button.composer-icon-btn:focus-visible {
 .new-session-help { color: var(--text-secondary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .new-session-status { font-size: 13px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 .new-session-status.error { color: var(--danger, #f85149); }
+/* Tool permissions */
+.permission-mode-legend { padding: 0; margin: 10px 0 8px; font-size: 13px; font-weight: 600; }
+.permission-mode-options { display: flex; flex-direction: column; gap: 8px; }
+.new-session-form label.permission-mode-option {
+  display: flex; gap: 10px; align-items: flex-start; margin: 0; padding: 10px 12px; min-height: 42px; box-sizing: border-box;
+  border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-secondary); cursor: pointer; font-weight: 400;
+}
+.permission-mode-option:has(input:checked) { border-color: var(--accent); }
+.permission-mode-option input { margin: 3px 0 0; flex-shrink: 0; width: 16px; height: 16px; }
+.permission-mode-option strong { display: block; font-size: 13px; }
+.permission-mode-option span { display: block; color: var(--text-secondary); font-size: 12px; line-height: 1.45; margin-top: 2px; }
+.permission-mode-option .permission-mode-current { display: inline; color: var(--accent); margin: 0 0 0 6px; font-size: 11px; font-weight: 600; }
+.ws-pill.ws-pill-warn { border-color: var(--warning); color: var(--warning); }
 /* AI credit rates per model */
 .modal-body.rates-body { overflow-y: auto; align-items: stretch; justify-content: flex-start; padding: 0; }
 .rates-panel { width: 100%; max-width: 640px; margin: 0 auto; padding: 14px 12px calc(16px + var(--safe-bottom)); box-sizing: border-box; }

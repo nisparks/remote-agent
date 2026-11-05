@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { WebSocketServer, type WebSocket as WsClient } from "ws";
 import { AuthManager } from "./auth.js";
-import { DesktopAppBridge } from "./desktop-bridge.js";
+import { DesktopAppBridge, DesktopConflictError } from "./desktop-bridge.js";
 import { LiveActivityTracker } from "./live-activity.js";
 import { canApproveWritesForSession, PERMISSION_EVENT_TYPES, withPermissionOptions } from "./permissions.js";
 import { describeError, enableFileLogging, getLogFilePath, logEvent } from "./logger.js";
@@ -26,7 +26,14 @@ import { CopilotSdkEngine } from "./sdk-engine.js";
 import { SessionStateStore } from "./session-store.js";
 import { CreationError, SessionCreationService } from "./session-creation.js";
 import { TlsManager } from "./tls.js";
-import { isSessionMode, type DeliveryMode, type DesktopHostStatus, type SessionMode } from "./types.js";
+import {
+  isPermissionMode,
+  isSessionMode,
+  type DeliveryMode,
+  type DesktopHostStatus,
+  type SessionMode,
+  type SessionPermissionState,
+} from "./types.js";
 import { WanTunnelManager } from "./wan-tunnel.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -169,6 +176,8 @@ export class RemoteAgentServer {
   private resolvedRequestIds = new Set<string>();
   private permissionResponses = new Set<string>();
   private completedPermissions = new Set<string>();
+  /** Last time each session's tool-permission mode was asked for, so detail polls don't flood the desktop. */
+  private permissionModeQueries = new Map<string, number>();
   private stateWatcher: fs.FSWatcher | null = null;
   private publicWatcher: fs.FSWatcher | null = null;
   private wsAlive = new WeakMap<WsClient, boolean>();
@@ -506,13 +515,31 @@ export class RemoteAgentServer {
     this.wsHeartbeatTimer.unref();
   }
 
+  /** Learns a session's enforced tool-permission mode in the background; the answer is broadcast. */
+  private refreshPermissionMode(sessionId: string): void {
+    if (!this.bridge.isConnected()) return;
+    const now = Date.now();
+    if (now - (this.permissionModeQueries.get(sessionId) ?? 0) < 30_000) return;
+    this.permissionModeQueries.set(sessionId, now);
+    void this.bridge.getSessionPermissionMode(sessionId).catch((error) => {
+      logEvent("info", "session permission mode unavailable", { sessionId, ...describeError(error) });
+    });
+  }
+
   private setupBridgeListeners(): void {
     this.bridge.on("mode_changed", ({ sessionId, mode }: { sessionId: string; mode: SessionMode }) => {
       this.store.invalidateSessionsList();
       this.broadcast({ type: "session_mode_updated", sessionId, mode });
       this.scheduleSessionsUpdated();
     });
+    this.bridge.on(
+      "permission_mode_changed",
+      ({ sessionId, permissionMode }: { sessionId: string; permissionMode: SessionPermissionState }) => {
+        this.broadcast({ type: "session_permission_updated", sessionId, permissionMode });
+      }
+    );
     this.bridge.on("status", (status) => {
+      this.permissionModeQueries.clear();
       this.broadcast({
         type: "desktop_status",
         ...status,
@@ -1860,6 +1887,7 @@ export class RemoteAgentServer {
             .filter((request) => !this.completedPermissions.has(`${session.id}:${request.requestId}`))
             .map(withPermissionOptions);
           return { ...session, mode: this.bridge.getSessionMode(session.id) ?? session.mode,
+            permissionMode: this.bridge.getSessionPermissionState(session.id) ?? null,
             awaitingPermission: pendingPermissions[0] || null, pendingPermissions };
         });
         this.sendJson(res, 200, { sessions });
@@ -1918,6 +1946,8 @@ export class RemoteAgentServer {
           };
 
           summary.mode = this.bridge.getSessionMode(sessionId) ?? summary.mode;
+          summary.permissionMode = this.bridge.getSessionPermissionState(sessionId) ?? null;
+          if (!summary.permissionMode) this.refreshPermissionMode(sessionId);
           const details = this.store.getSessionConversationAndArtifacts(sessionId, summary.cwd);
           const todos = this.store.getSessionTodos(sessionId);
           const reviews = this.store.listReviewComments(sessionId);
@@ -2355,6 +2385,42 @@ export class RemoteAgentServer {
         if (subRoute === "models" && method === "GET") {
           const catalog = await this.getSessionModelCatalog(sessionId, parsedUrl.searchParams.get("refresh") === "1");
           this.sendJson(res, 200, this.withPicker(catalog, this.currentModelChoice(sessionId)));
+          return;
+        }
+
+        if (subRoute === "permission-mode" && (method === "GET" || method === "POST")) {
+          let mode: unknown;
+          if (method === "POST") {
+            const body = await this.readJsonBody<Record<string, unknown>>(req, 1024);
+            if (!body || typeof body !== "object" || Array.isArray(body) ||
+                Object.keys(body).some((key) => key !== "mode") || !isPermissionMode(body.mode)) {
+              this.sendJson(res, 400, { error: "Send { mode } with manual, assisted or allow-all." });
+              return;
+            }
+            mode = body.mode;
+          }
+          if (!this.bridge.isConnected()) {
+            this.sendJson(res, 503, { error: "Reconnect the desktop app before checking tool permissions." });
+            return;
+          }
+          if (!this.store.listSessions(this.bridge.getLiveWorkspaces()).some((session) => session.id === sessionId)) {
+            this.sendJson(res, 404, { error: "Session not found on this desktop." });
+            return;
+          }
+          try {
+            const permissionMode = isPermissionMode(mode)
+              ? await this.bridge.setSessionPermissionMode(sessionId, mode)
+              : await this.bridge.getSessionPermissionMode(sessionId);
+            if (isPermissionMode(mode)) logEvent("info", "session tool permissions changed", { sessionId, mode });
+            this.sendJson(res, 200, { ok: true, permissionMode });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (isPermissionMode(mode)) logEvent("warn", "session tool permissions not confirmed", { sessionId, mode, error: message });
+            this.sendJson(res, error instanceof DesktopConflictError ? 409 : 502, {
+              error: isPermissionMode(mode) ? `Tool permissions not confirmed: ${message}` : message,
+              permissionMode: this.bridge.getSessionPermissionState(sessionId) ?? null,
+            });
+          }
           return;
         }
 

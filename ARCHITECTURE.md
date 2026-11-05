@@ -99,9 +99,10 @@ The desktop emits megabytes of events a minute (token deltas, Fusion `assistant.
 
 `SessionCreationService` coordinates native desktop creation without writing to the desktop database or sending a kickoff prompt:
 - `GET /api/creation-options` reads the desktop's registered local repositories/folders, project storage location and configured GitHub accounts.
-- `POST /api/session-creations` accepts a client-generated UUID `requestId`, `kind` (`chat` or `project`), a name, and project-source fields. It returns an operation immediately; `GET /api/session-creations/:id` provides progress and the resulting `sessionId`.
+- `POST /api/session-creations` accepts a client-generated UUID `requestId`, `kind` (`chat` or `project`), a name, a required `permissionMode` (`manual` or `allow-all`), and project-source fields. It returns an operation immediately; `GET /api/session-creations/:id` provides progress and the resulting `sessionId`.
 - Blank projects create a new, non-existing child directory under the desktop storage root, then use `init_project_from_path`. Clone and existing-folder registration use `create_project_from_clone` and `create_project_from_folder`.
 - Repository sessions use `create_worktree_workspace`; folder sessions use `create_folder_workspace`. The bridge waits for workspace readiness, not just `workspace_create_accepted`, before issuing `create_session`. Standalone chats use `create_session` with the native `general_chat` type and app-managed working directory.
+- `create_session` carries `permission_mode` with `permission_mode_inherited: false`, as the desktop's own explicit creation does. Without it the runtime starts in its default mode (often `manual`), which then propagates to every session and agent that session starts. After creation, `ensureSessionPermissionMode` reads the enforced mode and applies the requested one if the runtime started otherwise. If that can't be confirmed, the operation still completes, with a `warning` the phone shows.
 - Model choices, MCP loading, account handling and repository trust remain owned by the desktop. The existing composer configures and sends the first prompt after the confirmed session is opened.
 
 #### 4.1.3 Native permission approvals
@@ -114,6 +115,14 @@ The desktop emits megabytes of events a minute (token deltas, Fusion `assistant.
 - Disconnects, rejection and missing or mismatched confirmation remain visible errors; there is no synthetic user message, agent-mode change, permission-mode change, or automatic standing-approval fallback.
 - Atomic receipts in `~/.copilot/remote-agent-cache/creation/` deduplicate matching requests, including across bridge restarts. An unfinished receipt after restart is reported as interrupted; it is never blindly replayed. Partial resources remain intact and their known IDs/paths are returned.
 - All routes use the existing authentication and peer proxy. The browser retains the pending request per desktop and polls in short requests, so repository cloning does not depend on one long-lived WAN HTTP response.
+
+#### 4.1.4 Tool-permission modes
+
+- Tool-permission mode (`manual` / `assisted` / `allow-all`) is independent of agent mode. Autopilot cannot ask the user, so with an effective `manual` mode the runtime denies every tool request (`denied-no-approval-rule-and-could-not-request-from-user`).
+- The bridge tracks each session's `{effective, requested?, available}` from `command_result` replies, `session_permission_mode_changed` (whose `permission_mode` is only the request; only `effective_permission_mode` counts as enforced) and `session_permission_projection` (ordered by `incarnation`/`revision`; stale revisions are ignored). State is cleared on disconnect.
+- `GET /api/sessions/:id/permission-mode` sends native `get_session_permission_mode`. `POST` accepts exactly `{ mode }` and sends `set_session_auto_approve { auto_approve: mode === "allow-all", permission_mode }`, the same request as the desktop picker. It succeeds only when the desktop reports `mode` as enforced. Concurrent changes and modes the desktop doesn't offer return 409; refusals and mismatches return 502 with the last known state; disconnected returns 503; unknown sessions return 404.
+- List/detail responses include `permissionMode` when known. A detail request for a session whose mode is unknown queries it in the background (at most every 30 s per session); changes are pushed to clients as `session_permission_updated`. The phone shows a **Tools** pill, which becomes a leading warning when Autopilot is combined with an effective `manual` mode.
+- Nothing changes permission mode automatically; every change comes from an explicit creation choice or **Tools** action.
 
 ### 4.2 Session State Watcher & Artifact Indexer (`SessionStateStore`)
 - Reads `~/.copilot/data.db` (read-only) and scans `~/.copilot/session-state/` to build a unified list of all sessions (active, idle, project worktrees, and general chats).

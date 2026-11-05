@@ -4,13 +4,19 @@ import os from "node:os";
 import path from "node:path";
 import { DesktopAppBridge, type DesktopProject } from "./desktop-bridge.js";
 import { logEvent } from "./logger.js";
+import type { PermissionMode } from "./types.js";
 
-type CreationInput =
+/** Assisted depends on per-session policy that isn't known before the session exists. */
+type CreationPermissionMode = Extract<PermissionMode, "manual" | "allow-all">;
+
+type CreationTarget =
   | { kind: "chat"; name: string }
   | { kind: "project"; source: "existing"; name: string; projectId: string }
   | { kind: "project"; source: "blank"; name: string }
   | { kind: "project"; source: "folder"; name: string; path: string }
   | { kind: "project"; source: "clone"; name: string; url: string; accountId?: string };
+
+type CreationInput = CreationTarget & { permissionMode: CreationPermissionMode };
 
 export interface CreationOperation {
   id: string;
@@ -23,6 +29,10 @@ export interface CreationOperation {
   sessionRequestId?: string;
   sessionId?: string;
   path?: string;
+  /** Tool-permission mode the desktop confirmed for the new session. */
+  permissionMode?: PermissionMode;
+  /** Set when the session exists but something about it needs the user's attention. */
+  warning?: string;
   error?: string;
 }
 
@@ -44,6 +54,13 @@ function required(value: unknown, label: string, max?: number): string {
 }
 
 function parseInput(body: Record<string, unknown>): CreationInput {
+  if (body.permissionMode !== "manual" && body.permissionMode !== "allow-all") {
+    throw new CreationError("Choose the new session's tool permissions.");
+  }
+  return { ...parseTarget(body), permissionMode: body.permissionMode };
+}
+
+function parseTarget(body: Record<string, unknown>): CreationTarget {
   const name = text(body.name ?? "", "Name", 100);
   if (body.kind === "chat") return { kind: "chat", name: name || "New chat" };
   if (body.kind !== "project") throw new CreationError("Choose chat or project.");
@@ -175,17 +192,31 @@ export class SessionCreationService {
       if (workspace) op.path = workspace.displayPath;
       op.sessionRequestId = crypto.randomUUID();
       update("Starting the Copilot session...");
-      op.sessionId = await this.bridge.createSession({ requestId: op.sessionRequestId, workspace, name });
+      op.sessionId = await this.bridge.createSession({
+        requestId: op.sessionRequestId, workspace, name, permissionMode: input.permissionMode,
+      });
+      update("Confirming tool permissions...");
+      const notices: string[] = [];
+      try {
+        op.permissionMode = (await this.bridge.ensureSessionPermissionMode(op.sessionId, input.permissionMode)).effective;
+      } catch (error) {
+        const detail = String(error instanceof Error ? error.message : error);
+        op.warning = `Tool permissions were not confirmed (${detail}). Check them in the session before using Autopilot.`;
+        notices.push(op.warning);
+        logEvent("warn", "new session permission mode not confirmed", {
+          requestId: op.id, sessionId: op.sessionId, permissionMode: input.permissionMode, error: detail,
+        });
+      }
       update("Naming the new session...");
-      let notice = "";
       try {
         await this.bridge.renameSession(op.sessionId, name);
       } catch (error) {
-        notice = ` Session created, but its name could not be applied: ${String(error instanceof Error ? error.message : error)}`;
+        const notice = `Session created, but its name could not be applied: ${String(error instanceof Error ? error.message : error)}`;
+        notices.push(notice);
         logEvent("warn", "new session rename failed", { requestId: op.id, sessionId: op.sessionId, error: notice });
       }
       op.status = "complete";
-      update(`Ready. Choose your model and send the first message.${notice}`);
+      update(["Ready. Choose your model and send the first message.", ...notices].join(" "));
       this.onCreated();
     } catch (error) {
       op.status = "failed";
