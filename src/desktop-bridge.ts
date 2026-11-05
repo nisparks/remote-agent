@@ -583,20 +583,30 @@ export class DesktopAppBridge extends EventEmitter {
     sessionId: string;
     requestId: string;
     approved: boolean;
+    sessionApproval?: { kind: "write" };
   }): Promise<string> {
+    if (params.sessionApproval && (!params.approved || params.sessionApproval.kind !== "write")) {
+      throw new Error("Session approval is only supported for an explicit file-write approval.");
+    }
     let result = "";
     // Same decisions the desktop's own prompt sends; sub-agent and child-execution requests are answered on the root session too.
     await this.waitForReply({
       type: "respond_to_permission",
       session_id: params.sessionId,
       request_id: params.requestId,
-      result: params.approved ? "approve-once" : "reject",
+      result: params.approved ? (params.sessionApproval ? "approve-for-session" : "approve-once") : "reject",
+      ...(params.sessionApproval ? { approval: params.sessionApproval } : {}),
     }, (message) => {
       if (message.type !== "session_event" || message.session_id !== params.sessionId) return false;
-      const event = message.event as { type?: string; data?: { requestId?: string; result?: { kind?: string } } } | undefined;
+      const event = message.event as {
+        type?: string; data?: { requestId?: string; result?: { kind?: string; approval?: { kind?: string } } };
+      } | undefined;
       if (event?.type !== "permission.completed" || event.data?.requestId !== params.requestId) return false;
       result = event.data.result?.kind || "";
       if (!result) throw new Error("The desktop completed the request without reporting its permission decision.");
+      if (params.sessionApproval && result === "approved-for-session" && event.data.result?.approval?.kind !== "write") {
+        throw new Error("The desktop did not confirm a session-scoped file-write approval.");
+      }
       return true;
     });
     return result;

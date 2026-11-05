@@ -3368,22 +3368,31 @@ function permissionReplyKey(sessionId, requestId, peer = state.activePeerId) {
   return JSON.stringify([peer || "", sessionId, requestId]);
 }
 
-async function answerPermission(requestId, approved) {
+async function answerPermission(requestId, approved, scope = "once") {
   const session = state.activeSession;
   const request = sessionPermissions(session).find((r) => r.requestId === requestId);
   if (!request || session.id !== state.activeSessionId || typeof approved !== "boolean") return;
   const peer = state.activePeerId;
   const key = permissionReplyKey(session.id, requestId, peer);
   if (permissionReplyState.get(key)?.busy) return;
+  if (!["once", "session"].includes(scope) ||
+      (scope === "session" && (!approved || request.canApproveWritesForSession !== true))) {
+    permissionReplyState.set(key, { busy: false, error: "This approval scope is not available for the current request." });
+    renderActionBanner();
+    return;
+  }
   permissionReplyState.set(key, { busy: true });
   renderActionBanner();
   try {
     const response = await apiFetch(`/api/sessions/${encodeURIComponent(session.id)}/respond-permission`, {
       method: "POST",
-      body: { requestId, approved },
+      body: { requestId, approved, ...(scope === "session" ? { scope } : {}) },
       timeoutMs: 30_000,
     });
     if (response?.ok !== true) throw new Error(response?.error || "The desktop did not confirm the permission response.");
+    if (scope === "session" && response.result !== "approved-for-session") {
+      throw new Error("The desktop did not confirm session-wide file-write approval.");
+    }
     permissionReplyState.delete(key);
     if (state.activePeerId === peer && state.activeSessionId === session.id) {
       const remaining = sessionPermissions(state.activeSession).filter((r) => r.requestId !== requestId);
@@ -3436,6 +3445,11 @@ function renderActionBanner() {
             <button type="button" class="btn btn-sm btn-primary permission-answer-btn" data-request-id="${escapeHtml(request.requestId)}" data-approved="true"${reply?.busy ? " disabled" : ""}>Approve once</button>
             <button type="button" class="btn btn-sm btn-danger permission-answer-btn" data-request-id="${escapeHtml(request.requestId)}" data-approved="false"${reply?.busy ? " disabled" : ""}>Deny</button>
           </div>
+          ${request.canApproveWritesForSession === true ? `<details>
+            <summary>Session-wide file-write approval</summary>
+            <p class="permission-help">Allows native file writes for the rest of this session, not just this file. This rule is not limited to the displayed path or repository. It does not approve shell commands or MCP tools, persist for other sessions, or change the agent mode. Native policy restrictions still apply.</p>
+            <button type="button" class="btn btn-sm permission-answer-btn" data-request-id="${escapeHtml(request.requestId)}" data-approved="true" data-scope="session"${reply?.busy ? " disabled" : ""}>Allow file writes for this session</button>
+          </details>` : ""}
           ${reply?.busy ? `<div role="status">Waiting for desktop confirmation...</div>` : ""}
           ${reply?.error ? `<div class="permission-error" role="alert">${escapeHtml(reply.error)} Refresh the session before retrying.</div>` : ""}
         </section>`;
@@ -3450,7 +3464,8 @@ function renderActionBanner() {
     banner.querySelectorAll(".permission-answer-btn").forEach((button) => {
       button.addEventListener("click", () => {
         if (state.activePeerId !== peer || state.activeSessionId !== s.id) return;
-        return answerPermission(button.getAttribute("data-request-id"), button.getAttribute("data-approved") === "true");
+        return answerPermission(button.getAttribute("data-request-id"), button.getAttribute("data-approved") === "true",
+          button.getAttribute("data-scope") || "once");
       });
     });
     return;

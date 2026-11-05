@@ -8,7 +8,7 @@ import type { PendingPermissionRequest } from "../src/types.js";
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "ra-permissions-"));
 process.env.USERPROFILE = home;
 process.env.HOME = home;
-const { applyPermissionEvent } = await import("../src/permissions.js");
+const { applyPermissionEvent, canApproveWritesForSession, withPermissionOptions } = await import("../src/permissions.js");
 const { EventLogIndexer } = await import("../src/event-log.js");
 const { SessionStateStore } = await import("../src/session-store.js");
 const { DesktopAppBridge } = await import("../src/desktop-bridge.js");
@@ -25,8 +25,13 @@ const requested = (requestId: string, extra: Record<string, unknown> = {}): Even
     ...extra,
   },
 });
-const completed = (requestId: string, kind = "approved"): Event => ({
-  type: "permission.completed", data: { requestId, result: { kind }, decisionSource: "human_response" },
+const writeRequested = (requestId: string, capable = true, extra: Record<string, unknown> = {}): Event => requested(requestId, {
+  permissionRequest: { kind: "write", toolCallId: `tool-${requestId}`, fileName: "C:\\repo\\new.txt", canOfferSessionApproval: capable },
+  promptRequest: { kind: "write", canOfferSessionApproval: capable },
+  ...extra,
+});
+const completed = (requestId: string, kind = "approved", approval?: Record<string, unknown>): Event => ({
+  type: "permission.completed", data: { requestId, result: { kind, ...(approval ? { approval } : {}) }, decisionSource: "human_response" },
 });
 
 function writeSession(id: string, events: Event[]) {
@@ -55,6 +60,24 @@ it("tracks concurrent native requests, hook resolutions, owners and exact comple
   assert.deepEqual([...pending.keys()], ["b"]);
   applyPermissionEvent(pending, { type: "session.start" });
   assert.equal(pending.size, 0);
+});
+
+it("derives session write capability from the native prompt, not cached/client option flags", () => {
+  const pending = new Map<string, PendingPermissionRequest>();
+  applyPermissionEvent(pending, writeRequested("write"));
+  const write = pending.get("write")!;
+  assert.equal(canApproveWritesForSession(write), true);
+  assert.equal(withPermissionOptions(write).canApproveWritesForSession, true);
+  assert.equal(write.canApproveWritesForSession, undefined, "do not mutate stored requests");
+  assert.equal(withPermissionOptions({ ...write, canApproveWritesForSession: false }).canApproveWritesForSession, true);
+  assert.equal(canApproveWritesForSession({ ...write, prompt: undefined }), true);
+  assert.equal(canApproveWritesForSession({ ...write, kind: "shell" }), false);
+  assert.equal(canApproveWritesForSession({ ...write, request: { kind: "shell" } }), false);
+  assert.equal(canApproveWritesForSession({ ...write, prompt: { kind: "commands", canOfferSessionApproval: true } }), false);
+  for (const flag of [false, undefined, null, "true", 1]) {
+    const unsupported = { ...write, canApproveWritesForSession: true, prompt: { kind: "write", canOfferSessionApproval: flag } };
+    assert.equal(withPermissionOptions(unsupported).canApproveWritesForSession, false);
+  }
 });
 
 it("persists unresolved permissions beyond the metadata cap, drops completed ones and reindexes rotated logs", async () => {
@@ -120,11 +143,120 @@ it("reports missing native confirmation as a timeout, never as successful approv
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const bridge = new DesktopAppBridge();
   t.mock.method(bridge, "sendRaw", () => true);
-  const pending = bridge.respondToPermission({ sessionId: "s", requestId: "timeout", approved: true });
-  const rejected = assert.rejects(pending, /Timed out.*respond_to_permission/);
-  t.mock.timers.tick(16_000);
-  await rejected;
+  for (const sessionApproval of [undefined, { kind: "write" as const }]) {
+    const pending = bridge.respondToPermission({ sessionId: "s", requestId: "timeout", approved: true, sessionApproval });
+    const rejected = assert.rejects(pending, /Timed out.*respond_to_permission/);
+    t.mock.timers.tick(16_000);
+    await rejected;
+  }
   assert.equal(bridge.listenerCount("desktop_message"), 0);
+});
+
+it("sends native session-write decisions on the emitting session and requires the matching approval scope", async (t) => {
+  const bridge = new DesktopAppBridge();
+  const sent: Record<string, unknown>[] = [];
+  t.mock.method(bridge, "sendRaw", (payload: Record<string, unknown>) => { sent.push(payload); return true; });
+  const params = { sessionId: "root", requestId: "write", approved: true, sessionApproval: { kind: "write" as const } };
+  let done = false;
+  const pending = bridge.respondToPermission(params).then((result) => { done = true; return result; });
+  assert.deepEqual(sent[0], {
+    type: "respond_to_permission", session_id: "root", request_id: "write",
+    result: "approve-for-session", approval: { kind: "write" },
+  });
+  bridge.emit("desktop_message", { type: "session_event", session_id: "child-execution", event: completed("write", "approved-for-session", { kind: "write" }) });
+  bridge.emit("desktop_message", { type: "session_event", session_id: "root", event: completed("another", "approved-for-session", { kind: "write" }) });
+  await Promise.resolve();
+  assert.equal(done, false);
+  bridge.emit("desktop_message", { type: "session_event", session_id: "root", event: { ...completed("write", "approved-for-session", { kind: "write" }), agentId: "sub-agent" } });
+  assert.equal(await pending, "approved-for-session");
+
+  for (const approval of [undefined, { kind: "commands", commandIdentifiers: ["python"] }]) {
+    const mismatched = bridge.respondToPermission(params);
+    bridge.emit("desktop_message", { type: "session_event", session_id: "root", event: completed("write", "approved-for-session", approval) });
+    await assert.rejects(mismatched, /did not confirm a session-scoped file-write approval/);
+  }
+  const refused = bridge.respondToPermission(params);
+  bridge.emit("desktop_message", { type: "error", request_id: "write", message: "Standing approval is not allowed" });
+  await assert.rejects(refused, /Standing approval is not allowed/);
+  const disconnected = bridge.respondToPermission(params);
+  bridge.emit("disconnected");
+  await assert.rejects(disconnected, /disconnected before confirmation/);
+  const before = sent.length;
+  await assert.rejects(bridge.respondToPermission({ ...params, approved: false }), /only supported for an explicit file-write approval/);
+  assert.equal(sent.length, before);
+  assert.equal(bridge.listenerCount("desktop_message"), 0);
+});
+
+it("gates session-write API decisions on fresh capabilities and rejects forged rules, revoked prompts and one-time completion", async (t) => {
+  const file = writeSession("scoped-permissions", [
+    { ...writeRequested("sub", true, { ownerSessionId: "child-execution" }), agentId: "sub-agent" },
+    writeRequested("once", false), requested("shell"), writeRequested("revoked"),
+    writeRequested("expired"), completed("expired"), writeRequested("mismatch"), writeRequested("error"),
+  ]);
+  t.mock.method(DesktopAppBridge.prototype, "start", () => {});
+  t.mock.method(DesktopAppBridge.prototype, "isConnected", () => true);
+  t.mock.method(DesktopAppBridge.prototype, "setSessionMode", () => { throw new Error("Approval must never change mode"); });
+  t.mock.method(DesktopAppBridge.prototype, "sendMessage", () => { throw new Error("Approval must never send a prompt"); });
+  const sends: Array<{ sessionId: string; requestId: string; approved: boolean; sessionApproval?: { kind: "write" } }> = [];
+  t.mock.method(DesktopAppBridge.prototype, "respondToPermission", async (params: typeof sends[number]) => {
+    sends.push(params);
+    if (params.requestId === "error") throw new Error("Desktop refused standing approval");
+    const kind = params.sessionApproval && params.requestId !== "mismatch" ? "approved-for-session" : "approved";
+    fs.appendFileSync(file, JSON.stringify(completed(params.requestId, kind, kind === "approved-for-session" ? params.sessionApproval : undefined)) + "\n");
+    return kind;
+  });
+  const server = new RemoteAgentServer({ host: "127.0.0.1", port: 0, customToken: "scoped-fixture", allowLocalhostBypass: false, enableWanAutoStart: false });
+  const { port } = await server.start();
+  const base = `http://127.0.0.1:${port}/api/sessions`;
+  const url = `${base}/scoped-permissions`;
+  const headers = { Authorization: "Bearer scoped-fixture", "Content-Type": "application/json" };
+  const post = (body: unknown, auth = true) => fetch(`${url}/respond-permission`, { method: "POST", headers: auth ? headers : { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const choice = { requestId: "sub", approved: true, scope: "session" };
+  try {
+    const detail = await (await fetch(url, { headers })).json() as { session: { awaitingPermission: PendingPermissionRequest; pendingPermissions: PendingPermissionRequest[] } };
+    // Inventory reads only the index; a fresh-history check makes it available without timing-dependent polling.
+    assert.equal((await post({ ...choice, requestId: "unknown" })).status, 409);
+    const list = await (await fetch(base, { headers })).json() as { sessions: Array<typeof detail.session & { id: string }> };
+    const listed = list.sessions.find((s) => s.id === "scoped-permissions");
+    assert.ok(listed);
+    for (const session of [detail.session, listed]) {
+      assert.equal(session.awaitingPermission.canApproveWritesForSession, true);
+      assert.equal(session.pendingPermissions.find((r) => r.requestId === "once")?.canApproveWritesForSession, false);
+      assert.equal(session.pendingPermissions.find((r) => r.requestId === "shell")?.canApproveWritesForSession, false);
+    }
+    assert.equal((await post(choice, false)).status, 401);
+    for (const body of [
+      { ...choice, scope: "location" }, { ...choice, scope: null }, { ...choice, approved: false },
+      { ...choice, approval: { kind: "commands", commandIdentifiers: ["*"] } },
+      { ...choice, canApproveWritesForSession: true }, { ...choice, fileName: "C:\\repo\\new.txt" },
+      { ...choice, mode: "autopilot" },
+    ]) assert.equal((await post(body)).status, 400);
+    for (const requestId of ["once", "shell", "expired"]) {
+      assert.equal((await post({ ...choice, requestId })).status, 409);
+    }
+    fs.appendFileSync(file, JSON.stringify(writeRequested("revoked", false)) + "\n");
+    assert.equal((await post({ ...choice, requestId: "revoked" })).status, 409);
+    assert.equal(sends.length, 0);
+
+    const scoped = await post(choice);
+    assert.equal(scoped.status, 200);
+    assert.deepEqual(await scoped.json(), { ok: true, result: "approved-for-session" });
+    assert.deepEqual(sends[0], { sessionId: "scoped-permissions", requestId: "sub", approved: true, sessionApproval: { kind: "write" } });
+    assert.equal((await post(choice)).status, 409);
+    const once = await post({ requestId: "once", approved: true, scope: "once" });
+    assert.equal(once.status, 200);
+    assert.equal(sends.at(-1)?.sessionApproval, undefined);
+
+    const mismatched = await post({ ...choice, requestId: "mismatch" });
+    assert.equal(mismatched.status, 409);
+    assert.match((await mismatched.json() as { error: string }).error, /resolved this request as "approved"/);
+    const refused = await post({ ...choice, requestId: "error" });
+    assert.equal(refused.status, 502);
+    assert.match((await refused.json() as { error: string }).error, /Desktop refused standing approval/);
+    const fresh = await (await fetch(url, { headers })).json() as typeof detail;
+    assert.ok(fresh.session.pendingPermissions.some((r) => r.requestId === "error"));
+    assert.ok(!fresh.session.pendingPermissions.some((r) => ["sub", "mismatch"].includes(r.requestId)));
+  } finally { await server.stop(); }
 });
 
 it("exposes permission controls over the API with auth, freshness, sub-agent, duplicate and failure guards", async (t) => {

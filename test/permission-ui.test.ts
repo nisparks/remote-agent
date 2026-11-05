@@ -4,7 +4,7 @@ import { it } from "node:test";
 import vm from "node:vm";
 
 const source = fs.readFileSync(new URL("../src/public/app.js", import.meta.url), "utf8");
-type Request = { requestId: string; kind: string; toolName: string; request: Record<string, unknown>; ownerSessionId?: string; agentId?: string };
+type Request = { requestId: string; kind: string; toolName: string; request: Record<string, unknown>; ownerSessionId?: string; agentId?: string; canApproveWritesForSession?: boolean };
 const request = (id: string): Request => ({
   requestId: id, kind: "shell", toolName: "powershell",
   request: { fullCommandText: "echo '<script>unsafe</script>'", intention: "Inspect the worktree", args: { path: "example" } },
@@ -12,8 +12,12 @@ const request = (id: string): Request => ({
 
 class Button {
   click: () => Promise<void> = async () => {};
-  constructor(readonly id: string, readonly approved: string, readonly disabled: boolean) {}
-  getAttribute(name: string) { return name === "data-request-id" ? this.id : this.approved; }
+  constructor(readonly id: string, readonly approved: string, readonly disabled: boolean, readonly scope: string | null) {}
+  getAttribute(name: string) {
+    if (name === "data-request-id") return this.id;
+    if (name === "data-approved") return this.approved;
+    return name === "data-scope" ? this.scope : null;
+  }
   addEventListener(_name: string, callback: () => Promise<void>) { this.click = callback; }
 }
 
@@ -24,18 +28,18 @@ function harness() {
     buttons: [] as Button[],
     querySelectorAll() {
       this.buttons = [...this.innerHTML.matchAll(/data-request-id="([^"]+)" data-approved="([^"]+)"([^>]*)>/g)]
-        .map((match) => new Button(match[1], match[2], match[3].includes("disabled")));
+        .map((match) => new Button(match[1], match[2], match[3].includes("disabled"), match[3].match(/data-scope="([^"]+)"/)?.[1] || null));
       return this.buttons;
     },
   };
-  const calls: Array<{ url: string; body: { requestId: string; approved: boolean } }> = [];
+  const calls: Array<{ url: string; body: { requestId: string; approved: boolean; scope?: string } }> = [];
   const refreshes: string[] = [];
   const control = { request: async (): Promise<unknown> => ({ ok: true, result: "approved" }) };
   const context = vm.createContext({
     localStorage: { getItem() { return null; } },
     document: { getElementById: (id: string) => id === "actionBanner" ? banner : null, addEventListener() {} },
     window: { addEventListener() {} },
-    testFetch: async (url: string, options: { body: { requestId: string; approved: boolean } }) => {
+    testFetch: async (url: string, options: { body: { requestId: string; approved: boolean; scope?: string } }) => {
       calls.push({ url, body: JSON.parse(JSON.stringify(options.body)) });
       return control.request();
     },
@@ -51,16 +55,17 @@ function harness() {
   const ui = vm.runInContext(`({
     set(requests) {
       state.activeSessionId = "session";
-      state.activeSession = { id: "session", title: "Test", pendingPermissions: requests };
+      state.activeSession = { id: "session", title: "Test", mode: "autopilot", pendingPermissions: requests };
       renderActionBanner();
     },
     peer(id) { state.activePeerId = id; },
     pending() { return sessionPermissions(state.activeSession).map(r => r.requestId); },
+    mode() { return state.activeSession.mode; },
     render: renderActionBanner, answer: answerPermission, event: handleLiveWsMessage,
     card() { return renderSessionCardHtml(state.activeSession); },
   })`, context) as {
-    set(requests: Request[]): void; peer(id: string | null): void; pending(): string[];
-    render(): void; answer(id: string, approved: boolean): Promise<void>;
+    set(requests: Request[]): void; peer(id: string | null): void; pending(): string[]; mode(): string;
+    render(): void; answer(id: string, approved: boolean, scope?: string): Promise<void>;
     event(message: object): void; card(): string;
   };
   return { ...ui, banner, calls, control, refreshes };
@@ -111,6 +116,70 @@ it("shows proposed file contents when a write request publishes no diff", () => 
     assert.doesNotMatch(preview, /<img /);
     if (contents) assert.match(preview, /&lt;img src=x onerror=alert\(1\)&gt;/);
   }
+  assert.equal(ui.calls.length, 0);
+});
+
+it("offers session writes only behind an explicit scope disclosure and server capability", async () => {
+  const ui = harness();
+  const write: Request = {
+    requestId: "write", kind: "write", toolName: "write",
+    request: { kind: "write", fileName: "C:\\repo\\new.txt", canOfferSessionApproval: true },
+  };
+  for (const flag of [undefined, false]) {
+    ui.set([{ ...write, canApproveWritesForSession: flag }]);
+    assert.doesNotMatch(ui.banner.innerHTML, /Session-wide file-write approval|Allow file writes for this session/);
+    await ui.answer("write", true, "session");
+    assert.match(ui.banner.innerHTML, /scope is not available/);
+  }
+  ui.set([{ ...write, canApproveWritesForSession: true }]);
+  assert.match(ui.banner.innerHTML, /<details>\s*<summary>Session-wide file-write approval<\/summary>/);
+  assert.match(ui.banner.innerHTML, /not limited to the displayed path or repository/);
+  assert.match(ui.banner.innerHTML, /does not approve shell commands or MCP tools, persist for other sessions, or change the agent mode/);
+  assert.equal(ui.banner.buttons.length, 3);
+  assert.equal(ui.calls.length, 0);
+  await ui.answer("write", false, "session");
+  await ui.answer("write", true, "location");
+  assert.equal(ui.calls.length, 0);
+
+  await ui.banner.buttons[0].click();
+  assert.deepEqual(ui.calls[0].body, { requestId: "write", approved: true });
+});
+
+it("sends only an explicit session scope, waits for its exact confirmation, and leaves other requests and mode alone", async () => {
+  const ui = harness();
+  ui.set([{ ...request("write"), kind: "write", canApproveWritesForSession: true }, request("other")]);
+  let release!: (result: unknown) => void;
+  ui.control.request = () => new Promise((resolve) => { release = resolve; });
+  const pending = ui.banner.buttons.find((button) => button.scope === "session")!.click();
+  ui.render();
+  assert.ok(ui.banner.buttons.filter((button) => button.id === "write").every((button) => button.disabled));
+  assert.deepEqual(ui.calls[0], { url: "/api/sessions/session/respond-permission", body: { requestId: "write", approved: true, scope: "session" } });
+  await ui.answer("write", true, "session");
+  assert.equal(ui.calls.length, 1);
+  release({ ok: true, result: "approved" });
+  await pending;
+  assert.match(ui.banner.innerHTML, /did not confirm session-wide file-write approval/);
+  assert.deepEqual(Array.from(ui.pending()), ["write", "other"]);
+  ui.render();
+  assert.equal(ui.calls.length, 1, "a mismatched response must not retry or fall back to a one-time decision");
+
+  ui.control.request = async () => ({ ok: true, result: "approved-for-session" });
+  await ui.banner.buttons.find((button) => button.scope === "session")!.click();
+  assert.deepEqual(Array.from(ui.pending()), ["other"]);
+  assert.equal(ui.mode(), "autopilot");
+});
+
+it("does not answer a stale session-scope button from another desktop or a resolved request", async () => {
+  const ui = harness();
+  const write = { ...request("write"), kind: "write", canApproveWritesForSession: true };
+  ui.set([write]);
+  const button = ui.banner.buttons.find((item) => item.scope === "session")!;
+  ui.peer("different-desktop");
+  ui.set([write]);
+  await button.click();
+  const resolved = ui.banner.buttons.find((item) => item.scope === "session")!;
+  ui.set([]);
+  await resolved.click();
   assert.equal(ui.calls.length, 0);
 });
 

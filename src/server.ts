@@ -12,7 +12,7 @@ import { WebSocketServer, type WebSocket as WsClient } from "ws";
 import { AuthManager } from "./auth.js";
 import { DesktopAppBridge } from "./desktop-bridge.js";
 import { LiveActivityTracker } from "./live-activity.js";
-import { PERMISSION_EVENT_TYPES } from "./permissions.js";
+import { canApproveWritesForSession, PERMISSION_EVENT_TYPES, withPermissionOptions } from "./permissions.js";
 import { describeError, enableFileLogging, getLogFilePath, logEvent } from "./logger.js";
 import {
   applySessionModels,
@@ -1857,7 +1857,8 @@ export class RemoteAgentServer {
       if (pathname === "/api/sessions" && method === "GET") {
         const sessions = this.store.listSessions(this.bridge.getLiveWorkspaces()).map((session) => {
           const pendingPermissions = this.store.getSessionPermissions(session.id, true)
-            .filter((request) => !this.completedPermissions.has(`${session.id}:${request.requestId}`));
+            .filter((request) => !this.completedPermissions.has(`${session.id}:${request.requestId}`))
+            .map(withPermissionOptions);
           return { ...session, mode: this.bridge.getSessionMode(session.id) ?? session.mode,
             awaitingPermission: pendingPermissions[0] || null, pendingPermissions };
         });
@@ -1955,7 +1956,8 @@ export class RemoteAgentServer {
               ? details.awaitingPlanApproval
               : null;
           summary.pendingPermissions = this.store.getSessionPermissions(sessionId)
-            .filter((request) => !this.completedPermissions.has(`${sessionId}:${request.requestId}`));
+            .filter((request) => !this.completedPermissions.has(`${sessionId}:${request.requestId}`))
+            .map(withPermissionOptions);
           summary.awaitingPermission = summary.pendingPermissions[0] || null;
           // Sessions without a listed model (never switched, or older than the list) use what the
           // runtime recorded; "auto" can be a real selection, so listed models are kept. The event log is
@@ -2284,9 +2286,16 @@ export class RemoteAgentServer {
           const body = await this.readJsonBody<{
             requestId: string;
             approved: boolean;
+            scope?: "once" | "session";
           }>(req);
           if (!body || typeof body.requestId !== "string" || !body.requestId.trim() || typeof body.approved !== "boolean") {
             this.sendJson(res, 400, { error: "requestId and approved boolean are required" });
+            return;
+          }
+          if (Object.keys(body).some((key) => !["requestId", "approved", "scope"].includes(key)) ||
+              (body.scope !== undefined && body.scope !== "once" && body.scope !== "session") ||
+              (body.scope === "session" && !body.approved)) {
+            this.sendJson(res, 400, { error: "Only requestId, approved and scope (once or session) are accepted; session scope requires approval." });
             return;
           }
           if (!this.bridge.isConnected()) {
@@ -2312,13 +2321,22 @@ export class RemoteAgentServer {
               this.sendJson(res, 409, { error: "This permission request is no longer pending. Refresh the session." });
               return;
             }
+            if (body.scope === "session" && !canApproveWritesForSession(request)) {
+              this.sendJson(res, 409, { error: "This native request does not offer session-wide file-write approval. Refresh the session or choose Approve once." });
+              return;
+            }
             dispatching = true;
-            const result = await this.bridge.respondToPermission({ sessionId, requestId: body.requestId, approved: body.approved });
+            const result = await this.bridge.respondToPermission({
+              sessionId, requestId: body.requestId, approved: body.approved,
+              ...(body.scope === "session" ? { sessionApproval: { kind: "write" as const } } : {}),
+            });
             this.completedPermissions.add(key);
             this.scheduleSessionFileUpdate(sessionId, "events.jsonl", 100);
             this.scheduleSessionsUpdated();
             // A different client may have decided it first; never label its denial as our approval.
-            const expected = body.approved ? "approved" : "denied-interactively-by-user";
+            const expected = body.approved
+              ? (body.scope === "session" ? "approved-for-session" : "approved")
+              : "denied-interactively-by-user";
             this.sendJson(res, result === expected ? 200 : 409, result === expected
               ? { ok: true, result }
               : { error: `The desktop resolved this request as "${result}". Refresh the session.`, result });

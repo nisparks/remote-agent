@@ -9,6 +9,16 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 const text = (value: unknown): string | undefined => typeof value === "string" && value ? value : undefined;
 
+export function canApproveWritesForSession(request: PendingPermissionRequest): boolean {
+  const prompt = request.prompt ?? request.request;
+  return request.kind === "write" && request.request.kind === "write" &&
+    prompt.kind === "write" && prompt.canOfferSessionApproval === true;
+}
+
+export function withPermissionOptions(request: PendingPermissionRequest): PendingPermissionRequest {
+  return { ...request, canApproveWritesForSession: canApproveWritesForSession(request) };
+}
+
 /** Only native lifecycle events establish/dismiss prompts; prose, idle and new user turns do not. */
 export function applyPermissionEvent(
   pending: Map<string, PendingPermissionRequest>,

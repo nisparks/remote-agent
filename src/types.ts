@@ -45,6 +45,7 @@ export interface PendingPermissionRequest {
   agentId?: string;
   request: Record<string, unknown>;
   prompt?: Record<string, unknown>;
+  canApproveWritesForSession?: boolean;
   timestamp: string;
 }
 
