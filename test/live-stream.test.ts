@@ -78,4 +78,16 @@ it("streams live progress only to phones viewing that session, without raw event
   emit({ type: "session.idle", data: {} });
   await sleep(500);
   assert.equal(viewer.received.filter((m) => m.type === "session_live").at(-1)?.live, null);
+
+  emit({ type: "permission.requested", agentId: "sub-1", data: {
+    requestId: "permission-1", permissionRequest: { kind: "shell", fullCommandText: "private details" },
+  } });
+  emit({ type: "permission.completed", data: { requestId: "permission-1", result: { kind: "approved" } } });
+  await sleep(200);
+  const permissions = viewer.received.filter((m) => m.event?.type?.startsWith("permission."));
+  assert.equal(permissions.length, 2);
+  assert.equal(permissions[0].event.agentId, "sub-1");
+  assert.equal(permissions[0].event.data.requestId, "permission-1");
+  assert.equal(permissions[0].event.data.permissionRequest, undefined, "full permission details are fetched over the authenticated API");
+  assert.equal(elsewhere.received.filter((m) => m.event?.type?.startsWith("permission.")).length, 0);
 });

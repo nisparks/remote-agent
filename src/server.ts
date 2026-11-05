@@ -12,6 +12,7 @@ import { WebSocketServer, type WebSocket as WsClient } from "ws";
 import { AuthManager } from "./auth.js";
 import { DesktopAppBridge } from "./desktop-bridge.js";
 import { LiveActivityTracker } from "./live-activity.js";
+import { PERMISSION_EVENT_TYPES } from "./permissions.js";
 import { describeError, enableFileLogging, getLogFilePath, logEvent } from "./logger.js";
 import {
   applySessionModels,
@@ -67,6 +68,7 @@ const FORWARDED_EVENT_TYPES = new Set([
   "subagent.failed",
   "session.title_changed",
   "session.model_change",
+  ...PERMISSION_EVENT_TYPES,
 ]);
 
 /** The event's identity plus its short scalar fields; phones refetch details for the full content. */
@@ -165,6 +167,8 @@ export class RemoteAgentServer {
     }>
   >();
   private resolvedRequestIds = new Set<string>();
+  private permissionResponses = new Set<string>();
+  private completedPermissions = new Set<string>();
   private stateWatcher: fs.FSWatcher | null = null;
   private publicWatcher: fs.FSWatcher | null = null;
   private wsAlive = new WeakMap<WsClient, boolean>();
@@ -212,6 +216,10 @@ export class RemoteAgentServer {
     this.store = new SessionStateStore({ persistEventIndex: !options.customToken });
     this.store.onStaleDetailServed = (sessionId, retryInMs) =>
       this.scheduleSessionFileUpdate(sessionId, "events.jsonl", retryInMs);
+    this.store.onPermissionsIndexed = (sessionId) => {
+      this.scheduleSessionsUpdated();
+      this.scheduleSessionFileUpdate(sessionId, "events.jsonl", 100);
+    };
     this.bridge = new DesktopAppBridge();
     this.creation = new SessionCreationService(this.bridge, () => {
       this.store.invalidateSessionsList();
@@ -537,6 +545,16 @@ export class RemoteAgentServer {
     this.bridge.on("catalog_changed", (raw: Record<string, unknown>) => this.onCatalogPushed(raw));
 
     this.bridge.on("session_event", ({ sessionId, event }) => {
+      if (PERMISSION_EVENT_TYPES.has(event?.type)) {
+        if (event.type === "permission.completed" && typeof event.data?.requestId === "string") {
+          this.completedPermissions.add(`${sessionId}:${event.data.requestId}`);
+          if (this.completedPermissions.size > 1000) {
+            this.completedPermissions.delete(this.completedPermissions.values().next().value!);
+          }
+        }
+        this.scheduleSessionsUpdated();
+        this.scheduleSessionFileUpdate(sessionId, "events.jsonl", 100);
+      }
       // Sub-agents report their own events; only the session's own idle means its turn has ended.
       if (event?.type === "session.idle" && !event.agentId && sessionId) {
         this.runModelIntent(sessionId);
@@ -1832,7 +1850,11 @@ export class RemoteAgentServer {
       }
 
       if (pathname === "/api/sessions" && method === "GET") {
-        const sessions = this.store.listSessions(this.bridge.getLiveWorkspaces());
+        const sessions = this.store.listSessions(this.bridge.getLiveWorkspaces()).map((session) => {
+          const pendingPermissions = this.store.getSessionPermissions(session.id, true)
+            .filter((request) => !this.completedPermissions.has(`${session.id}:${request.requestId}`));
+          return { ...session, awaitingPermission: pendingPermissions[0] || null, pendingPermissions };
+        });
         this.sendJson(res, 200, { sessions });
         return;
       }
@@ -1925,7 +1947,9 @@ export class RemoteAgentServer {
             !this.resolvedRequestIds.has(details.awaitingPlanApproval.requestId)
               ? details.awaitingPlanApproval
               : null;
-          summary.awaitingPermission = details.awaitingPermission;
+          summary.pendingPermissions = this.store.getSessionPermissions(sessionId)
+            .filter((request) => !this.completedPermissions.has(`${sessionId}:${request.requestId}`));
+          summary.awaitingPermission = summary.pendingPermissions[0] || null;
           // Sessions without a listed model (never switched, or older than the list) use what the
           // runtime recorded; "auto" can be a real selection, so listed models are kept. The event log is
           // only read when needed, and display may reuse a recent read since busy logs change constantly.
@@ -2250,12 +2274,56 @@ export class RemoteAgentServer {
             requestId: string;
             approved: boolean;
           }>(req);
-          const ok = this.bridge.respondToPermission({
-            sessionId,
-            requestId: body.requestId,
-            approved: Boolean(body.approved),
-          });
-          this.sendJson(res, 200, { ok });
+          if (!body || typeof body.requestId !== "string" || !body.requestId.trim() || typeof body.approved !== "boolean") {
+            this.sendJson(res, 400, { error: "requestId and approved boolean are required" });
+            return;
+          }
+          if (!this.bridge.isConnected()) {
+            this.sendJson(res, 503, { error: "Reconnect the desktop app before answering a permission request." });
+            return;
+          }
+          const session = this.store.listSessions(this.bridge.getLiveWorkspaces()).find((s) => s.id === sessionId);
+          if (!session) {
+            this.sendJson(res, 404, { error: "Session not found on this desktop." });
+            return;
+          }
+          const key = `${sessionId}:${body.requestId}`;
+          if (this.permissionResponses.has(key)) {
+            this.sendJson(res, 409, { error: "A response to this permission request is already awaiting confirmation." });
+            return;
+          }
+          this.permissionResponses.add(key);
+          let dispatching = false;
+          try {
+            const requests = await this.store.getFreshSessionPermissions(sessionId);
+            const request = requests.find((r) => r.requestId === body.requestId);
+            if (!request || this.completedPermissions.has(key)) {
+              this.sendJson(res, 409, { error: "This permission request is no longer pending. Refresh the session." });
+              return;
+            }
+            if ((request.ownerSessionId && request.ownerSessionId !== sessionId) || request.ownerAgentId) {
+              this.sendJson(res, 409, { error: "This request is owned by another execution session. Respond in its native desktop prompt." });
+              return;
+            }
+            dispatching = true;
+            const result = await this.bridge.respondToPermission({ sessionId, requestId: body.requestId, approved: body.approved });
+            this.completedPermissions.add(key);
+            this.scheduleSessionFileUpdate(sessionId, "events.jsonl", 100);
+            this.scheduleSessionsUpdated();
+            // A different client may have decided it first; never label its denial as our approval.
+            const expected = body.approved ? "approved" : "denied-interactively-by-user";
+            this.sendJson(res, result === expected ? 200 : 409, result === expected
+              ? { ok: true, result }
+              : { error: `The desktop resolved this request as "${result}". Refresh the session.`, result });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            logEvent("warn", "permission response not confirmed", { sessionId, requestId: body.requestId, error: message });
+            this.sendJson(res, dispatching ? 502 : 503, {
+              error: `${dispatching ? "Permission response not confirmed" : "Couldn't refresh permission history"}: ${message}`,
+            });
+          } finally {
+            this.permissionResponses.delete(key);
+          }
           return;
         }
 

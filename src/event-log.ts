@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { applyPermissionEvent, PERMISSION_EVENT_TYPES } from "./permissions.js";
+import type { PendingPermissionRequest } from "./types.js";
 
 const HEAD_BYTES = 64;
 
@@ -16,6 +18,7 @@ export const DETAIL_EVENT_TYPES = new Set([
   "system.notification",
   "tool.execution_start",
   "tool.execution_complete",
+  ...PERMISSION_EVENT_TYPES,
 ]);
 
 /** Small, rare events that must survive even when they are older than the bounded detail window. */
@@ -149,12 +152,14 @@ export interface SessionEventIndex {
   fileId: string;
   scannedOffset: number;
   fileSize: number;
+  fileMtimeMs: number;
   subAgentsStarted: number;
   subAgentsCompleted: number;
   metaLines: IndexedMetaLine[];
+  pendingPermissions: PendingPermissionRequest[];
 }
 
-const INDEX_FILE_PATH = path.join(os.homedir(), ".copilot", "remote-agent-cache", "event-index-v1.json");
+const INDEX_FILE_PATH = path.join(os.homedir(), ".copilot", "remote-agent-cache", "event-index-v2.json");
 const INDEX_CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_META_LINE_BYTES = 256 * 1024;
 const MAX_META_LINES_PER_SESSION = 500;
@@ -181,6 +186,22 @@ export class EventLogIndexer {
     return this.indexes.get(sessionId);
   }
 
+  /** A response must be checked against an index that has read the log's current contents. */
+  async refresh(sessionId: string, eventsPath: string): Promise<SessionEventIndex> {
+    const stat = await fs.promises.stat(eventsPath);
+    const identity = fileIdentity(stat);
+    const previous = this.get(sessionId);
+    const deadline = Date.now() + 8000;
+    this.requestScan(sessionId, eventsPath, true);
+    while (!this.stopped && Date.now() < deadline) {
+      const index = this.get(sessionId);
+      if (index?.fileId === identity && index.fileSize >= stat.size && index.fileMtimeMs >= stat.mtimeMs &&
+          (index !== previous || index.fileSize === stat.size)) return index;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error("Permission history is still refreshing. Wait for the desktop to reconnect and try again.");
+  }
+
   onIndexed(listener: (sessionId: string) => void): void {
     this.listeners.add(listener);
   }
@@ -194,7 +215,8 @@ export class EventLogIndexer {
       return;
     }
     const existing = this.indexes.get(sessionId);
-    if (existing && existing.fileId === fileIdentity(stat) && existing.fileSize === stat.size) {
+    if (existing && existing.fileId === fileIdentity(stat) && existing.fileSize === stat.size &&
+        existing.fileMtimeMs === stat.mtimeMs) {
       return;
     }
     if (this.queued.has(sessionId)) {
@@ -250,23 +272,33 @@ export class EventLogIndexer {
     const stat = await fs.promises.stat(eventsPath);
     const fileId = fileIdentity(stat);
     let idx = this.indexes.get(sessionId);
-    if (!idx || idx.fileId !== fileId || stat.size < idx.scannedOffset) {
+    if (!idx || idx.fileId !== fileId || stat.size < idx.scannedOffset ||
+        (stat.size === idx.fileSize && stat.mtimeMs !== idx.fileMtimeMs)) {
       idx = {
         fileId,
         scannedOffset: 0,
         fileSize: 0,
+        fileMtimeMs: 0,
         subAgentsStarted: 0,
         subAgentsCompleted: 0,
         metaLines: [],
+        pendingPermissions: [],
       };
     }
-    if (stat.size === idx.fileSize && idx.scannedOffset > 0) return false;
+    if (stat.size === idx.fileSize && stat.mtimeMs === idx.fileMtimeMs && idx.scannedOffset > 0) return false;
 
     const working: SessionEventIndex = { ...idx, metaLines: [...idx.metaLines] };
+    const pending = new Map(idx.pendingPermissions.map((request) => [request.requestId, request]));
     const scanner = new JsonlLineScanner(
       working.scannedOffset,
-      (type) => META_EVENT_TYPES.has(type),
+      (type) => META_EVENT_TYPES.has(type) || PERMISSION_EVENT_TYPES.has(type),
       (line, offset, type) => {
+        if (PERMISSION_EVENT_TYPES.has(type) || type === "session.start") {
+          let event: Record<string, unknown>;
+          try { event = JSON.parse(line); } catch { return; }
+          applyPermissionEvent(pending, event);
+          if (PERMISSION_EVENT_TYPES.has(type)) return;
+        }
         if (type === "system.notification" && !line.includes('"agent_completed"')) return;
         if (type === "subagent.started") working.subAgentsStarted++;
         if (type === "subagent.completed") working.subAgentsCompleted++;
@@ -300,6 +332,8 @@ export class EventLogIndexer {
 
     working.scannedOffset = scanner.completedOffset;
     working.fileSize = stat.size;
+    working.fileMtimeMs = stat.mtimeMs;
+    working.pendingPermissions = [...pending.values()];
     this.indexes.set(sessionId, working);
     return true;
   }
@@ -322,9 +356,9 @@ export class EventLogIndexer {
         version?: number;
         sessions?: Record<string, SessionEventIndex>;
       };
-      if (raw.version !== 1 || !raw.sessions) return;
+      if (raw.version !== 2 || !raw.sessions) return;
       for (const [id, idx] of Object.entries(raw.sessions)) {
-        if (idx && typeof idx.fileId === "string" && Array.isArray(idx.metaLines)) {
+        if (idx && typeof idx.fileId === "string" && Array.isArray(idx.metaLines) && Array.isArray(idx.pendingPermissions)) {
           this.indexes.set(id, idx);
         }
       }
@@ -341,7 +375,7 @@ export class EventLogIndexer {
       const tmp = `${this.indexFile}.tmp`;
       fs.writeFileSync(
         tmp,
-        JSON.stringify({ version: 1, sessions: Object.fromEntries(this.indexes) }),
+        JSON.stringify({ version: 2, sessions: Object.fromEntries(this.indexes) }),
         "utf8"
       );
       fs.renameSync(tmp, this.indexFile);

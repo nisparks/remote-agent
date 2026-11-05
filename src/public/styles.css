@@ -1050,7 +1050,7 @@ html, body {
   color: var(--text-primary);
 }
 
-/* Action Required Banner (ask_user / plan approval) */
+/* Action Required Banner (permissions / ask_user / plan approval) */
 .action-banner {
   margin: 0 12px 8px;
   padding: 10px 12px;
@@ -1070,6 +1070,42 @@ html, body {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+.permission-banner {
+  flex-shrink: 0;
+  max-height: 45vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.permission-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.permission-help {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.permission-details {
+  margin: 0;
+  padding: 8px;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg-primary);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.permission-error {
+  color: var(--danger);
+}
+.permission-card .btn {
+  min-height: 40px;
 }
 
 /* Unified Native Composer Box */

@@ -369,7 +369,7 @@ export class DesktopAppBridge extends EventEmitter {
         this.off("disconnected", onDisconnect);
       };
       const fail = (error: Error) => { cleanup(); reject(error); };
-      const onDisconnect = () => fail(new Error("Desktop disconnected during creation. Check the session list before trying again."));
+      const onDisconnect = () => fail(new Error("Desktop disconnected before confirmation. Refresh the session before trying again."));
       const onMessage = (message: Record<string, unknown>) => {
         try {
           if (message.type === "error" && message.request_id === payload.request_id) {
@@ -565,17 +565,26 @@ export class DesktopAppBridge extends EventEmitter {
     });
   }
 
-  respondToPermission(params: {
+  async respondToPermission(params: {
     sessionId: string;
     requestId: string;
     approved: boolean;
-  }): boolean {
-    return this.sendRaw({
+  }): Promise<string> {
+    let result = "";
+    await this.waitForReply({
       type: "respond_to_permission",
       session_id: params.sessionId,
       request_id: params.requestId,
       result: params.approved ? "approved" : "denied",
+    }, (message) => {
+      if (message.type !== "session_event" || message.session_id !== params.sessionId) return false;
+      const event = message.event as { type?: string; data?: { requestId?: string; result?: { kind?: string } } } | undefined;
+      if (event?.type !== "permission.completed" || event.data?.requestId !== params.requestId) return false;
+      result = event.data.result?.kind || "";
+      if (!result) throw new Error("The desktop completed the request without reporting its permission decision.");
+      return true;
     });
+    return result;
   }
 
   setSessionMode(sessionId: string, mode: SessionMode): boolean {

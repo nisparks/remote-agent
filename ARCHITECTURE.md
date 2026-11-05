@@ -103,6 +103,12 @@ The desktop emits megabytes of events a minute (token deltas, Fusion `assistant.
 - Blank projects create a new, non-existing child directory under the desktop storage root, then use `init_project_from_path`. Clone and existing-folder registration use `create_project_from_clone` and `create_project_from_folder`.
 - Repository sessions use `create_worktree_workspace`; folder sessions use `create_folder_workspace`. The bridge waits for workspace readiness, not just `workspace_create_accepted`, before issuing `create_session`. Standalone chats use `create_session` with the native `general_chat` type and app-managed working directory.
 - Model choices, MCP loading, account handling and repository trust remain owned by the desktop. The existing composer configures and sends the first prompt after the confirmed session is opened.
+
+#### 4.1.3 Native permission approvals
+
+- `permission.requested` / `permission.completed` events drive a per-request pending set. The incremental event index persists unresolved requests separately from the bounded conversation/metadata windows; hook-resolved requests are not presented. Session details also replay the recent log tail so newly raised requests appear before background indexing finishes.
+- Authenticated session list/detail responses expose `pendingPermissions` and a first-request `awaitingPermission` compatibility field. Compact permission event notifications refresh the mobile action panel and badges, including requests from sub-agents.
+- `POST /api/sessions/:id/respond-permission` requires an exact pending request ID and an explicit approval boolean, verifies fresh history and ownership, and prevents duplicate submissions. The bridge sends only a one-time `respond_to_permission` response and waits for that session/request's native completion event. Disconnects, rejection and missing confirmation remain visible errors; there is no synthetic user message or session-wide auto-approval fallback.
 - Atomic receipts in `~/.copilot/remote-agent-cache/creation/` deduplicate matching requests, including across bridge restarts. An unfinished receipt after restart is reported as interrupted; it is never blindly replayed. Partial resources remain intact and their known IDs/paths are returned.
 - All routes use the existing authentication and peer proxy. The browser retains the pending request per desktop and polls in short requests, so repository cloning does not depend on one long-lived WAN HTTP response.
 

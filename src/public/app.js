@@ -823,6 +823,11 @@ function handleLiveWsMessage(msg) {
     if (msg.sessionId === state.activeSessionId) applyLiveUpdate(msg);
   } else if (msg.type === "session_event") {
     const { sessionId, event } = msg;
+    if (event?.type === "permission.requested" || event?.type === "permission.completed") {
+      scheduleSessionsListRefresh(150);
+      if (sessionId === state.activeSessionId) scheduleActiveSessionRefresh(150);
+      return;
+    }
     if (sessionId !== state.activeSessionId || !event) return;
     const evType = event.type || "";
     if (event.agentId) {
@@ -1363,7 +1368,10 @@ async function selectSession(sessionId) {
     if (summary) {
       state.activeSession = summary;
       renderSessionHeader();
+    } else {
+      state.activeSession = null;
     }
+    renderActionBanner();
     state.turns = [];
     state.artifacts = [];
     state.subAgents = [];
@@ -2158,7 +2166,10 @@ function renderSessionCardHtml(s, isChild = false) {
   const isPinned = (state.uiPrefs?.pinnedSessionIds || []).includes(s.id);
   let badgeClass = s.isRunning ? "badge-busy" : "badge-idle";
   let badgeText = s.isRunning ? "Running" : "";
-  if (s.awaitingUserInput) {
+  if (sessionPermissions(s).length) {
+    badgeClass = "badge-alert";
+    badgeText = "Permission";
+  } else if (s.awaitingUserInput) {
     badgeClass = "badge-alert";
     badgeText = "Input";
   } else if (s.awaitingPlanApproval) {
@@ -2273,10 +2284,10 @@ function renderSessionsList() {
       );
     } else if (groupBy === "status") {
       const activeList = unpinned.filter(
-        (s) => s.isRunning || s.awaitingUserInput || s.awaitingPlanApproval
+        (s) => s.isRunning || s.awaitingUserInput || s.awaitingPlanApproval || sessionPermissions(s).length
       );
       const idleList = unpinned.filter(
-        (s) => !(s.isRunning || s.awaitingUserInput || s.awaitingPlanApproval)
+        (s) => !(s.isRunning || s.awaitingUserInput || s.awaitingPlanApproval || sessionPermissions(s).length)
       );
       if (activeList.length > 0) {
         sectionsHtml.push(
@@ -2383,7 +2394,10 @@ function renderSessionHeader() {
 
   let badgeClass = "badge badge-idle";
   let badgeText = "IDLE";
-  if (s.awaitingUserInput) {
+  if (sessionPermissions(s).length) {
+    badgeClass = "badge badge-alert";
+    badgeText = "PERMISSION";
+  } else if (s.awaitingUserInput) {
     badgeClass = "badge badge-alert";
     badgeText = "INPUT";
   } else if (s.awaitingPlanApproval) {
@@ -3261,11 +3275,106 @@ function renderStreamingTurn() {
   }
 }
 
+const permissionReplyState = new Map();
+let permissionBannerSignature = "";
+
+function sessionPermissions(session) {
+  return session?.pendingPermissions || (session?.awaitingPermission ? [session.awaitingPermission] : []);
+}
+
+function permissionReplyKey(sessionId, requestId, peer = state.activePeerId) {
+  return JSON.stringify([peer || "", sessionId, requestId]);
+}
+
+async function answerPermission(requestId, approved) {
+  const session = state.activeSession;
+  const request = sessionPermissions(session).find((r) => r.requestId === requestId);
+  if (!request || session.id !== state.activeSessionId || typeof approved !== "boolean") return;
+  const peer = state.activePeerId;
+  const key = permissionReplyKey(session.id, requestId, peer);
+  if (permissionReplyState.get(key)?.busy) return;
+  permissionReplyState.set(key, { busy: true });
+  renderActionBanner();
+  try {
+    const response = await apiFetch(`/api/sessions/${encodeURIComponent(session.id)}/respond-permission`, {
+      method: "POST",
+      body: { requestId, approved },
+      timeoutMs: 30_000,
+    });
+    if (response?.ok !== true) throw new Error(response?.error || "The desktop did not confirm the permission response.");
+    permissionReplyState.delete(key);
+    if (state.activePeerId === peer && state.activeSessionId === session.id) {
+      const remaining = sessionPermissions(state.activeSession).filter((r) => r.requestId !== requestId);
+      state.activeSession.pendingPermissions = remaining;
+      state.activeSession.awaitingPermission = remaining[0] || null;
+      renderSessionHeader();
+    }
+  } catch (error) {
+    permissionReplyState.set(key, { busy: false, error: error.message });
+  }
+  if (state.activePeerId === peer && state.activeSessionId === session.id) {
+    renderActionBanner();
+    scheduleActiveSessionRefresh(200);
+    scheduleSessionsListRefresh(200);
+  }
+}
+
 function renderActionBanner() {
   const banner = document.getElementById("actionBanner");
-  if (!banner || !state.activeSession) return;
+  if (!banner) return;
   const s = state.activeSession;
+  banner.classList.toggle("permission-banner", sessionPermissions(s).length > 0);
+  if (!s) {
+    permissionBannerSignature = "";
+    banner.style.display = "none";
+    banner.innerHTML = "";
+    return;
+  }
 
+  const permissions = sessionPermissions(s);
+  if (permissions.length) {
+    banner.style.display = "flex";
+    const html = `<div class="action-banner-title">Permission required (${permissions.length})</div>
+      <div class="permission-help">Review each requested action. Approve once allows only that request; it does not enable automatic approval.</div>` +
+      permissions.map((request) => {
+        const reply = permissionReplyState.get(permissionReplyKey(s.id, request.requestId));
+        const foreignOwner = request.ownerAgentId || (request.ownerSessionId && request.ownerSessionId !== s.id);
+        const details = request.request || {};
+        const preview = details.fullCommandText || details.path || details.url ||
+          (details.args ? JSON.stringify(details.args, null, 2) : "");
+        return `<section class="permission-card">
+          <strong>${escapeHtml(request.toolName || request.kind || "Tool")}${request.agentId ? " (sub-agent)" : ""}</strong>
+          ${details.intention ? `<div>${escapeHtml(details.intention)}</div>` : ""}
+          ${preview ? `<pre class="permission-details">${escapeHtml(String(preview))}</pre>` : ""}
+          <details><summary>Full permission details</summary><pre class="permission-details">${escapeHtml(JSON.stringify({
+            request: details, prompt: request.prompt,
+          }, null, 2))}</pre></details>
+          ${foreignOwner ? `<p class="permission-help">This request belongs to another execution session. Use its native desktop prompt.</p>` : `
+          <div class="action-choices">
+            <button type="button" class="btn btn-sm btn-primary permission-answer-btn" data-request-id="${escapeHtml(request.requestId)}" data-approved="true"${reply?.busy ? " disabled" : ""}>Approve once</button>
+            <button type="button" class="btn btn-sm btn-danger permission-answer-btn" data-request-id="${escapeHtml(request.requestId)}" data-approved="false"${reply?.busy ? " disabled" : ""}>Deny</button>
+          </div>`}
+          ${reply?.busy ? `<div role="status">Waiting for desktop confirmation...</div>` : ""}
+          ${reply?.error ? `<div class="permission-error" role="alert">${escapeHtml(reply.error)} Refresh the session before retrying.</div>` : ""}
+        </section>`;
+      }).join("");
+    const signature = JSON.stringify([state.activePeerId, s.id, html]);
+    if (permissionBannerSignature === signature) return;
+    permissionBannerSignature = signature;
+    const scrollTop = banner.scrollTop;
+    banner.innerHTML = html;
+    banner.scrollTop = scrollTop;
+    const peer = state.activePeerId;
+    banner.querySelectorAll(".permission-answer-btn").forEach((button) => {
+      button.addEventListener("click", () => {
+        if (state.activePeerId !== peer || state.activeSessionId !== s.id) return;
+        return answerPermission(button.getAttribute("data-request-id"), button.getAttribute("data-approved") === "true");
+      });
+    });
+    return;
+  }
+
+  permissionBannerSignature = "";
   if (s.awaitingUserInput) {
     const req = s.awaitingUserInput;
     const choicesHtml = (req.choices || [])

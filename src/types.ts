@@ -34,9 +34,14 @@ export interface PendingPlanApproval {
 
 export interface PendingPermissionRequest {
   requestId: string;
+  kind: string;
   toolName: string;
-  serverName?: string;
-  arguments?: unknown;
+  toolCallId?: string;
+  ownerSessionId?: string;
+  ownerAgentId?: string;
+  agentId?: string;
+  request: Record<string, unknown>;
+  prompt?: Record<string, unknown>;
   timestamp: string;
 }
 
@@ -182,6 +187,7 @@ export interface RemoteSessionSummary {
   awaitingUserInput?: PendingUserInput | null;
   awaitingPlanApproval?: PendingPlanApproval | null;
   awaitingPermission?: PendingPermissionRequest | null;
+  pendingPermissions?: PendingPermissionRequest[];
   counts: {
     turns: number;
     artifacts: number;

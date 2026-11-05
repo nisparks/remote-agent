@@ -6,6 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { DETAIL_EVENT_TYPES, EventLogIndexer, JsonlLineScanner, fileIdentity } from "./event-log.js";
+import { applyPermissionEvent } from "./permissions.js";
 import { modelsFromAppState, type CatalogModel, type DesktopModelPreferences } from "./model-catalog.js";
 import type {
   ArtifactCategory,
@@ -316,11 +317,38 @@ export class SessionStateStore {
     this.indexer = new EventLogIndexer(options.persistEventIndex !== false);
     this.indexer.onIndexed((sessionId) => {
       this.quickCountsCache.delete(sessionId);
+      this.onPermissionsIndexed?.(sessionId);
     });
   }
 
   /** Called when coalescing served detail data older than the latest event log; retry after retryInMs. */
   onStaleDetailServed: ((sessionId: string, retryInMs: number) => void) | null = null;
+  onPermissionsIndexed: ((sessionId: string) => void) | null = null;
+
+  getSessionPermissions(sessionId: string, indexedOnly = false): PendingPermissionRequest[] {
+    const eventsPath = path.join(SESSION_STATE_DIR, sessionId, "events.jsonl");
+    this.indexer.requestScan(sessionId, eventsPath, !indexedOnly);
+    const index = this.indexer.get(sessionId);
+    if (indexedOnly) return index?.pendingPermissions || [];
+    const window = this.loadDetailWindow(sessionId, eventsPath);
+    if (!window) return [];
+    const validIndex = index?.fileId === window.fileId && index.scannedOffset <= window.endOffset ? index : undefined;
+    const pending = new Map((validIndex?.pendingPermissions || []).map((request) => [request.requestId, request]));
+    for (let i = 0; i < window.lines.length; i++) {
+      if (window.offsets[i] < (validIndex?.scannedOffset || 0)) continue;
+      const line = window.lines[i];
+      if (!/^\s*\{"type":"(?:permission\.(?:requested|completed)|session\.start)"/.test(line)) continue;
+      let event: Record<string, unknown>;
+      try { event = JSON.parse(line); } catch { continue; }
+      applyPermissionEvent(pending, event);
+    }
+    return [...pending.values()];
+  }
+
+  async getFreshSessionPermissions(sessionId: string): Promise<PendingPermissionRequest[]> {
+    const index = await this.indexer.refresh(sessionId, path.join(SESSION_STATE_DIR, sessionId, "events.jsonl"));
+    return index.pendingPermissions;
+  }
 
   stopBackgroundWork(): void {
     this.indexer.stop();
@@ -1709,7 +1737,6 @@ export class SessionStateStore {
     const currentTurnParentCallIdByAgent = new Map<string, string>();
     let awaitingUserInput: PendingUserInput | null = null;
     let awaitingPlanApproval: PendingPlanApproval | null = null;
-    let awaitingPermission: PendingPermissionRequest | null = null;
     let selectedModel: string | undefined;
     let reasoningEffort: string | undefined;
     let autoTier: string | undefined;
@@ -2199,7 +2226,7 @@ export class SessionStateStore {
       detachedShells,
       awaitingUserInput,
       awaitingPlanApproval,
-      awaitingPermission,
+      awaitingPermission: this.getSessionPermissions(sessionId)[0] || null,
       selectedModel,
       reasoningEffort,
       autoTier,
