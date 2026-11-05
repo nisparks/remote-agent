@@ -1,4 +1,7 @@
 export type SessionMode = "interactive" | "plan" | "autopilot";
+export function isSessionMode(value: unknown): value is SessionMode {
+  return value === "interactive" || value === "plan" || value === "autopilot";
+}
 export type DeliveryMode = "immediate" | "enqueue";
 
 export type ArtifactCategory = "image" | "3d" | "document" | "data" | "code" | "other";

@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { DeliveryMode, SessionMode } from "./types.js";
+import { isSessionMode, type DeliveryMode, type SessionMode } from "./types.js";
 
 const RUN_DIR = path.join(os.homedir(), ".copilot", "run");
 // `session.model_change` sources that mean someone chose a model in the desktop app itself.
@@ -49,6 +49,8 @@ export class DesktopAppBridge extends EventEmitter {
     }
   >();
   private liveWorkspaces = new Map<string, Record<string, unknown>>();
+  private sessionModes = new Map<string, SessionMode>();
+  private modeChanges = new Set<string>();
   private sessionAutoTiers = new Map<string, string>();
   /** Changes the app queued because the session was mid-turn; cleared when the runtime applies one. */
   private queuedSelections = new Map<
@@ -86,6 +88,7 @@ export class DesktopAppBridge extends EventEmitter {
       this.ws = null;
     }
     this.connected = false;
+    this.sessionModes.clear();
   }
 
   isConnected(): boolean {
@@ -102,6 +105,16 @@ export class DesktopAppBridge extends EventEmitter {
 
   getLiveWorkspaces(): Map<string, Record<string, unknown>> {
     return this.liveWorkspaces;
+  }
+
+  getSessionMode(sessionId: string): SessionMode | undefined {
+    return this.sessionModes.get(sessionId);
+  }
+
+  private recordSessionMode(sessionId: string, mode: SessionMode): void {
+    if (this.sessionModes.get(sessionId) === mode) return;
+    this.sessionModes.set(sessionId, mode);
+    this.emit("mode_changed", { sessionId, mode });
   }
 
   private readConnectionInfo(): DesktopConnectionInfo | null {
@@ -179,6 +192,7 @@ export class DesktopAppBridge extends EventEmitter {
         this.queuedSelections.clear();
         this.sessionAutoTiers.clear();
         this.busySessions.clear();
+        this.sessionModes.clear();
         this.scheduleReconnect(3000);
       };
     } catch {
@@ -306,10 +320,14 @@ export class DesktopAppBridge extends EventEmitter {
           this.emit("external_model_change", { sessionId: msg.session_id });
         }
       }
+    } else if (type === "session_mode_changed" || type === "session_mode_result" || type === "session_state_result") {
+      const mode = type === "session_mode_changed" ? msg.new_mode : msg.mode;
+      if (typeof msg.session_id === "string" && isSessionMode(mode)) {
+        this.recordSessionMode(msg.session_id, mode);
+      }
     } else if (
       type === "user_input_request" ||
       type === "exit_plan_mode_request" ||
-      type === "session_mode_changed" ||
       type === "session_title_updated" ||
       type === "artifacts_changed"
     ) {
@@ -493,11 +511,7 @@ export class DesktopAppBridge extends EventEmitter {
     }
 
     if (params.mode) {
-      this.sendRaw({
-        type: "set_session_mode",
-        session_id: params.sessionId,
-        mode: params.mode,
-      });
+      await this.setSessionMode(params.sessionId, params.mode);
     }
 
     const attachments = (params.attachmentPaths || []).map((p) => ({
@@ -588,12 +602,25 @@ export class DesktopAppBridge extends EventEmitter {
     return result;
   }
 
-  setSessionMode(sessionId: string, mode: SessionMode): boolean {
-    return this.sendRaw({
-      type: "set_session_mode",
-      session_id: sessionId,
-      mode,
-    });
+  async setSessionMode(sessionId: string, mode: SessionMode): Promise<SessionMode> {
+    if (!isSessionMode(mode)) throw new Error("Invalid session mode");
+    if (this.modeChanges.has(sessionId)) throw new Error("A mode change is already awaiting desktop confirmation.");
+    this.modeChanges.add(sessionId);
+    try {
+      const reply = await this.waitForReply({
+        type: "set_session_mode", session_id: sessionId, mode, request_id: crypto.randomUUID(),
+      }, (message) => message.session_id === sessionId &&
+        (message.type === "session_mode_changed" || message.type === "session_mode_result"));
+      const applied = reply.type === "session_mode_changed" ? reply.new_mode : reply.mode;
+      if (!isSessionMode(applied)) throw new Error("The desktop returned an invalid session mode.");
+      const current = this.sessionModes.get(sessionId) ?? applied;
+      if (applied !== mode || current !== mode) {
+        throw new Error(`The desktop confirmed ${current}, not the requested ${mode}. Refresh the session.`);
+      }
+      return current;
+    } finally {
+      this.modeChanges.delete(sessionId);
+    }
   }
 
   /** The desktop app's live model catalog: `{ type: "models_list", models, auto_tiers }`. */

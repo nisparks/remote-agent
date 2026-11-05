@@ -26,7 +26,7 @@ import { CopilotSdkEngine } from "./sdk-engine.js";
 import { SessionStateStore } from "./session-store.js";
 import { CreationError, SessionCreationService } from "./session-creation.js";
 import { TlsManager } from "./tls.js";
-import type { DeliveryMode, DesktopHostStatus, SessionMode } from "./types.js";
+import { isSessionMode, type DeliveryMode, type DesktopHostStatus, type SessionMode } from "./types.js";
 import { WanTunnelManager } from "./wan-tunnel.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -507,6 +507,11 @@ export class RemoteAgentServer {
   }
 
   private setupBridgeListeners(): void {
+    this.bridge.on("mode_changed", ({ sessionId, mode }: { sessionId: string; mode: SessionMode }) => {
+      this.store.invalidateSessionsList();
+      this.broadcast({ type: "session_mode_updated", sessionId, mode });
+      this.scheduleSessionsUpdated();
+    });
     this.bridge.on("status", (status) => {
       this.broadcast({
         type: "desktop_status",
@@ -1853,7 +1858,8 @@ export class RemoteAgentServer {
         const sessions = this.store.listSessions(this.bridge.getLiveWorkspaces()).map((session) => {
           const pendingPermissions = this.store.getSessionPermissions(session.id, true)
             .filter((request) => !this.completedPermissions.has(`${session.id}:${request.requestId}`));
-          return { ...session, awaitingPermission: pendingPermissions[0] || null, pendingPermissions };
+          return { ...session, mode: this.bridge.getSessionMode(session.id) ?? session.mode,
+            awaitingPermission: pendingPermissions[0] || null, pendingPermissions };
         });
         this.sendJson(res, 200, { sessions });
         return;
@@ -1910,6 +1916,7 @@ export class RemoteAgentServer {
             counts: { turns: 0, artifacts: 0, images: 0, models3d: 0, todos: 0, todosDone: 0 },
           };
 
+          summary.mode = this.bridge.getSessionMode(sessionId) ?? summary.mode;
           const details = this.store.getSessionConversationAndArtifacts(sessionId, summary.cwd);
           const todos = this.store.getSessionTodos(sessionId);
           const reviews = this.store.listReviewComments(sessionId);
@@ -2070,6 +2077,10 @@ export class RemoteAgentServer {
           const prompt = (body.prompt || "").trim();
           if (!prompt) {
             this.sendJson(res, 400, { error: "Prompt is required" });
+            return;
+          }
+          if (body.mode !== undefined && !isSessionMode(body.mode)) {
+            this.sendJson(res, 400, { error: "Invalid mode" });
             return;
           }
 
@@ -2329,31 +2340,39 @@ export class RemoteAgentServer {
           return;
         }
 
-        if (subRoute === "mode" && method === "POST") {
-          const body = await this.readJsonBody<{ mode: SessionMode }>(req);
-          if (!["interactive", "plan", "autopilot"].includes(body.mode)) {
-            this.sendJson(res, 400, { error: "Invalid mode" });
-            return;
-          }
-          const ok = this.bridge.setSessionMode(sessionId, body.mode);
-          this.store.updateSessionConfigInDb(sessionId, { mode: body.mode });
-          this.store.invalidateSessionsList();
-          this.broadcast({ type: "sessions_updated", timestamp: new Date().toISOString() });
-          this.sendJson(res, 200, { ok, mode: body.mode });
-          return;
-        }
-
-        if (subRoute === "config" && method === "POST") {
+        if ((subRoute === "config" || subRoute === "mode") && method === "POST") {
           const body = await this.readJsonBody<
             ModelSelection & {
               mode?: SessionMode;
             }
           >(req);
-
-          if (body.mode && ["interactive", "plan", "autopilot"].includes(body.mode)) {
-            this.bridge.setSessionMode(sessionId, body.mode);
-            this.store.updateSessionConfigInDb(sessionId, { mode: body.mode });
-            this.store.invalidateSessionsList();
+          if (!body || typeof body !== "object" || Array.isArray(body) ||
+              ((subRoute === "mode" || body.mode !== undefined) && !isSessionMode(body.mode))) {
+            this.sendJson(res, 400, { error: "Invalid mode or configuration" });
+            return;
+          }
+          if (body.mode !== undefined) {
+            if (!this.bridge.isConnected()) {
+              this.sendJson(res, 503, { error: "Reconnect the desktop app before changing session mode." });
+              return;
+            }
+            if (!this.store.listSessions(this.bridge.getLiveWorkspaces()).some((session) => session.id === sessionId)) {
+              this.sendJson(res, 404, { error: "Session not found on this desktop." });
+              return;
+            }
+            try {
+              await this.bridge.setSessionMode(sessionId, body.mode);
+              this.store.invalidateSessionsList();
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              logEvent("warn", "session mode not confirmed", { sessionId, mode: body.mode, error: message });
+              this.sendJson(res, 502, { error: `Session mode not confirmed: ${message}` });
+              return;
+            }
+          }
+          if (subRoute === "mode") {
+            this.sendJson(res, 200, { ok: true, mode: body.mode });
+            return;
           }
 
           const patch: ModelSelection = {

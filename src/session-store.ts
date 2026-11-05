@@ -717,47 +717,6 @@ export class SessionStateStore {
     return values;
   }
 
-  updateSessionConfigInDb(
-    sessionId: string,
-    cfg: {
-      model?: string;
-      reasoningEffort?: string;
-      contextTier?: string;
-      mode?: SessionMode;
-    }
-  ): boolean {
-    try {
-      if (!fs.existsSync(DATA_DB_PATH)) return false;
-      const db = new DatabaseSync(DATA_DB_PATH, { open: true });
-      try {
-        if (cfg.model) {
-          db.prepare("UPDATE sessions SET model = ? WHERE id = ?").run(cfg.model, sessionId);
-        }
-        if (cfg.reasoningEffort) {
-          db.prepare("UPDATE sessions SET reasoning_effort = ? WHERE id = ?").run(
-            cfg.reasoningEffort,
-            sessionId
-          );
-        }
-        if (cfg.contextTier) {
-          db.prepare("UPDATE sessions SET context_tier = ? WHERE id = ?").run(
-            cfg.contextTier,
-            sessionId
-          );
-        }
-        if (cfg.mode) {
-          db.prepare("UPDATE sessions SET mode = ? WHERE id = ?").run(cfg.mode, sessionId);
-        }
-      } finally {
-        db.close();
-      }
-      this.invalidateSessionCache(sessionId);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   async getCopilotQuota(forceRefresh = false): Promise<CopilotQuotaStatus | null> {
     if (
       !forceRefresh &&

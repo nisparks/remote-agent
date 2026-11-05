@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { describe, it } from "node:test";
 import vm from "node:vm";
+import type { SessionMode } from "../src/types.js";
 import {
   buildModelPicker,
   normalizeDesktopCatalog,
@@ -36,7 +37,8 @@ const catalog = normalizeDesktopCatalog({
   },
 });
 const manual: ModelSelection = { model: "manual-model", reasoningEffort: "xhigh", contextTier: "long_context" };
-type Session = ModelSelection & { pendingModel?: ModelSelection };
+type Session = ModelSelection & { id?: string; mode?: SessionMode; pendingModel?: ModelSelection };
+type ConfigPatch = ModelSelection & { mode?: SessionMode; prompt?: string; deliveryMode?: string; attachments?: unknown[] };
 type HarnessOptions = { prefs?: Partial<DesktopModelPreferences>; layout?: boolean; liveLoaders?: boolean };
 
 class Element {
@@ -69,15 +71,18 @@ class Element {
 
 function harness(initial: Session = manual, modelCatalog = catalog, options: HarnessOptions = {}) {
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => [m[1], new Element()]));
-  const calls: ModelSelection[] = [];
+  const calls: ConfigPatch[] = [];
+  const requests: Array<{ url: string; body: ConfigPatch }> = [];
   const toasts: string[] = [];
   let applied: ModelSelection = { ...initial };
   // As the server sends it: the catalog with the desktop picker's layout (older desktops send none).
   const served = (c: ModelCatalog) =>
     options.layout === false ? c : { ...c, picker: buildModelPicker(c, { prefs: options.prefs }) };
   const control = {
-    fetch: async (_url: string): Promise<ModelCatalog> => served(modelCatalog),
-    respond: async (patch: ModelSelection): Promise<Record<string, unknown>> => {
+    fetch: async (_url: string): Promise<unknown> => served(modelCatalog),
+    respond: async (patch: ConfigPatch): Promise<Record<string, unknown>> => {
+      if (patch.mode) return { ok: true, mode: patch.mode };
+      if (patch.prompt) return { ok: true, confirmed: true };
       const result = resolveModelSelection(modelCatalog, applied, patch);
       if (!result.ok) throw new Error(result.error);
       applied = result.selection;
@@ -87,17 +92,18 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
   const context = vm.createContext({
     localStorage: { getItem: () => null },
     window: { addEventListener() {}, history: { state: null, pushState() {}, back() {} } },
-    console: { warn() {} },
+    console: { warn() {}, error() {} },
     document: {
       getElementById: (id: string) => elements.get(id) || null,
       querySelector: () => null,
       querySelectorAll: () => [],
       addEventListener() {},
     },
-    testRequest: async (url: string, options?: { body: ModelSelection }) => {
+    testRequest: async (url: string, options?: { body: ConfigPatch }) => {
       if (!options?.body) return control.fetch(url);
-      const patch = JSON.parse(JSON.stringify(options.body)) as ModelSelection;
+      const patch = JSON.parse(JSON.stringify(options.body)) as ConfigPatch;
       calls.push(patch);
+      requests.push({ url, body: patch });
       return control.respond(patch);
     },
     testToast: (message: string) => toasts.push(message),
@@ -107,19 +113,27 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
   vm.runInContext(source.replace(/\ninit\(\);\s*$/, "") + `
     apiFetch = testRequest;
     showToast = testToast;
-    renderSessionHeader = renderModelControls;
+    renderSessionHeader = () => { renderModelControls(); renderSessionModeControl(); };
+    scheduleActiveSessionRefresh = () => {};
+    scheduleSessionsListRefresh = () => {};
+    schedulePrefetchTopSessions = () => {};
+    renderTurns = () => {};
+    renderStagedAttachments = () => {};
     ${options.liveLoaders ? "" : "loadSessionModelCatalog = async () => {}; loadModelCatalog = async () => {};"}
     setupEventListeners();
   `, context);
   const picker = vm.runInContext(`({
     select(session, sessionId = "session-one", host = null) {
-      state.activeSession = session;
+      state.activeSession = { ...session, id: sessionId };
       state.activeSessionId = sessionId;
       state.activePeerId = host;
-      renderModelControls();
+      renderSessionHeader();
     },
     catalog(catalog) { state.modelCatalog = catalog; modelCatalogHost = state.activePeerId || ""; renderModelControls(); },
-    render: renderModelControls,
+    render: renderSessionHeader,
+    fetchDetail() { return fetchSessionDetail(state.activeSessionId, false); },
+    loadList() { return loadSessionsList(false); },
+    cached() { return state.sessionCache.get(state.activeSessionId); },
     loadAccount: loadModelCatalog,
     loadSession(force) { return loadSessionModelCatalog(state.activeSessionId, force); },
     event: handleLiveWsMessage,
@@ -136,6 +150,9 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
     select: (session: Session, id?: string, host?: string | null) => void;
     catalog: (catalog: ModelCatalog) => void;
     render: () => void;
+    fetchDetail: () => Promise<void>;
+    loadList: () => Promise<void>;
+    cached: () => { session: Session } | undefined;
     loadAccount: (force?: boolean) => Promise<void>;
     loadSession: (force?: boolean) => Promise<void>;
     event: (event: Record<string, unknown>) => void;
@@ -148,7 +165,7 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
   picker.catalog(served(modelCatalog));
   picker.select({ ...initial });
   return {
-    ...picker, calls, toasts, control,
+    ...picker, calls, requests, toasts, control,
     catalog: (c: ModelCatalog) => picker.catalog(served(c)),
     el(id: string) {
       const element = elements.get(id);
@@ -157,6 +174,104 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
     },
   };
 }
+
+describe("confirmed mobile session modes", () => {
+  it("keeps the requested mode visible during refreshes, blocks overlapping changes and confirms it explicitly", async () => {
+    const ui = harness({ ...manual, mode: "interactive" });
+    let finish!: (value: Record<string, unknown>) => void;
+    ui.control.respond = () => new Promise((resolve) => { finish = resolve; });
+    const pending = ui.el("sessionModeSelect").dispatch("change", "autopilot");
+    assert.equal(ui.selection().mode, "interactive", "the requested mode is not yet confirmed");
+    ui.select({ ...manual, mode: "interactive" });
+    assert.equal(ui.el("sessionModeSelect").value, "autopilot");
+    assert.equal(ui.el("sessionModeSelect").disabled, true);
+    await ui.el("sessionModeSelect").dispatch("change", "plan");
+    assert.equal(ui.calls.length, 1);
+    assert.equal(ui.el("sessionModeSelect").value, "autopilot");
+    ui.el("promptInput").value = "keep this draft";
+    await ui.el("sendPromptBtn").dispatch("click");
+    assert.equal(ui.calls.length, 1);
+    assert.equal(ui.el("promptInput").value, "keep this draft");
+    finish({ ok: true, mode: "autopilot" });
+    await pending;
+    assert.equal(ui.selection().mode, "autopilot");
+    assert.equal(ui.el("sessionModeSelect").disabled, false);
+    assert.deepEqual(ui.requests[0], { url: "/api/sessions/session-one/mode", body: { mode: "autopilot" } });
+  });
+
+  it("does not resend a stale dropdown mode with a message", async () => {
+    const ui = harness({ ...manual, mode: "autopilot" });
+    ui.el("sessionModeSelect").value = "interactive";
+    ui.el("promptInput").value = "continue";
+    await ui.el("sendPromptBtn").dispatch("click");
+    assert.deepEqual(ui.requests[0], {
+      url: "/api/sessions/session-one/message",
+      body: { prompt: "continue", deliveryMode: "immediate", attachments: [] },
+    });
+  });
+
+  it("does not roll back a newer mode when a model request fails", async () => {
+    const ui = harness({ ...manual, mode: "interactive" });
+    let rejectModel!: (error: Error) => void;
+    ui.control.respond = (patch) => patch.mode
+      ? Promise.resolve({ ok: true, mode: patch.mode })
+      : new Promise((_, reject) => { rejectModel = reject; });
+    const model = ui.el("sessionModelSelect").dispatch("change", "mai-code-2-flash");
+    await ui.el("sessionModeSelect").dispatch("change", "autopilot");
+    rejectModel(new Error("Model rejected"));
+    await model;
+    assert.equal(ui.selection().mode, "autopilot");
+    assert.equal(ui.el("sessionModeSelect").value, "autopilot");
+    assert.equal(ui.selection().model, manual.model);
+  });
+
+  it("rejects stale detail and inventory responses that started before mode confirmation", async () => {
+    const ui = harness({ ...manual, mode: "interactive" });
+    let finishDetail!: (result: unknown) => void;
+    let finishList!: (result: unknown) => void;
+    ui.control.fetch = (url) => new Promise((resolve) => {
+      if (url === "/api/sessions") finishList = resolve;
+      else finishDetail = resolve;
+    });
+    const detail = ui.fetchDetail();
+    const list = ui.loadList();
+    await ui.el("sessionModeSelect").dispatch("change", "autopilot");
+    finishDetail({ session: { id: "session-one", mode: "interactive" } });
+    finishList({ sessions: [{ id: "session-one", mode: "interactive" }] });
+    await Promise.all([detail, list]);
+    assert.equal(ui.selection().mode, "autopilot");
+    assert.equal(ui.cached(), undefined, "the stale response must not be cached for a later selection");
+  });
+
+  it("honors a newer native change instead of pinning autopilot after the HTTP reply", async () => {
+    const ui = harness({ ...manual, mode: "interactive" });
+    let finish!: (result: Record<string, unknown>) => void;
+    ui.control.respond = () => new Promise((resolve) => { finish = resolve; });
+    const pending = ui.el("sessionModeSelect").dispatch("change", "autopilot");
+    ui.event({ type: "session_mode_updated", sessionId: "session-one", mode: "autopilot" });
+    ui.event({ type: "session_mode_updated", sessionId: "session-one", mode: "plan" });
+    finish({ ok: true, mode: "autopilot" });
+    await pending;
+    assert.equal(ui.selection().mode, "plan");
+    assert.equal(ui.el("sessionModeSelect").value, "plan");
+  });
+
+  it("keeps failure visible and never applies an old desktop's response to the newly selected desktop", async () => {
+    const ui = harness({ ...manual, mode: "interactive" });
+    ui.control.respond = async () => ({ ok: false });
+    await ui.el("sessionModeSelect").dispatch("change", "autopilot");
+    assert.equal(ui.selection().mode, "interactive");
+    assert.match(ui.toasts.at(-1)!, /did not confirm/);
+    let finish!: (result: Record<string, unknown>) => void;
+    ui.control.respond = () => new Promise((resolve) => { finish = resolve; });
+    const pending = ui.el("sessionModeSelect").dispatch("change", "autopilot");
+    ui.select({ ...manual, mode: "plan" }, "session-one", "other-desktop");
+    finish({ ok: true, mode: "autopilot" });
+    await pending;
+    assert.equal(ui.selection().mode, "plan");
+    assert.equal(ui.el("sessionModeSelect").value, "plan");
+  });
+});
 
 describe("mobile Copilot Fusion controls", () => {
   it("exposes Fusion while a named model is selected, including MAI models", () => {

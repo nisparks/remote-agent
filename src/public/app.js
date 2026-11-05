@@ -759,6 +759,14 @@ function handleLiveWsMessage(msg) {
       void loadModelCatalog(true);
       void loadSessionModelCatalog(state.activeSessionId);
     }
+  } else if (msg.type === "session_mode_updated") {
+    if (typeof msg.sessionId === "string" && ["interactive", "plan", "autopilot"].includes(msg.mode)) {
+      applySessionModeConfirmation(msg.sessionId, msg.mode);
+      const request = sessionModeRequests.get(JSON.stringify([state.activePeerId || "", msg.sessionId]));
+      if (request) request.latestMode = msg.mode;
+      if (msg.sessionId === state.activeSessionId) renderSessionHeader();
+      scheduleSessionsListRefresh(150);
+    }
   } else if (msg.type === "model_switch_failed") {
     if (msg.sessionId === state.activeSessionId) {
       showToast(`Couldn't change the model: ${msg.error}`, "error", 8000);
@@ -950,6 +958,7 @@ window.__onAppResume = ensureLiveConnectionOnWake;
 window.__onNetworkChanged = () => reconnectNow("network");
 
 // --- Data Loading & Instant Client Cache ---
+let sessionModeRevision = 0;
 let prefetchScheduled = false;
 function schedulePrefetchTopSessions() {
   if (prefetchScheduled) return;
@@ -962,7 +971,10 @@ function schedulePrefetchTopSessions() {
       // Prefetch is a nicety; never compete with the active session while reconnecting.
       if (conn.state !== "online") break;
       try {
+        const peer = state.activePeerId;
+        const modeRevision = sessionModeRevision;
         const data = await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}`);
+        if (state.activePeerId !== peer || sessionModeRevision !== modeRevision) continue;
         state.sessionCache.set(s.id, {
           ...data,
           cachedAt: Date.now(),
@@ -1281,8 +1293,15 @@ async function monitorCreation(view) {
 }
 
 async function loadSessionsList(autoSelectFirst = true) {
+  const peer = state.activePeerId;
+  const modeRevision = sessionModeRevision;
   try {
     const data = await apiFetch("/api/sessions");
+    if (state.activePeerId !== peer) return;
+    if (sessionModeRevision !== modeRevision) {
+      scheduleSessionsListRefresh(150);
+      return;
+    }
     state.sessions = data.sessions || [];
     try {
       localStorage.setItem("ra_persisted_sessions_v1", JSON.stringify(state.sessions.slice(0, 25)));
@@ -1458,8 +1477,15 @@ function loadSessionDetail(sessionId, scrollBottom = false) {
 }
 
 async function fetchSessionDetail(sessionId, scrollBottom) {
+  const peer = state.activePeerId;
+  const modeRevision = sessionModeRevision;
   try {
     const data = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+    if (state.activePeerId !== peer) return;
+    if (sessionModeRevision !== modeRevision) {
+      if (state.activeSessionId === sessionId) scheduleActiveSessionRefresh(150);
+      return;
+    }
     const prevCached = state.sessionCache.get(sessionId);
     state.sessionCache.set(sessionId, { ...data, cachedAt: Date.now() });
     if (state.activeSessionId !== sessionId) return;
@@ -1538,6 +1564,65 @@ const catalogSignature = (c) =>
 const rememberedModelSelections = new Map();
 const modelConfigRequests = new Set();
 const modelControlKey = () => JSON.stringify([state.activePeerId || "", state.activeSessionId]);
+const sessionModeRequests = new Map();
+
+function applySessionModeConfirmation(sessionId, mode) {
+  sessionModeRevision++;
+  if (state.activeSession?.id === sessionId) state.activeSession.mode = mode;
+  const listed = state.sessions.find((session) => session.id === sessionId);
+  if (listed) listed.mode = mode;
+  const cached = state.sessionCache.get(sessionId);
+  if (cached?.session) cached.session.mode = mode;
+}
+
+function renderSessionModeControl() {
+  const select = document.getElementById("sessionModeSelect");
+  if (!select) return;
+  const request = sessionModeRequests.get(modelControlKey());
+  const mode = request?.mode || state.activeSession?.mode;
+  if (mode) select.value = mode;
+  select.disabled = !state.activeSession || Boolean(request);
+  select.setAttribute("aria-busy", String(Boolean(request)));
+  select.title = request ? "Waiting for desktop confirmation..." : "Agent mode does not grant tool approval.";
+}
+
+async function updateSessionMode(mode) {
+  if (!state.activeSessionId || !["interactive", "plan", "autopilot"].includes(mode)) return;
+  const sessionId = state.activeSessionId;
+  const peer = state.activePeerId;
+  const key = modelControlKey();
+  if (sessionModeRequests.has(key)) {
+    renderSessionModeControl();
+    return;
+  }
+  const request = { mode, latestMode: null };
+  sessionModeRequests.set(key, request);
+  sessionModeRevision++;
+  renderSessionModeControl();
+  try {
+    const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/mode`, {
+      method: "POST", body: { mode }, timeoutMs: 25_000,
+    });
+    if (result?.ok !== true || !["interactive", "plan", "autopilot"].includes(result.mode)) {
+      throw new Error("The desktop did not confirm the session mode.");
+    }
+    if (state.activePeerId === peer) {
+      const applied = request.latestMode || result.mode;
+      applySessionModeConfirmation(sessionId, applied);
+      if (modelControlKey() === key) showToast(`Desktop mode: ${applied}.`, applied === mode ? "ok" : "warn");
+    }
+  } catch (error) {
+    if (modelControlKey() === key) showToast(`Couldn't change the mode: ${error.message}`, "error", 7000);
+  } finally {
+    sessionModeRequests.delete(key);
+    sessionModeRevision++;
+    if (modelControlKey() === key) {
+      renderSessionHeader();
+      scheduleActiveSessionRefresh(150);
+      scheduleSessionsListRefresh(150);
+    }
+  }
+}
 
 function offersCopilotFusion(catalog = activeModelCatalog()) {
   // Standard still has type "auto"; the whole routing family is branded Copilot Fusion.
@@ -2423,10 +2508,7 @@ function renderSessionHeader() {
       `${state.hostStatus?.hostname || "Desktop"} • Live`;
   }
 
-  const modeSelect = document.getElementById("sessionModeSelect");
-  if (modeSelect && s.mode) {
-    modeSelect.value = s.mode;
-  }
+  renderSessionModeControl();
 
   renderModelControls();
   void loadSessionModelCatalog(state.activeSessionId);
@@ -5271,7 +5353,7 @@ function setupEventListeners() {
     const isCurrentSession = () => modelControlKey() === requestKey;
     const s = state.activeSession;
     const before = s
-      ? { model: s.model, reasoningEffort: s.reasoningEffort, contextTier: s.contextTier, autoTier: s.autoTier, mode: s.mode, pendingModel: s.pendingModel }
+      ? { model: s.model, reasoningEffort: s.reasoningEffort, contextTier: s.contextTier, autoTier: s.autoTier, pendingModel: s.pendingModel }
       : null;
     const isModelChange = ["model", "reasoningEffort", "contextTier", "autoTier"].some((k) => patch[k] !== undefined);
     if (isModelChange) {
@@ -5341,9 +5423,7 @@ function setupEventListeners() {
     }
   };
 
-  document.getElementById("sessionModeSelect")?.addEventListener("change", (e) => {
-    updateSessionConfig({ mode: e.target.value });
-  });
+  document.getElementById("sessionModeSelect")?.addEventListener("change", (e) => updateSessionMode(e.target.value));
 
   for (const id of ["sessionModelSelect", "sessionFusionToggle", "sessionAutoTierSelect", "sessionEffortSelect", "sessionContextTierSelect"]) {
     document.getElementById(id)?.addEventListener("focus", () => {
@@ -5411,10 +5491,13 @@ function setupEventListeners() {
     const input = document.getElementById("promptInput");
     const rawPrompt = (input?.value || "").trim();
     if ((!rawPrompt && state.stagedAttachments.length === 0) || !state.activeSessionId) return;
+    if (sessionModeRequests.has(modelControlKey())) {
+      showToast("Wait for the desktop to confirm the mode before sending.", "warn");
+      return;
+    }
     const prompt = rawPrompt || "Attached file";
 
     const deliveryMode = document.getElementById("deliveryModeSelect")?.value || "immediate";
-    const mode = document.getElementById("sessionModeSelect")?.value || undefined;
     const attachments = [...state.stagedAttachments];
     const sessionId = state.activeSessionId;
 
@@ -5436,7 +5519,7 @@ function setupEventListeners() {
     try {
       const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/message`, {
         method: "POST",
-        body: { prompt, deliveryMode, mode, attachments },
+        body: { prompt, deliveryMode, attachments },
         timeoutMs: attachments.length > 0 ? 180_000 : 45_000,
       });
       if (result && result.confirmed === false) {
