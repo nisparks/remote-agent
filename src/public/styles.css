@@ -1235,6 +1235,14 @@ button.composer-icon-btn:focus-visible {
 .permission-mode-option span { display: block; color: var(--text-secondary); font-size: 12px; line-height: 1.45; margin-top: 2px; }
 .permission-mode-option .permission-mode-current { display: inline; color: var(--accent); margin: 0 0 0 6px; font-size: 11px; font-weight: 600; }
 .ws-pill.ws-pill-warn { border-color: var(--warning); color: var(--warning); }
+.repository-trust-panel { border: 1px solid var(--warning); border-radius: 8px; padding: 12px; margin: 14px 0; min-width: 0; }
+.repository-trust-panel .new-session-help { white-space: pre-line; }
+.repository-trust-panel summary { cursor: pointer; font-size: 12px; }
+.repository-trust-panel pre { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
+.new-session-form label.repository-trust-consent { display: flex; align-items: flex-start; gap: 8px; line-height: 1.5; }
+.repository-trust-consent input { flex-shrink: 0; width: 18px; height: 18px; margin-top: 1px; }
+.repository-trust-panel button { width: 100%; min-height: 42px; white-space: normal; margin-top: 8px; }
+.repository-trust-panel button:disabled { opacity: 0.5; cursor: not-allowed; }
 /* AI credit rates per model */
 .modal-body.rates-body { overflow-y: auto; align-items: stretch; justify-content: flex-start; padding: 0; }
 .rates-panel { width: 100%; max-width: 640px; margin: 0 auto; padding: 14px 12px calc(16px + var(--safe-bottom)); box-sizing: border-box; }

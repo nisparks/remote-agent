@@ -110,6 +110,8 @@ Every new session also needs a **Tool permissions** choice:
 
 The choice applies to the session and to the sessions and agents it starts. The phone remembers your last choice but never picks one for you. After creation, the bridge confirms the mode the desktop actually enforces. If it can't, the session still opens with a warning to check **Tools** before using Autopilot.
 
+Repository trust is a separate prerequisite: an untrusted repository forces **Always ask** even when **Approve all** was requested. Creating a session never grants repository trust. Use the explicit trust review in **Tools** if you want to grant it.
+
 After creation, the new session opens automatically. Choose the model, reasoning level and execution mode in the normal composer, then send your first message. No prompt runs merely because you created a session.
 
 Creation continues on the desktop if you close the dialog or lose connectivity. Reopen **New** to check the same request; retries do not create duplicates. If the bridge restarts mid-creation, it reports an interrupted result and any known project/workspace path instead of automatically recreating it. Existing files are left intact on failure. The GitHub Copilot desktop app must be running; creation uses its native session lifecycle rather than the SDK fallback.
@@ -210,6 +212,10 @@ If you run GitHub Copilot across multiple machines (for example, a primary Windo
   - **Assisted** is experimental and is not a security boundary.
   - Sessions started by the desktop or a coordinator inherit their creator's mode. To fix a coordinator whose children keep stopping for approval, change the coordinator and each existing child.
   - Mismatches (requested but not enforced), conflicts and disconnects stay visible as errors. The companion never switches to Approve all on its own.
+- **Repository Trust**: open **Tools** to see whether the desktop trusts the session's repository. An untrusted repository overrides your requested tool-permission mode and forces **Always ask**.
+  - Review the displayed repository path and current configuration, check **I trust this repository and its future changes**, then tap **Trust repository and future changes** only if you accept that scope. This is persistent, repository-wide trust: current and future configuration, hooks and extensions can run code without review across its environments. It is not a one-time tool approval; revoking app trust does not revoke plugin or MCP server folder trust.
+  - The phone rechecks the exact repository, workspace and configuration hash before submitting the desktop's native trust action. Changed snapshots require another review and a new explicit consent; acceptance is never retried automatically.
+  - Trust does not submit a tool-permission change. After confirmation, inspect **Desktop enforces** and, if needed, select **Approve all** and tap **Apply**. You do not need to switch to Interactive just to review or grant repository trust.
 - **Native Permission Approvals**: sessions with unanswered tool permissions show a **Permission** badge and an action panel above the composer. Review the command, path or tool arguments (and expandable full details), then choose **Approve once** or **Deny** for each request.
   - File-write requests show the target filename directly and provide a **Proposed file changes** section containing the native diff, or the proposed contents when no diff is supplied.
   - When the native write prompt supports it, expand **Session-wide file-write approval** and explicitly choose **Allow file writes for this session** to avoid approving each later file separately. This native rule covers file writes for the rest of that session, not only the displayed file or repository. It does not approve shell commands or MCP tools, persist for other sessions, or change the agent mode; native policy restrictions still apply. The companion does not expose persistent location approvals.

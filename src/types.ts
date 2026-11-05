@@ -18,6 +18,19 @@ export interface SessionPermissionState {
   available: PermissionMode[];
 }
 
+export interface RepositoryTrustSnapshot {
+  projectId: string;
+  projectName: string;
+  repositoryPath: string;
+  workspaceId?: string;
+  status: "repository_untrusted" | "untrusted" | "trusted" | "absent";
+  hasTrustGrant: boolean;
+  trustAllFutureChanges: boolean;
+  sha256?: string;
+  summary?: Record<string, unknown>;
+  canAccept: boolean;
+}
+
 export type ArtifactCategory = "image" | "3d" | "document" | "data" | "code" | "other";
 
 export interface ArtifactItem {

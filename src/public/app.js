@@ -1711,6 +1711,12 @@ function permissionModeStatus(message, error = false) {
   renderPermissionModeModal();
 }
 
+function repositoryTrustBlocksElevation(view) {
+  const trust = view.repositoryTrust;
+  return !view.trustLoaded || Boolean(view.trustError) ||
+    Boolean(trust && (trust.hasTrustGrant !== true || trust.status === "untrusted" || trust.status === "repository_untrusted"));
+}
+
 function renderPermissionModeModal() {
   const view = permissionModeView;
   if (!view) return;
@@ -1748,8 +1754,110 @@ function renderPermissionModeModal() {
   status.textContent = view.status || (view.loading && !current ? "Checking the desktop..." : "");
   status.classList.toggle("error", Boolean(view.error));
   const apply = document.getElementById("applyPermissionModeBtn");
-  apply.disabled = view.busy || view.loading || !PERMISSION_MODE_INFO[selected] || selected === effective;
+  const trustBlocked = selected !== "manual" && repositoryTrustBlocksElevation(view);
+  apply.disabled = view.busy || view.loading || view.trustLoading || trustBlocked ||
+    !PERMISSION_MODE_INFO[selected] || selected === effective;
   apply.textContent = view.busy ? "Waiting for the desktop..." : "Apply";
+  renderRepositoryTrust();
+}
+
+function renderRepositoryTrust() {
+  const view = permissionModeView;
+  if (!view) return;
+  const trust = view.repositoryTrust;
+  const panel = document.getElementById("repositoryTrustPanel");
+  panel.hidden = view.trustLoaded && !trust && !view.trustError;
+  const needsReview = trust?.status === "repository_untrusted" || trust?.status === "untrusted";
+  document.getElementById("repositoryTrustTitle").textContent = !trust ? "Repository trust" :
+    trust.hasTrustGrant === false ? "Repository trust required" :
+    needsReview ? "Updated repository configuration needs review" : "Repository trusted";
+  document.getElementById("repositoryTrustDescription").textContent = !trust
+    ? "Checking the desktop's repository trust is separate from choosing a tool-permission mode."
+    : `${trust.projectName}\n${trust.repositoryPath}\n` + (trust.hasTrustGrant === false
+      ? "The desktop forces Always ask until you explicitly trust this repository. Choosing Approve all cannot override this restriction."
+      : needsReview ? "Review the changed configuration before accepting repository trust."
+      : "The desktop confirms repository trust. Tool permissions are still controlled separately below.");
+  document.getElementById("repositoryTrustReview").hidden = !needsReview;
+  document.getElementById("repositoryTrustSnapshot").textContent = trust
+    ? JSON.stringify({ sha256: trust.sha256, configuration: trust.summary || "No repository configuration reported in this snapshot." }, null, 2)
+    : "";
+  document.getElementById("repositoryTrustDecision").hidden = !trust?.canAccept;
+  const consent = document.getElementById("repositoryTrustConsent");
+  consent.checked = Boolean(view.trustConsent);
+  consent.disabled = view.busy || view.trustLoading;
+  const accept = document.getElementById("acceptRepositoryTrustBtn");
+  accept.disabled = view.busy || view.trustLoading || !view.trustConsent || !trust?.canAccept || state.activePeerId !== view.peer;
+  accept.textContent = view.trusting ? "Waiting for the desktop..." : "Trust repository and future changes";
+  const status = document.getElementById("repositoryTrustStatus");
+  status.textContent = view.trustError || view.trustStatus || (view.trustLoading ? "Checking repository trust..." :
+    needsReview && !trust?.canAccept ? "The desktop cannot accept this snapshot. Review its configuration errors in the desktop app." : "");
+  status.classList.toggle("error", Boolean(view.trustError));
+  document.getElementById("refreshRepositoryTrustBtn").disabled = view.busy || view.trustLoading;
+}
+
+async function refreshRepositoryTrustView(view) {
+  view.trustLoading = true;
+  view.trustConsent = false;
+  view.trustError = "";
+  view.trustStatus = "";
+  const revision = view.trustRevision = (view.trustRevision || 0) + 1;
+  if (permissionModeView === view) renderPermissionModeModal();
+  try {
+    const result = await apiFetch(`/api/sessions/${encodeURIComponent(view.sessionId)}/repository-trust`, { timeoutMs: 50_000 });
+    if (result?.ok !== true || result.repositoryTrust === undefined) throw new Error("The desktop did not return repository trust.");
+    if (revision !== view.trustRevision || state.activePeerId !== view.peer) return;
+    view.repositoryTrust = result.repositoryTrust || null;
+    view.trustLoaded = true;
+  } catch (error) {
+    if (revision !== view.trustRevision) return;
+    view.repositoryTrust = null;
+    view.trustError = `Couldn't review repository trust: ${error.message}`;
+  } finally {
+    if (revision === view.trustRevision) view.trustLoading = false;
+    if (permissionModeView === view) renderPermissionModeModal();
+  }
+}
+
+async function acceptRepositoryTrust() {
+  const view = permissionModeView;
+  if (!view || view.busy || view.trustLoading || !view.trustConsent || !view.repositoryTrust?.canAccept) return;
+  if (state.activePeerId !== view.peer) {
+    view.trustError = "The selected desktop changed. Close and reopen Tools.";
+    renderPermissionModeModal();
+    return;
+  }
+  const trust = view.repositoryTrust;
+  view.busy = true;
+  view.trusting = true;
+  view.trustConsent = false;
+  view.trustError = "";
+  view.trustStatus = "Waiting for the desktop to confirm repository trust...";
+  renderPermissionModeModal();
+  try {
+    const result = await apiFetch(`/api/sessions/${encodeURIComponent(view.sessionId)}/repository-trust`, {
+      method: "POST",
+      body: {
+        projectId: trust.projectId, workspaceId: trust.workspaceId || null, repositoryPath: trust.repositoryPath,
+        sha256: trust.sha256, trustAllFutureChanges: true,
+      },
+      timeoutMs: 120_000,
+    });
+    if (result?.ok !== true || result.repositoryTrust?.hasTrustGrant !== true ||
+        result.repositoryTrust?.trustAllFutureChanges !== true) {
+      throw new Error("The desktop did not confirm repository trust.");
+    }
+    if (state.activePeerId !== view.peer) return;
+    view.repositoryTrust = result.repositoryTrust;
+    view.trustStatus = "Desktop confirmed repository trust. Check the enforced tool permissions below.";
+    await refreshPermissionModeView(view);
+  } catch (error) {
+    await refreshRepositoryTrustView(view);
+    view.trustError = `${error.message} Review the refreshed snapshot before trying again.`;
+  } finally {
+    view.busy = false;
+    view.trusting = false;
+    if (permissionModeView === view) renderPermissionModeModal();
+  }
 }
 
 async function refreshPermissionModeView(view) {
@@ -1778,20 +1886,28 @@ function openPermissionMode() {
     pushOverlayHistory("permissionModeModal");
   }
   document.querySelector(".app-shell")?.setAttribute("inert", "");
-  const view = { sessionId: session.id, peer: state.activePeerId, selected: null, busy: false, loading: false, status: "", error: false };
+  const view = {
+    sessionId: session.id, peer: state.activePeerId, selected: null, busy: false, loading: false, status: "", error: false,
+    repositoryTrust: null, trustLoading: true, trustLoaded: false, trustConsent: false,
+  };
   permissionModeView = view;
   void refreshPermissionModeView(view);
+  void refreshRepositoryTrustView(view);
   document.getElementById("closePermissionModeBtn")?.focus();
 }
 
 async function applyPermissionMode(event) {
   event.preventDefault();
   const view = permissionModeView;
-  if (!view || view.busy) return;
+  if (!view || view.busy || view.loading || view.trustLoading) return;
   const mode = view.selected;
   if (!PERMISSION_MODE_INFO[mode]) return;
   if (state.activePeerId !== view.peer) {
     permissionModeStatus("The selected desktop changed. Close and reopen Tools.", true);
+    return;
+  }
+  if (mode !== "manual" && repositoryTrustBlocksElevation(view)) {
+    permissionModeStatus("Review repository trust above before changing unattended tool permissions.", true);
     return;
   }
   view.busy = true;
@@ -1809,7 +1925,7 @@ async function applyPermissionMode(event) {
       view.status = `Desktop confirmed: ${permissionModeLabel(mode)}.`;
       view.error = false;
     }
-    if (view.sessionId === state.activeSessionId) showToast(`Tool permissions: ${permissionModeLabel(mode)}.`, "ok");
+    if (view.sessionId === state.activeSessionId && state.activePeerId === view.peer) showToast(`Tool permissions: ${permissionModeLabel(mode)}.`, "ok");
   } catch (error) {
     if (error.data?.permissionMode && state.activePeerId === view.peer) {
       applyPermissionModeConfirmation(view.sessionId, error.data.permissionMode);
@@ -5253,6 +5369,15 @@ function setupEventListeners() {
   document.getElementById("newSessionPermissionMode").addEventListener("change", renderNewSessionPermissionHelp);
   document.getElementById("closePermissionModeBtn").addEventListener("click", () => closeModalWithHistory("permissionModeModal"));
   document.getElementById("permissionModeForm").addEventListener("submit", applyPermissionMode);
+  document.getElementById("repositoryTrustConsent").addEventListener("change", (event) => {
+    if (!permissionModeView || permissionModeView.busy || permissionModeView.trustLoading) return;
+    permissionModeView.trustConsent = event.target.checked;
+    renderPermissionModeModal();
+  });
+  document.getElementById("acceptRepositoryTrustBtn").addEventListener("click", acceptRepositoryTrust);
+  document.getElementById("refreshRepositoryTrustBtn").addEventListener("click", () => {
+    if (permissionModeView && !permissionModeView.busy) void refreshRepositoryTrustView(permissionModeView);
+  });
   document.getElementById("permissionModeOptions").addEventListener("change", (event) => {
     if (!permissionModeView || event.target?.name !== "permissionMode") return;
     permissionModeView.selected = event.target.value;

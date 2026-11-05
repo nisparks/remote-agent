@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, it, type TestContext } from "node:test";
 import vm from "node:vm";
-import type { RemoteSessionSummary, SessionPermissionState } from "../src/types.js";
+import type { RemoteSessionSummary, RepositoryTrustSnapshot, SessionPermissionState } from "../src/types.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "ra-tool-permissions-"));
 process.env.USERPROFILE = home;
@@ -16,6 +16,12 @@ after(() => fs.rmSync(home, { recursive: true, force: true }));
 
 type Bridge = InstanceType<typeof DesktopAppBridge>;
 type Message = Record<string, unknown>;
+
+const untrustedRepository: RepositoryTrustSnapshot = {
+  projectId: "project", projectName: "Mesh <to> Solid", repositoryPath: "C:\\Projects\\Mesh-to-Solid",
+  workspaceId: "workspace", status: "repository_untrusted", hasTrustGrant: false,
+  trustAllFutureChanges: false, sha256: "a".repeat(64), canAccept: true,
+};
 
 function receive(bridge: Bridge, message: Message) {
   Reflect.get(bridge, "handleServerMessage").call(bridge, message);
@@ -156,6 +162,114 @@ it("ensures a new session's mode, applying it only when the runtime started othe
   await assert.rejects(bridge.ensureSessionPermissionMode("s", "manual", 1), /still starting/);
 });
 
+it("reads hydrated trust and binds the review to the active workspace", async (t) => {
+  const { bridge, sent } = connectedBridge(t);
+  const reading = bridge.getRepositoryTrust("project", "workspace");
+  assert.equal(sent[0].prefer_hydrated, true);
+  receive(bridge, { type: "project_list", request_id: sent[0].request_id, hydration_complete: false, projects: [] });
+  assert.equal(sent.length, 1, "an unhydrated absent status is not a trust decision");
+  receive(bridge, { type: "project_list", request_id: sent[0].request_id, hydration_complete: true, projects: [{
+    id: "project", name: "Mesh <to> Solid", mainRepoPath: untrustedRepository.repositoryPath,
+    runConfigTrustKey: "trust-generation",
+    repoConfigTrustByHost: [{
+      hostId: "local", hasTrustGrant: false, hasConfigSnapshot: true,
+      trust: { status: "repository_untrusted", currentSha256: "b".repeat(64) },
+    }],
+  }] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent[1].type, "get_workspace_run_config");
+  assert.equal(sent[1].workspace_id, "workspace");
+  receive(bridge, {
+    type: "workspace_run_config", request_id: sent[1].request_id, project_id: "project", workspace_id: "workspace",
+    run_config: { trustKey: "trust-generation", repoConfigTrust: {
+      status: "repository_untrusted", currentSha256: untrustedRepository.sha256,
+    } },
+  });
+  assert.deepEqual(await reading, { ...untrustedRepository, summary: undefined });
+});
+
+it("rejects foreign, inconsistent, and incomplete repository review snapshots", async (t) => {
+  const bridge = new DesktopAppBridge();
+  let project: Message = {
+    id: "project", name: "Mesh", mainRepoPath: untrustedRepository.repositoryPath, runConfigTrustKey: "v1",
+    repoConfigTrustByHost: [{ hostId: "local", hasTrustGrant: false, trust: { status: "repository_untrusted" } }],
+  };
+  let workspace: Message = {
+    project_id: "other-project", workspace_id: "workspace", run_config: { trustKey: "v1" },
+  };
+  t.mock.method(bridge, "request", async (payload: Message) =>
+    payload.type === "list_projects" ? { projects: [project] } : workspace);
+  await assert.rejects(bridge.getRepositoryTrust("project", "workspace"), /different workspace/);
+  workspace = { project_id: "project", workspace_id: "workspace", run_config: { trustKey: "v0" } };
+  await assert.rejects(bridge.getRepositoryTrust("project", "workspace"), /changed while loading/);
+  workspace = { project_id: "project", workspace_id: "workspace", run_config: {
+    trustKey: "v1", repoConfigTrust: { status: "untrusted", currentSha256: untrustedRepository.sha256 },
+  } };
+  await assert.rejects(bridge.getRepositoryTrust("project", "workspace"), /configuration to review/);
+  project = { ...project, repoConfigTrustByHost: [] };
+  await assert.rejects(bridge.getRepositoryTrust("project"), /trust is unavailable/);
+});
+
+it("does not offer trust acceptance for broken configuration or an invalid review hash", async (t) => {
+  const bridge = new DesktopAppBridge();
+  let trust: Message = { status: "untrusted", currentSha256: untrustedRepository.sha256 };
+  t.mock.method(bridge, "request", async () => ({ projects: [{
+    id: "project", name: "Mesh", mainRepoPath: untrustedRepository.repositoryPath,
+    repoConfigTrustByHost: [{ hostId: "local", hasTrustGrant: false, trust }],
+  }] }));
+  for (const errorKey of ["parseError", "projectExtensionsError", "repositoryHooksError"]) {
+    trust.currentSummary = { [errorKey]: "Invalid configuration" };
+    assert.equal((await bridge.getRepositoryTrust("project")).canAccept, false);
+  }
+  trust = { ...trust, currentSummary: {}, currentSha256: "invalid" };
+  assert.equal((await bridge.getRepositoryTrust("project")).canAccept, false);
+});
+
+it("accepts only the reviewed repository snapshot and confirms persistent native trust without changing mode", async (t) => {
+  const { bridge, sent } = connectedBridge(t);
+  let snapshot = { ...untrustedRepository };
+  t.mock.method(bridge, "getRepositoryTrust", async () => snapshot);
+  const mode = t.mock.method(bridge, "setSessionPermissionMode", async () => { throw new Error("not allowed in trust action"); });
+  for (const [hash, repoPath] of [["b".repeat(64), snapshot.repositoryPath], [snapshot.sha256!, "C:\\Other"]]) {
+    await assert.rejects(bridge.acceptRepositoryTrust("s", "project", "workspace", hash, repoPath), DesktopConflictError);
+  }
+  assert.equal(sent.length, 0, "stale or different-path reviews cannot grant trust");
+  const accepted = bridge.acceptRepositoryTrust("s", "project", "workspace", snapshot.sha256!, snapshot.repositoryPath);
+  await new Promise((resolve) => setImmediate(resolve));
+  await assert.rejects(
+    bridge.acceptRepositoryTrust("s2", "project", "workspace", snapshot.sha256!, snapshot.repositoryPath),
+    DesktopConflictError
+  );
+  assert.deepEqual({ ...sent[0], request_id: undefined }, {
+    type: "accept_repo_config", project_id: "project", host_id: "local", session_id: "s",
+    workspace_id: "workspace", sha256: snapshot.sha256, trust_all_future_changes: true, request_id: undefined,
+  });
+  snapshot = { ...snapshot, status: "absent", hasTrustGrant: true, trustAllFutureChanges: true, canAccept: false };
+  receive(bridge, { type: "command_result", request_id: sent[0].request_id, data: null });
+  assert.deepEqual(await accepted, snapshot);
+  assert.equal(mode.mock.callCount(), 0);
+
+  snapshot = { ...untrustedRepository };
+  const unconfirmed = bridge.acceptRepositoryTrust("s", "project", "workspace", snapshot.sha256!, snapshot.repositoryPath);
+  await new Promise((resolve) => setImmediate(resolve));
+  receive(bridge, { type: "command_result", request_id: sent[1].request_id, data: null });
+  await assert.rejects(unconfirmed, /did not confirm repository trust/);
+  assert.equal(sent.length, 2, "an unconfirmed grant is never retried automatically");
+
+  snapshot = { ...untrustedRepository, canAccept: false };
+  await assert.rejects(
+    bridge.acceptRepositoryTrust("s", "project", "workspace", snapshot.sha256!, snapshot.repositoryPath),
+    DesktopConflictError
+  );
+  assert.equal(sent.length, 2);
+  snapshot = { ...untrustedRepository };
+  const refused = bridge.acceptRepositoryTrust("s", "project", "workspace", snapshot.sha256!, snapshot.repositoryPath);
+  await new Promise((resolve) => setImmediate(resolve));
+  receive(bridge, { type: "command_result", request_id: sent[2].request_id, error: "Repository changed.", error_code: "repo_config_changed" });
+  await assert.rejects(refused, /Repository changed/);
+  assert.equal(sent.length, 3, "a native rejection is never retried");
+});
+
 it("serves and changes tool permissions over the authenticated API without guessing", async (t) => {
   let connected = true;
   let state: SessionPermissionState | undefined = { effective: "manual", requested: "allow-all", available: ["manual", "allow-all"] };
@@ -163,6 +277,7 @@ it("serves and changes tool permissions over the authenticated API without guess
   const sets: string[] = [];
   const persisted: RemoteSessionSummary = {
     id: "fixture", title: "Fixture", sessionType: "project", isRunning: false, mode: "autopilot",
+    activityStatus: "idle", model: "auto",
     createdAt: "", updatedAt: "", counts: { turns: 0, artifacts: 0, images: 0, models3d: 0, todos: 0, todosDone: 0 },
   };
   t.mock.method(DesktopAppBridge.prototype, "start", () => {});
@@ -219,6 +334,46 @@ it("serves and changes tool permissions over the authenticated API without guess
   assert.equal(refused.status, 502);
   assert.match((await refused.json() as { error: string }).error, /not confirmed: The desktop enforces allow-all/);
   assert.deepEqual(sets, ["allow-all", "manual", "manual"]);
+
+  const trustUrl = `${base}/api/sessions/fixture/repository-trust`;
+  const acceptances: unknown[][] = [];
+  let trustFailure: Error | null = null;
+  t.mock.method(DesktopAppBridge.prototype, "getRepositoryTrust", async () => untrustedRepository);
+  t.mock.method(DesktopAppBridge.prototype, "acceptRepositoryTrust", async (...args: unknown[]) => {
+    acceptances.push(args);
+    if (trustFailure) throw trustFailure;
+    return { ...untrustedRepository, status: "absent", hasTrustGrant: true, trustAllFutureChanges: true, canAccept: false };
+  });
+  const trustPost = (body: unknown) => fetch(trustUrl, { method: "POST", headers, body: JSON.stringify(body) });
+  const decision = {
+    projectId: "project", workspaceId: "workspace", repositoryPath: untrustedRepository.repositoryPath,
+    sha256: untrustedRepository.sha256, trustAllFutureChanges: true,
+  };
+  assert.deepEqual(await (await fetch(trustUrl, { headers })).json(), { ok: true, repositoryTrust: null });
+  assert.equal((await trustPost(decision)).status, 400, "chats cannot grant repository trust");
+  persisted.projectId = "project";
+  persisted.workspaceId = "workspace";
+  assert.equal((await fetch(trustUrl, { method: "POST", body: JSON.stringify(decision) })).status, 401);
+  for (const body of [null, [], {}, { ...decision, trustAllFutureChanges: false }, { ...decision, sha256: "bad" },
+    { ...decision, hostId: "other" }, { ...decision, trustAllFutureChanges: undefined }]) {
+    assert.equal((await trustPost(body)).status, 400);
+  }
+  assert.equal((await trustPost({ ...decision, projectId: "other" })).status, 409);
+  assert.equal((await trustPost({ ...decision, workspaceId: "other" })).status, 409);
+  connected = false;
+  assert.equal((await trustPost(decision)).status, 503);
+  connected = true;
+  assert.equal((await fetch(`${base}/api/sessions/missing/repository-trust`, { headers })).status, 404);
+  assert.deepEqual(acceptances, []);
+  assert.deepEqual((await (await fetch(trustUrl, { headers })).json() as { repositoryTrust: RepositoryTrustSnapshot }).repositoryTrust, untrustedRepository);
+  trustFailure = new DesktopConflictError("Repository trust changed. Review it again.");
+  assert.equal((await trustPost(decision)).status, 409);
+  trustFailure = new Error("The desktop did not confirm repository trust.");
+  assert.equal((await trustPost(decision)).status, 502);
+  trustFailure = null;
+  assert.equal((await trustPost(decision)).status, 200);
+  assert.deepEqual(acceptances.at(-1), ["fixture", "project", "workspace", decision.sha256, decision.repositoryPath]);
+  assert.deepEqual(sets, ["allow-all", "manual", "manual"], "trust and tool permissions are independent actions");
 });
 
 class Element {
@@ -226,6 +381,8 @@ class Element {
   textContent = "";
   value = "";
   disabled = false;
+  hidden = false;
+  checked = false;
   title = "";
   focused = false;
   dataset: Record<string, string> = {};
@@ -262,7 +419,9 @@ function ui(session: UiSession) {
   const requests: Array<{ url: string; body?: Message }> = [];
   const toasts: Array<{ message: string; kind: string }> = [];
   const control = {
+    repositoryTrust: null as RepositoryTrustSnapshot | null,
     respond: async (url: string, body?: Message): Promise<unknown> => {
+      if (url.endsWith("/repository-trust")) return { ok: true, repositoryTrust: control.repositoryTrust };
       if (url.endsWith("/permission-mode")) {
         return { ok: true, permissionMode: body ? { effective: body.mode, requested: body.mode, available: ["manual", "allow-all"] } : session.permissionMode };
       }
@@ -313,10 +472,14 @@ function ui(session: UiSession) {
     event: handleLiveWsMessage,
     open: openPermissionMode,
     setMode: updateSessionMode,
+    trust: acceptRepositoryTrust,
+    refreshTrust() { return refreshRepositoryTrustView(permissionModeView); },
+    peer(id) { state.activePeerId = id; },
     submit() { return applyPermissionMode({ preventDefault() {} }); },
   })`, context) as {
     select(session: UiSession): void; session(): UiSession; event(message: Message): void;
     open(): void; setMode(mode: string): Promise<void>; submit(): Promise<void>;
+    trust(): Promise<void>; refreshTrust(): Promise<void>; peer(id: string): void;
   };
   app.select(session);
   const el = (id: string) => {
@@ -363,7 +526,9 @@ it("changes a session's tool permissions only on an explicit, confirmed choice",
   const phone = ui({ id: "s", title: "Mesh <to> Solid", mode: "autopilot", permissionMode: { ...manualState, requested: "allow-all" } });
   phone.open();
   await phone.settle();
-  assert.deepEqual(phone.requests.map((r) => [r.url, r.body]), [["/api/sessions/s/permission-mode", undefined]]);
+  assert.deepEqual(phone.requests.map((r) => [r.url, r.body]), [
+    ["/api/sessions/s/permission-mode", undefined], ["/api/sessions/s/repository-trust", undefined],
+  ]);
   assert.ok(phone.el("permissionModeModal").classes.has("open"));
   const summary = phone.el("permissionModeSession").textContent;
   assert.match(summary, /Mesh <to> Solid on Desk\. Agent mode: autopilot\. Desktop enforces: Always ask\./);
@@ -377,7 +542,7 @@ it("changes a session's tool permissions only on an explicit, confirmed choice",
   assert.equal(phone.el("applyPermissionModeBtn").disabled, true, "re-applying the current mode is pointless");
 
   await phone.submit();
-  assert.equal(phone.requests.length, 1, "nothing is sent without a choice");
+  assert.equal(phone.requests.length, 2, "nothing is sent without a choice");
   await phone.choose("allow-all");
   assert.equal(phone.el("applyPermissionModeBtn").disabled, false);
   let release!: () => void;
@@ -392,7 +557,7 @@ it("changes a session's tool permissions only on an explicit, confirmed choice",
   assert.equal(phone.el("permissionModeFields").disabled, true);
   release();
   await pending;
-  assert.deepEqual(phone.requests.slice(1).map((r) => [r.url, r.body]), [["/api/sessions/s/permission-mode", { mode: "allow-all" }]]);
+  assert.deepEqual(phone.requests.slice(2).map((r) => [r.url, r.body]), [["/api/sessions/s/permission-mode", { mode: "allow-all" }]]);
   assert.equal(phone.session().permissionMode?.effective, "allow-all");
   assert.equal(phone.el("permissionModeStatus").textContent, "Desktop confirmed: Approve all.");
   assert.doesNotMatch(phone.el("workspaceStatusBar").innerHTML, /ws-pill-warn/);
@@ -419,4 +584,116 @@ it("shows the desktop's real state when a change is refused and offers Assisted 
   assert.equal(phone.session().permissionMode?.effective, "manual");
   assert.match(phone.el("workspaceStatusBar").innerHTML, /ws-pill-warn/);
   assert.equal(phone.el("applyPermissionModeBtn").disabled, false, "the user can retry");
+});
+
+it("requires a separate repository-wide trust decision before elevating tool permissions", async () => {
+  const phone = ui({ id: "s", title: "Mesh", mode: "autopilot", permissionMode: manualState });
+  phone.control.repositoryTrust = { ...untrustedRepository };
+  phone.open();
+  await phone.settle();
+  assert.equal(phone.el("repositoryTrustPanel").hidden, false);
+  assert.equal(phone.el("repositoryTrustConsent").checked, false);
+  assert.equal(phone.el("acceptRepositoryTrustBtn").disabled, true);
+  assert.match(phone.el("repositoryTrustDescription").textContent, /Mesh <to> Solid/);
+  assert.equal(phone.el("repositoryTrustDescription").innerHTML, "", "repository names are rendered as text");
+  await phone.choose("allow-all");
+  assert.equal(phone.el("applyPermissionModeBtn").disabled, true);
+  await phone.submit();
+  await phone.trust();
+  assert.equal(phone.requests.filter((r) => r.body).length, 0, "mode Apply cannot grant trust, and consent starts unchecked");
+
+  await phone.el("repositoryTrustConsent").dispatch("change", { target: { checked: true } });
+  assert.equal(phone.el("acceptRepositoryTrustBtn").disabled, false);
+  let release!: () => void;
+  const respond = phone.control.respond;
+  phone.control.respond = async (url, body) => {
+    if (url.endsWith("/repository-trust") && body) {
+      await new Promise<void>((resolve) => { release = resolve; });
+      phone.control.repositoryTrust = {
+        ...untrustedRepository, status: "trusted", hasTrustGrant: true, trustAllFutureChanges: true, canAccept: false,
+      };
+    }
+    return respond(url, body);
+  };
+  const pending = phone.trust();
+  await phone.trust();
+  assert.equal(phone.el("acceptRepositoryTrustBtn").disabled, true);
+  release();
+  await pending;
+  assert.deepEqual(phone.requests.filter((r) => r.body), [{
+    url: "/api/sessions/s/repository-trust",
+    body: {
+      projectId: "project", workspaceId: "workspace", repositoryPath: untrustedRepository.repositoryPath,
+      sha256: untrustedRepository.sha256, trustAllFutureChanges: true,
+    },
+  }]);
+  assert.equal(phone.session().permissionMode?.effective, "manual", "trust never changes tool permissions on the user's behalf");
+  assert.equal(phone.el("repositoryTrustConsent").checked, false);
+  assert.equal(phone.el("applyPermissionModeBtn").disabled, false);
+  await phone.submit();
+  assert.equal(phone.session().permissionMode?.effective, "allow-all");
+});
+
+it("refreshes rejected trust without replaying consent, and refuses a different desktop", async () => {
+  const phone = ui({ id: "s", title: "Mesh", mode: "autopilot", permissionMode: manualState });
+  phone.control.repositoryTrust = { ...untrustedRepository };
+  phone.open();
+  await phone.settle();
+  await phone.el("repositoryTrustConsent").dispatch("change", { target: { checked: true } });
+  const respond = phone.control.respond;
+  phone.control.respond = async (url, body) => {
+    if (url.endsWith("/repository-trust") && body) {
+      phone.control.repositoryTrust = { ...untrustedRepository, sha256: "b".repeat(64), summary: { hooks: "<script>unsafe()</script>" } };
+      throw new Error("Repository configuration changed.");
+    }
+    return respond(url, body);
+  };
+  await phone.trust();
+  assert.equal(phone.requests.filter((r) => r.body).length, 1);
+  assert.equal(phone.el("repositoryTrustConsent").checked, false);
+  assert.equal(phone.el("acceptRepositoryTrustBtn").disabled, true);
+  assert.match(phone.el("repositoryTrustStatus").textContent, /changed.*Review the refreshed snapshot/);
+  assert.match(phone.el("repositoryTrustSnapshot").textContent, /<script>unsafe\(\)<\/script>/);
+  assert.equal(phone.el("repositoryTrustSnapshot").innerHTML, "", "native configuration is never executed as markup");
+  await phone.el("repositoryTrustConsent").dispatch("change", { target: { checked: true } });
+  phone.peer("other-desktop");
+  await phone.trust();
+  assert.equal(phone.requests.filter((r) => r.body).length, 1);
+  assert.match(phone.el("repositoryTrustStatus").textContent, /selected desktop changed/);
+});
+
+it("fails closed on unavailable trust and requires review of changed configuration even with a prior grant", async () => {
+  const phone = ui({ id: "s", title: "Mesh", mode: "autopilot", permissionMode: manualState });
+  phone.control.repositoryTrust = { ...untrustedRepository, hasTrustGrant: true, status: "untrusted" };
+  phone.open();
+  await phone.settle();
+  await phone.choose("allow-all");
+  assert.equal(phone.el("applyPermissionModeBtn").disabled, true);
+  assert.match(phone.el("repositoryTrustTitle").textContent, /Updated repository configuration/);
+  phone.control.respond = async () => ({ ok: true });
+  await phone.refreshTrust();
+  assert.equal(phone.el("applyPermissionModeBtn").disabled, true);
+  await phone.submit();
+  assert.equal(phone.requests.filter((r) => r.body).length, 0);
+  assert.match(phone.el("repositoryTrustStatus").textContent, /Couldn't review repository trust/);
+});
+
+it("discards stale trust reads and resets consent whenever the snapshot is refreshed", async () => {
+  const phone = ui({ id: "s", title: "Mesh", mode: "autopilot", permissionMode: manualState });
+  phone.control.repositoryTrust = { ...untrustedRepository };
+  phone.open();
+  await phone.settle();
+  await phone.el("repositoryTrustConsent").dispatch("change", { target: { checked: true } });
+  const releases: Array<(value: unknown) => void> = [];
+  phone.control.respond = () => new Promise((resolve) => releases.push(resolve));
+  const old = phone.refreshTrust();
+  const current = phone.refreshTrust();
+  assert.equal(phone.el("repositoryTrustConsent").checked, false);
+  releases[1]({ ok: true, repositoryTrust: { ...untrustedRepository, sha256: "b".repeat(64) } });
+  await current;
+  releases[0]({ ok: true, repositoryTrust: untrustedRepository });
+  await old;
+  assert.match(phone.el("repositoryTrustSnapshot").textContent, new RegExp("b".repeat(64)));
+  assert.doesNotMatch(phone.el("repositoryTrustSnapshot").textContent, new RegExp("a".repeat(64)));
+  assert.equal(phone.el("acceptRepositoryTrustBtn").disabled, true);
 });

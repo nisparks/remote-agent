@@ -2388,6 +2388,60 @@ export class RemoteAgentServer {
           return;
         }
 
+        if (subRoute === "repository-trust" && (method === "GET" || method === "POST")) {
+          let decision: { sha256: string; projectId: string; workspaceId: string | null; repositoryPath: string } | undefined;
+          if (method === "POST") {
+            const body = await this.readJsonBody<Record<string, unknown>>(req, 1024);
+            if (!body || typeof body !== "object" || Array.isArray(body) ||
+                Object.keys(body).some((key) => !["sha256", "projectId", "workspaceId", "repositoryPath", "trustAllFutureChanges"].includes(key)) ||
+                typeof body.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(body.sha256) ||
+                typeof body.projectId !== "string" || !body.projectId ||
+                (body.workspaceId !== null && typeof body.workspaceId !== "string") ||
+                typeof body.repositoryPath !== "string" || !body.repositoryPath ||
+                body.trustAllFutureChanges !== true) {
+              this.sendJson(res, 400, { error: "Send the reviewed projectId, workspaceId, repositoryPath, sha256 and explicit trustAllFutureChanges: true consent." });
+              return;
+            }
+            decision = {
+              sha256: body.sha256, projectId: body.projectId,
+              workspaceId: body.workspaceId, repositoryPath: body.repositoryPath,
+            };
+          }
+          if (!this.bridge.isConnected()) {
+            this.sendJson(res, 503, { error: "Reconnect the desktop before reviewing repository trust." });
+            return;
+          }
+          const session = this.store.listSessions(this.bridge.getLiveWorkspaces()).find((s) => s.id === sessionId);
+          if (!session) {
+            this.sendJson(res, 404, { error: "Session not found on this desktop." });
+            return;
+          }
+          if (!session.projectId) {
+            this.sendJson(res, method === "GET" ? 200 : 400, method === "GET"
+              ? { ok: true, repositoryTrust: null }
+              : { error: "This session is not associated with a repository." });
+            return;
+          }
+          if (decision && (decision.projectId !== session.projectId || decision.workspaceId !== (session.workspaceId ?? null))) {
+            this.sendJson(res, 409, { error: "This session's repository changed. Close and reopen Tools to review it." });
+            return;
+          }
+          try {
+            const repositoryTrust = decision
+              ? await this.bridge.acceptRepositoryTrust(sessionId, session.projectId, session.workspaceId, decision.sha256, decision.repositoryPath)
+              : await this.bridge.getRepositoryTrust(session.projectId, session.workspaceId);
+            if (decision) logEvent("info", "repository trust confirmed", { sessionId, projectId: session.projectId });
+            this.sendJson(res, 200, { ok: true, repositoryTrust });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            logEvent("warn", "repository trust not confirmed", { sessionId, error: message });
+            this.sendJson(res, error instanceof DesktopConflictError ? 409 : 502, {
+              error: `Repository trust not confirmed: ${message}`,
+            });
+          }
+          return;
+        }
+
         if (subRoute === "permission-mode" && (method === "GET" || method === "POST")) {
           let mode: unknown;
           if (method === "POST") {

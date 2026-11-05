@@ -8,6 +8,7 @@ import {
   isSessionMode,
   type DeliveryMode,
   type PermissionMode,
+  type RepositoryTrustSnapshot,
   type SessionMode,
   type SessionPermissionState,
 } from "./types.js";
@@ -50,6 +51,10 @@ interface TrackedPermissionState extends SessionPermissionState {
 
 const DEFAULT_AVAILABLE_PERMISSION_MODES: PermissionMode[] = ["manual", "allow-all"];
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 export class DesktopAppBridge extends EventEmitter {
   private ws: WebSocket | null = null;
   private connected = false;
@@ -73,6 +78,7 @@ export class DesktopAppBridge extends EventEmitter {
   private permissionStates = new Map<string, TrackedPermissionState>();
   private permissionChanges = new Set<string>();
   private permissionModeIntents = new Map<string, number>();
+  private repositoryTrustChanges = new Set<string>();
   private sessionAutoTiers = new Map<string, string>();
   /** Changes the app queued because the session was mid-turn; cleared when the runtime applies one. */
   private queuedSelections = new Map<
@@ -535,6 +541,89 @@ export class DesktopAppBridge extends EventEmitter {
     return reply.path;
   }
 
+  async getRepositoryTrust(projectId: string, workspaceId?: string): Promise<RepositoryTrustSnapshot> {
+    // The unhydrated list reports "absent" even when the repository itself has never been trusted.
+    const reply = await this.request(
+      { type: "list_projects", prefer_hydrated: true },
+      30_000,
+      (m) => m.type === "project_list" && m.hydration_complete !== false
+    );
+    const project = Array.isArray(reply.projects)
+      ? reply.projects.find((p): p is Record<string, unknown> => isRecord(p) && p.id === projectId)
+      : undefined;
+    if (!project || typeof project.name !== "string" || typeof project.mainRepoPath !== "string") {
+      throw new Error("The desktop did not return this repository. Refresh Tools.");
+    }
+    const local = Array.isArray(project.repoConfigTrustByHost)
+      ? project.repoConfigTrustByHost.find((h): h is Record<string, unknown> => isRecord(h) && h.hostId === "local")
+      : undefined;
+    if (!local || typeof local.hasTrustGrant !== "boolean" || local.hasConfigSnapshot === false) {
+      throw new Error("Repository trust is unavailable. Review repository trust in the desktop app.");
+    }
+    let trust = local.trust;
+    if (workspaceId) {
+      const workspace = await this.request(
+        { type: "get_workspace_run_config", workspace_id: workspaceId },
+        10_000,
+        (m) => m.type === "workspace_run_config"
+      );
+      if (workspace.project_id !== projectId || workspace.workspace_id !== workspaceId || !isRecord(workspace.run_config)) {
+        throw new Error("The desktop returned a different workspace. Close and reopen Tools.");
+      }
+      if (typeof project.runConfigTrustKey === "string" && project.runConfigTrustKey !== workspace.run_config.trustKey) {
+        throw new DesktopConflictError("Repository configuration changed while loading. Refresh and review it again.");
+      }
+      trust = workspace.run_config.repoConfigTrust;
+    }
+    if (!isRecord(trust) || !["repository_untrusted", "untrusted", "trusted", "absent"].includes(String(trust.status))) {
+      throw new Error("The desktop returned an invalid repository-trust snapshot.");
+    }
+    const summary = isRecord(trust.currentSummary) ? trust.currentSummary : undefined;
+    if (trust.status === "untrusted" && !summary) {
+      throw new Error("The desktop did not return the configuration to review. Review it in the desktop app.");
+    }
+    const sha256 = typeof trust.currentSha256 === "string" && /^[a-f0-9]{64}$/i.test(trust.currentSha256)
+      ? trust.currentSha256 : undefined;
+    return {
+      projectId, projectName: project.name, repositoryPath: project.mainRepoPath, workspaceId,
+      status: trust.status as RepositoryTrustSnapshot["status"],
+      hasTrustGrant: local.hasTrustGrant,
+      trustAllFutureChanges: project.repoConfigTrustAllFutureChanges === true || local.trustAllFutureChanges === true,
+      sha256, summary,
+      canAccept: Boolean(sha256 && (trust.status === "repository_untrusted" || trust.status === "untrusted") &&
+        !summary?.parseError && !summary?.projectExtensionsError && !summary?.repositoryHooksError),
+    };
+  }
+
+  async acceptRepositoryTrust(
+    sessionId: string, projectId: string, workspaceId: string | undefined, sha256: string, repositoryPath: string
+  ): Promise<RepositoryTrustSnapshot> {
+    if (this.repositoryTrustChanges.has(projectId)) {
+      throw new DesktopConflictError("A repository-trust decision is already awaiting desktop confirmation.");
+    }
+    this.repositoryTrustChanges.add(projectId);
+    try {
+      const current = await this.getRepositoryTrust(projectId, workspaceId);
+      if (!current.canAccept || current.sha256 !== sha256 || current.repositoryPath !== repositoryPath) {
+        throw new DesktopConflictError("Repository trust changed. Refresh Tools and review it again before accepting.");
+      }
+      const reply = await this.request({
+        type: "accept_repo_config", project_id: projectId, host_id: "local",
+        session_id: sessionId, workspace_id: workspaceId, sha256,
+        trust_all_future_changes: true,
+      }, 30_000, (m) => m.type === "command_result");
+      if (reply.error) throw new Error(String(reply.error));
+      const confirmed = await this.getRepositoryTrust(projectId, workspaceId);
+      if (!confirmed.hasTrustGrant || !confirmed.trustAllFutureChanges ||
+          !["trusted", "absent"].includes(confirmed.status)) {
+        throw new Error("The desktop did not confirm repository trust. Refresh Tools before retrying.");
+      }
+      return confirmed;
+    } finally {
+      this.repositoryTrustChanges.delete(projectId);
+    }
+  }
+
   async registerProject(payload: Record<string, unknown>): Promise<DesktopProject> {
     const reply = await this.request({ ...payload, open_session: false }, 300_000,
       (m) => ["project_created", "project_create_failed", "project_requires_init"].includes(String(m.type)));
@@ -778,7 +867,7 @@ export class DesktopAppBridge extends EventEmitter {
       if (!isPermissionMode(reply.data)) throw new Error("The desktop returned an invalid permission mode.");
       this.recordPermissionState(sessionId, { effective: reply.data, requested: mode });
       if (reply.data !== mode) {
-        throw new Error(`The desktop enforces ${reply.data}, not the requested ${mode}. Check its permission policy.`);
+        throw new Error(`The desktop enforces ${reply.data}, not the requested ${mode}. Review repository trust and permission policy in Tools.`);
       }
       return this.getSessionPermissionState(sessionId)!;
     } finally {

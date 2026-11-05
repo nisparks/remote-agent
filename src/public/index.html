@@ -281,6 +281,21 @@
     <div class="modal-body new-session-body">
       <form id="permissionModeForm" class="new-session-form">
         <p id="permissionModeSession" class="new-session-help"></p>
+        <section id="repositoryTrustPanel" class="repository-trust-panel" hidden>
+          <strong id="repositoryTrustTitle">Repository trust</strong>
+          <p id="repositoryTrustDescription" class="new-session-help"></p>
+          <details id="repositoryTrustReview">
+            <summary>Review current repository configuration</summary>
+            <pre id="repositoryTrustSnapshot"></pre>
+          </details>
+          <div id="repositoryTrustDecision" hidden>
+            <p class="new-session-help">Files in a repository, including agent instructions, can direct Copilot to run commands. Trust is persistent: current and future configuration, hooks, and extensions can run code without review across all repository environments. Revoking app trust does not revoke plugin or MCP server folder trust.</p>
+            <label class="repository-trust-consent"><input id="repositoryTrustConsent" type="checkbox" /> I trust this repository and its future changes.</label>
+            <button id="acceptRepositoryTrustBtn" class="btn btn-primary" type="button" disabled>Trust repository and future changes</button>
+          </div>
+          <p id="repositoryTrustStatus" class="new-session-status" role="status" aria-live="polite"></p>
+          <button id="refreshRepositoryTrustBtn" class="btn btn-sm" type="button">Refresh trust review</button>
+        </section>
         <fieldset id="permissionModeFields">
           <legend class="permission-mode-legend">How this session handles tool, file and URL requests</legend>
           <div id="permissionModeOptions" class="permission-mode-options"></div>
