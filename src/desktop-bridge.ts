@@ -571,11 +571,12 @@ export class DesktopAppBridge extends EventEmitter {
     approved: boolean;
   }): Promise<string> {
     let result = "";
+    // Same decisions the desktop's own prompt sends; sub-agent and child-execution requests are answered on the root session too.
     await this.waitForReply({
       type: "respond_to_permission",
       session_id: params.sessionId,
       request_id: params.requestId,
-      result: params.approved ? "approved" : "denied",
+      result: params.approved ? "approve-once" : "reject",
     }, (message) => {
       if (message.type !== "session_event" || message.session_id !== params.sessionId) return false;
       const event = message.event as { type?: string; data?: { requestId?: string; result?: { kind?: string } } } | undefined;

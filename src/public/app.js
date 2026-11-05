@@ -3338,7 +3338,6 @@ function renderActionBanner() {
       <div class="permission-help">Review each requested action. Approve once allows only that request; it does not enable automatic approval.</div>` +
       permissions.map((request) => {
         const reply = permissionReplyState.get(permissionReplyKey(s.id, request.requestId));
-        const foreignOwner = request.ownerAgentId || (request.ownerSessionId && request.ownerSessionId !== s.id);
         const details = request.request || {};
         const preview = details.fullCommandText || details.path || details.url ||
           (details.args ? JSON.stringify(details.args, null, 2) : "");
@@ -3349,11 +3348,10 @@ function renderActionBanner() {
           <details><summary>Full permission details</summary><pre class="permission-details">${escapeHtml(JSON.stringify({
             request: details, prompt: request.prompt,
           }, null, 2))}</pre></details>
-          ${foreignOwner ? `<p class="permission-help">This request belongs to another execution session. Use its native desktop prompt.</p>` : `
           <div class="action-choices">
             <button type="button" class="btn btn-sm btn-primary permission-answer-btn" data-request-id="${escapeHtml(request.requestId)}" data-approved="true"${reply?.busy ? " disabled" : ""}>Approve once</button>
             <button type="button" class="btn btn-sm btn-danger permission-answer-btn" data-request-id="${escapeHtml(request.requestId)}" data-approved="false"${reply?.busy ? " disabled" : ""}>Deny</button>
-          </div>`}
+          </div>
           ${reply?.busy ? `<div role="status">Waiting for desktop confirmation...</div>` : ""}
           ${reply?.error ? `<div class="permission-error" role="alert">${escapeHtml(reply.error)} Refresh the session before retrying.</div>` : ""}
         </section>`;

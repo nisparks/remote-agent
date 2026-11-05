@@ -4,7 +4,7 @@ import { it } from "node:test";
 import vm from "node:vm";
 
 const source = fs.readFileSync(new URL("../src/public/app.js", import.meta.url), "utf8");
-type Request = { requestId: string; kind: string; toolName: string; request: Record<string, unknown>; ownerSessionId?: string };
+type Request = { requestId: string; kind: string; toolName: string; request: Record<string, unknown>; ownerSessionId?: string; agentId?: string };
 const request = (id: string): Request => ({
   requestId: id, kind: "shell", toolName: "powershell",
   request: { fullCommandText: "echo '<script>unsafe</script>'", intention: "Inspect the worktree", args: { path: "example" } },
@@ -111,7 +111,7 @@ it("retains failed requests, displays the reason, and never automatically retrie
   assert.deepEqual(Array.from(ui.pending()), ["one"]);
 });
 
-it("does not change another desktop's session when a response finishes and hides foreign-owner buttons", async () => {
+it("does not change another desktop's session when a response finishes and offers buttons for sub-agent requests", async () => {
   const ui = harness();
   ui.set([request("one")]);
   let release!: (result: unknown) => void;
@@ -125,9 +125,10 @@ it("does not change another desktop's session when a response finishes and hides
   assert.equal(ui.banner.innerHTML, before);
   assert.deepEqual(Array.from(ui.pending()), ["one"]);
   assert.equal(ui.refreshes.length, 0);
-  ui.set([{ ...request("foreign"), ownerSessionId: "another-session" }]);
-  assert.match(ui.banner.innerHTML, /native desktop prompt/);
-  assert.doesNotMatch(ui.banner.innerHTML, /permission-answer-btn/);
+  ui.set([{ ...request("sub"), ownerSessionId: "child-execution", agentId: "sub-agent" }]);
+  assert.match(ui.banner.innerHTML, /\(sub-agent\)/);
+  assert.match(ui.banner.innerHTML, /data-request-id="sub" data-approved="true"/);
+  assert.match(ui.banner.innerHTML, /data-request-id="sub" data-approved="false"/);
 });
 
 it("refreshes permissions for root or sub-agent events without treating message text as a request", () => {

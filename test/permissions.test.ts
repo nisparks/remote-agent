@@ -94,7 +94,7 @@ it("waits for matching native completion, sends one-time decisions, and surfaces
   t.mock.method(bridge, "sendRaw", (payload: Record<string, unknown>) => { sent.push(payload); return true; });
   let done = false;
   const reply = bridge.respondToPermission({ sessionId: "s", requestId: "p", approved: true }).then((result) => { done = true; return result; });
-  assert.deepEqual(sent[0], { type: "respond_to_permission", session_id: "s", request_id: "p", result: "approved" });
+  assert.deepEqual(sent[0], { type: "respond_to_permission", session_id: "s", request_id: "p", result: "approve-once" });
   bridge.emit("desktop_message", { type: "session_event", session_id: "other", event: completed("p") });
   bridge.emit("desktop_message", { type: "session_event", session_id: "s", event: completed("other") });
   await Promise.resolve();
@@ -104,7 +104,7 @@ it("waits for matching native completion, sends one-time decisions, and surfaces
   assert.equal(bridge.listenerCount("desktop_message"), 0);
 
   const denial = bridge.respondToPermission({ sessionId: "s", requestId: "d", approved: false });
-  assert.equal(sent.at(-1)?.result, "denied");
+  assert.equal(sent.at(-1)?.result, "reject");
   bridge.emit("desktop_message", { type: "session_event", session_id: "s", event: completed("d", "denied-interactively-by-user") });
   assert.equal(await denial, "denied-interactively-by-user");
   const refused = bridge.respondToPermission({ sessionId: "s", requestId: "e", approved: true });
@@ -127,8 +127,8 @@ it("reports missing native confirmation as a timeout, never as successful approv
   assert.equal(bridge.listenerCount("desktop_message"), 0);
 });
 
-it("exposes permission controls over the API with auth, freshness, ownership, duplicate and failure guards", async (t) => {
-  const file = writeSession("api-permissions", [requested("one"), requested("two"), requested("foreign", { ownerSessionId: "another" })]);
+it("exposes permission controls over the API with auth, freshness, sub-agent, duplicate and failure guards", async (t) => {
+  const file = writeSession("api-permissions", [requested("one"), requested("two"), { ...requested("sub", { ownerSessionId: "child-execution" }), agentId: "sub-agent" }]);
   t.mock.method(DesktopAppBridge.prototype, "start", () => {});
   let connected = true;
   t.mock.method(DesktopAppBridge.prototype, "isConnected", () => connected);
@@ -156,7 +156,6 @@ it("exposes permission controls over the API with auth, freshness, ownership, du
     for (const body of [null, {}, { requestId: "one", approved: "true" }, { requestId: "", approved: false }]) {
       assert.equal((await post(body)).status, 400);
     }
-    assert.equal((await post({ requestId: "foreign", approved: true })).status, 409);
     assert.equal((await post({ requestId: "not-pending", approved: true })).status, 409);
     connected = false;
     assert.equal((await post({ requestId: "one", approved: true })).status, 503);
@@ -178,6 +177,14 @@ it("exposes permission controls over the API with auth, freshness, ownership, du
     release("denied-interactively-by-user");
     assert.equal((await pending).status, 200);
     assert.equal(sends.length, 2);
+
+    respond = async (params) => {
+      fs.appendFileSync(file, JSON.stringify({ ...completed(params.requestId), agentId: "sub-agent" }) + "\n");
+      return "approved";
+    };
+    const subAgent = await post({ requestId: "sub", approved: true });
+    assert.equal(subAgent.status, 200);
+    assert.deepEqual(sends.at(-1), { sessionId: "api-permissions", requestId: "sub", approved: true });
 
     fs.appendFileSync(file, JSON.stringify(requested("error")) + "\n");
     respond = async () => { throw new Error("Desktop disconnected before confirmation"); };

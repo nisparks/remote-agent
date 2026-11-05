@@ -2301,10 +2301,6 @@ export class RemoteAgentServer {
               this.sendJson(res, 409, { error: "This permission request is no longer pending. Refresh the session." });
               return;
             }
-            if ((request.ownerSessionId && request.ownerSessionId !== sessionId) || request.ownerAgentId) {
-              this.sendJson(res, 409, { error: "This request is owned by another execution session. Respond in its native desktop prompt." });
-              return;
-            }
             dispatching = true;
             const result = await this.bridge.respondToPermission({ sessionId, requestId: body.requestId, approved: body.approved });
             this.completedPermissions.add(key);
