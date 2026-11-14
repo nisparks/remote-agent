@@ -122,6 +122,7 @@ export class CopilotSdkEngine {
     const attachments = (params.attachmentPaths || []).map((p) => ({
       type: "file",
       path: p,
+      displayName: path.basename(p) || "attachment",
     }));
 
     const messageId = await session.send({

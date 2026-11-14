@@ -715,6 +715,7 @@ export class DesktopAppBridge extends EventEmitter {
     const attachments = (params.attachmentPaths || []).map((p) => ({
       type: "file",
       path: p,
+      displayName: path.basename(p) || "attachment",
     }));
 
     const payload: Record<string, unknown> = {

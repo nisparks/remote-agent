@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { it } from "node:test";
 import { WebSocket } from "ws";
 import { DesktopAppBridge } from "../src/desktop-bridge.js";
+import { CopilotSdkEngine } from "../src/sdk-engine.js";
 import { RemoteAgentServer } from "../src/server.js";
 
 type Reply = Record<string, unknown>;
@@ -78,4 +79,32 @@ it("tells phones when the desktop app refuses or can't confirm a message", async
     { ...(await delivered.json() as Reply), steeringItem: undefined, attachmentPaths: undefined },
     { ok: true, method: "desktop-ws", confirmed: true, messageId: "m3", steeringItem: undefined, attachmentPaths: undefined }
   );
+});
+
+it("names every attachment for the desktop app and the Copilot SDK", async (t) => {
+  const file = "C:\\Users\\me\\.copilot\\remote-uploads\\markup.png";
+  const expected = [{ type: "file", path: file, displayName: "markup.png" }];
+
+  const bridge = new DesktopAppBridge();
+  (bridge as unknown as { connected: boolean }).connected = true;
+  let desktopPayload: Reply | undefined;
+  t.mock.method(bridge, "request", async (payload: Reply) => {
+    desktopPayload = payload;
+    return { type: "session_message_sent", message_id: "m1" };
+  });
+  await bridge.sendMessage({ sessionId: "s", prompt: "see image", attachmentPaths: [file] });
+  assert.deepEqual(desktopPayload?.attachments, expected);
+
+  let sdkPayload: Reply | undefined;
+  const engine = new CopilotSdkEngine();
+  (engine as unknown as { sdkModule: Record<string, unknown> }).sdkModule = {
+    CopilotClient: class {
+      async start() {}
+      async resumeSession() {
+        return { send: async (payload: Reply) => { sdkPayload = payload; return "sdk-1"; } };
+      }
+    },
+  };
+  await engine.resumeAndSend({ sessionId: "s", prompt: "see image", attachmentPaths: [file] });
+  assert.deepEqual(sdkPayload?.attachments, expected);
 });
