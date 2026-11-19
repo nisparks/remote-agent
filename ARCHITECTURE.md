@@ -142,7 +142,8 @@ The desktop emits megabytes of events a minute (token deltas, Fusion `assistant.
   4. Validates all artifact paths against an allowlist of root directories (`~/.copilot/` and the user's configured project/worktree roots) before serving them over HTTP.
 
 ### 4.3 `@github/copilot-sdk` Standalone Fallback (`CopilotSdkEngine`)
-- Dynamically loads `@github/copilot-sdk` from `%LOCALAPPDATA%\Programs\GitHub Copilot\copilot-sdk` (or `node_modules`).
+- Dynamically loads `@github/copilot-sdk` from `%LOCALAPPDATA%\Programs\GitHub Copilot\copilot-sdk`.
+- Resolves the independently installed `copilot` executable from `COPILOT_CLI_PATH`, `PATH`, or the WinGet links directory and supplies it through `RuntimeConnection.forStdio`. This avoids requiring the SDK shim's optional `@github/copilot-sdk-<platform>` package.
 - When a target session is not managed by a running `github.exe` instance (or if `github.exe` is closed), uses `CopilotClient` to `resumeSession(sessionId)` with `~/.copilot/mcp-config.json` MCP servers enabled.
 
 ### 4.4 Mobile Companion PWA (Android-First Web Client)

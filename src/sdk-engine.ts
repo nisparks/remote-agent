@@ -17,20 +17,145 @@ const DEFAULT_SDK_PATHS = [
   ),
 ];
 
+export interface CopilotSdkEngineOptions {
+  sdkPaths?: readonly string[];
+  cliPath?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  cwd?: string;
+}
+
+export interface ResolveCopilotCliOptions {
+  explicitPath?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  cwd?: string;
+}
+
 export interface SdkStatus {
   available: boolean;
   sdkPath: string | null;
+  cliPath: string | null;
   cliVersion: string | null;
 }
 
+function getEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const direct = env[name];
+  if (direct !== undefined) return direct;
+  const match = Object.keys(env).find((key) => key.toLowerCase() === name.toLowerCase());
+  return match ? env[match] : undefined;
+}
+
+function stripMatchingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function isExecutableFile(candidate: string, platform: NodeJS.Platform): boolean {
+  try {
+    if (!fs.statSync(candidate).isFile()) return false;
+    if (platform === "win32") return true;
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveCopilotCliPath(options: ResolveCopilotCliOptions = {}): string | null {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const cwd = options.cwd ?? process.cwd();
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const pathDelimiter = platform === "win32" ? ";" : ":";
+  const separators = platform === "win32" ? /[\\/]/ : /\//;
+  const extensions =
+    platform === "win32"
+      ? (getEnvValue(env, "PATHEXT") || ".COM;.EXE;.BAT;.CMD")
+          .split(";")
+          .filter(Boolean)
+          .map((extension) => (extension.startsWith(".") ? extension : `.${extension}`))
+      : [""];
+
+  const candidatesFor = (value: string): string[] => {
+    const cleaned = stripMatchingQuotes(value);
+    if (!cleaned) return [];
+    const pathCandidates =
+      pathApi.isAbsolute(cleaned) || separators.test(cleaned)
+        ? [pathApi.resolve(cwd, cleaned)]
+        : (getEnvValue(env, "PATH") || "")
+            .split(pathDelimiter)
+            .filter(Boolean)
+            .map((entry) => pathApi.join(stripMatchingQuotes(entry), cleaned));
+    const hasExtension = Boolean(pathApi.extname(cleaned));
+    if (hasExtension || platform !== "win32") return pathCandidates;
+    return pathCandidates.flatMap((candidate) => extensions.map((extension) => `${candidate}${extension}`));
+  };
+
+  const configured = options.explicitPath || getEnvValue(env, "COPILOT_CLI_PATH");
+  if (configured) {
+    for (const candidate of candidatesFor(configured)) {
+      if (isExecutableFile(candidate, platform)) return pathApi.normalize(candidate);
+    }
+  }
+
+  for (const candidate of candidatesFor("copilot")) {
+    if (isExecutableFile(candidate, platform)) return pathApi.normalize(candidate);
+  }
+
+  if (platform === "win32") {
+    const localAppData = getEnvValue(env, "LOCALAPPDATA");
+    if (localAppData) {
+      const knownCandidate = path.win32.join(
+        stripMatchingQuotes(localAppData),
+        "Microsoft",
+        "WinGet",
+        "Links",
+        "copilot.exe"
+      );
+      if (isExecutableFile(knownCandidate, platform)) return path.win32.normalize(knownCandidate);
+    }
+  }
+
+  return null;
+}
+
 export class CopilotSdkEngine {
+  private readonly sdkPaths: readonly string[];
+  private readonly configuredCliPath: string | undefined;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly platform: NodeJS.Platform;
+  private readonly cwd: string;
   private sdkModule: Record<string, unknown> | null = null;
   private sdkPath: string | null = null;
+  private cliPath: string | null = null;
   private cliVersion: string | null = null;
   private clientInstance: any = null;
 
+  constructor(options: CopilotSdkEngineOptions = {}) {
+    this.sdkPaths = options.sdkPaths ?? DEFAULT_SDK_PATHS;
+    this.configuredCliPath = options.cliPath;
+    this.env = options.env ?? process.env;
+    this.platform = options.platform ?? process.platform;
+    this.cwd = options.cwd ?? process.cwd();
+  }
+
   async initialize(): Promise<SdkStatus> {
-    for (const candidate of DEFAULT_SDK_PATHS) {
+    this.cliPath = resolveCopilotCliPath({
+      explicitPath: this.configuredCliPath,
+      env: this.env,
+      platform: this.platform,
+      cwd: this.cwd,
+    });
+
+    for (const candidate of this.sdkPaths) {
       if (fs.existsSync(candidate)) {
         try {
           const mod = (await import(pathToFileURL(candidate).href)) as Record<string, unknown>;
@@ -46,7 +171,7 @@ export class CopilotSdkEngine {
     }
 
     try {
-      const { stdout } = await execFileAsync("copilot", ["--version"], { timeout: 5000 });
+      const { stdout } = await execFileAsync(this.cliPath ?? "copilot", ["--version"], { timeout: 5000 });
       const firstLine = stdout.trim().split(/\r?\n/)[0] || "";
       this.cliVersion = firstLine.replace(/^GitHub Copilot CLI\s*/i, "").replace(/\.$/, "") || firstLine;
     } catch {
@@ -56,6 +181,7 @@ export class CopilotSdkEngine {
     return {
       available: Boolean(this.sdkModule),
       sdkPath: this.sdkPath,
+      cliPath: this.cliPath,
       cliVersion: this.cliVersion,
     };
   }
@@ -64,6 +190,7 @@ export class CopilotSdkEngine {
     return {
       available: Boolean(this.sdkModule),
       sdkPath: this.sdkPath,
+      cliPath: this.cliPath,
       cliVersion: this.cliVersion,
     };
   }
@@ -89,9 +216,35 @@ export class CopilotSdkEngine {
       throw new Error("@github/copilot-sdk is not available on this host");
     }
     if (!this.clientInstance) {
-      const CopilotClientCtor = this.sdkModule.CopilotClient as new (opts?: unknown) => any;
-      this.clientInstance = new CopilotClientCtor();
-      await this.clientInstance.start();
+      const CopilotClientCtor = this.sdkModule.CopilotClient as new (
+        opts?: Record<string, unknown>
+      ) => any;
+      let clientOptions: Record<string, unknown> | undefined;
+      if (this.cliPath) {
+        const runtimeConnection = this.sdkModule.RuntimeConnection as
+          | { forStdio?: (opts: { path: string }) => unknown }
+          | undefined;
+        const connection =
+          typeof runtimeConnection?.forStdio === "function"
+            ? runtimeConnection.forStdio({ path: this.cliPath })
+            : { kind: "stdio", path: this.cliPath };
+        clientOptions = { connection };
+      }
+
+      const client = clientOptions ? new CopilotClientCtor(clientOptions) : new CopilotClientCtor();
+      try {
+        await client.start();
+      } catch (err) {
+        if (typeof client.stop === "function") {
+          try {
+            await client.stop();
+          } catch {
+            // Preserve the startup error.
+          }
+        }
+        throw err;
+      }
+      this.clientInstance = client;
     }
     return this.clientInstance;
   }
