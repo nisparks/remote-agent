@@ -22,7 +22,7 @@ function fixture(t: TestContext) {
   t.mock.method(bridge, "getStorageLocation", async () => root);
   t.mock.method(bridge, "registerProject", async (payload: Message) => {
     calls.push(payload);
-    return { ...project, containerKind: payload.type === "create_project_from_folder" ? "folder" : "repository" } satisfies DesktopProject;
+    return { ...project, containerKind: payload.type === "create_repository_from_folder" ? "folder" : "repository" } satisfies DesktopProject;
   });
   t.mock.method(bridge, "createWorkspace", async (p: DesktopProject, id: string, name: string) => {
     calls.push({ type: "workspace", project: p, id, name });
@@ -118,8 +118,8 @@ it("creates blank repositories, registered projects, HTTPS clones and existing f
     assert.ok(op.workspaceId);
   }
   assert.ok(fs.existsSync(path.join(f.root, "my-project")));
-  assert.ok(f.calls.some((c) => c.type === "init_project_from_path"));
-  const clone = f.calls.find((c) => c.type === "create_project_from_clone")!;
+  assert.ok(f.calls.some((c) => c.type === "init_repository_from_path"));
+  const clone = f.calls.find((c) => c.type === "create_repository_from_clone")!;
   assert.equal(clone.url, "https://github.com/octo/example.git");
   assert.equal(clone.github_account_id, "enterprise-account");
   assert.equal(f.calls.filter((c) => c.type === "workspace").length, 4);
@@ -216,7 +216,8 @@ it("handles uncorrelated inventory and final session confirmation from the deskt
   t.mock.method(bridge, "sendRaw", (payload: Message) => { sent.push(payload); return true; });
   const inventory = bridge.listProjects();
   assert.equal(sent[0].prefer_hydrated, undefined, "creation must not wait for remote repository hydration");
-  bridge.emit("desktop_message", { type: "project_list", projects: [
+  assert.equal(sent[0].type, "list_repositories");
+  bridge.emit("desktop_message", { type: "repository_list", repositories: [
     { id: "p", name: "P", mainRepoPath: os.tmpdir(), containerKind: "repository" },
     { id: "remote", name: "Remote", mainRepoPath: "remote://host/path", containerKind: "repository" },
   ] });
@@ -242,6 +243,17 @@ it("handles uncorrelated inventory and final session confirmation from the deskt
     bridge.createSession({ requestId: "r2", name: "Chat", permissionMode: "approve" as never }),
     /tool permissions/,
   );
+});
+
+it("registers repositories with the desktop 1.5 repository replies", async (t) => {
+  const bridge = new DesktopAppBridge();
+  const repository = { id: "p", name: "P", mainRepoPath: os.tmpdir(), containerKind: "repository" };
+  t.mock.method(bridge, "request", async (_p: Message, _timeout: number, done: (m: Message) => boolean) => {
+    assert.equal(done({ type: "repository_create_progress" }), false);
+    assert.equal(done({ type: "repository_created", repository }), true);
+    return { type: "repository_created", repository };
+  });
+  assert.deepEqual(await bridge.registerProject({ type: "create_repository_from_folder", path: os.tmpdir() }), repository);
 });
 
 it("authenticates creation routes, reports offline state and returns durable job status", async (t) => {

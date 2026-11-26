@@ -170,16 +170,16 @@ export class SessionCreationService {
           update("Creating a local Git project...");
           // Non-recursive creation deliberately refuses existing folders; never initialize over user data.
           fs.mkdirSync(op.path);
-          project = await this.bridge.registerProject({ type: "init_project_from_path", path: op.path });
+          project = await this.bridge.registerProject({ type: "init_repository_from_path", path: op.path });
         } else if (input.source === "folder") {
           if (!fs.statSync(input.path).isDirectory()) throw new Error("The desktop path is not a folder.");
           op.path = input.path;
           update("Opening the desktop folder...");
-          project = await this.bridge.registerProject({ type: "create_project_from_folder", path: input.path });
+          project = await this.bridge.registerProject({ type: "create_repository_from_folder", path: input.path });
         } else {
           update("Cloning the repository on the desktop. This may take a few minutes...");
           project = await this.bridge.registerProject({
-            type: "create_project_from_clone", url: input.url, github_account_id: input.accountId,
+            type: "create_repository_from_clone", url: input.url, github_account_id: input.accountId,
           });
         }
         op.projectId = project.id;

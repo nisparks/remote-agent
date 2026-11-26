@@ -55,6 +55,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+/** Desktop 1.5 renamed `project_list.projects` to `repository_list.repositories`; accept either. */
+function repositoryList(message: Record<string, unknown>): unknown[] | undefined {
+  if (message.type === "repository_list" && Array.isArray(message.repositories)) return message.repositories;
+  if (message.type === "project_list" && Array.isArray(message.projects)) return message.projects;
+  return undefined;
+}
+
 export class DesktopAppBridge extends EventEmitter {
   private ws: WebSocket | null = null;
   private connected = false;
@@ -513,10 +520,10 @@ export class DesktopAppBridge extends EventEmitter {
   async listProjects(): Promise<DesktopProject[]> {
     const reply = await this.waitForReply(
       // Creation only needs local identity/path fields. Hydration waits for remote GitHub metadata.
-      { type: "list_projects", request_id: crypto.randomUUID() },
-      (m) => m.type === "project_list" && Array.isArray(m.projects)
+      { type: "list_repositories", request_id: crypto.randomUUID() },
+      (m) => repositoryList(m) !== undefined
     );
-    return (reply.projects as unknown[]).flatMap((value) => {
+    return repositoryList(reply)!.flatMap((value) => {
       if (!value || typeof value !== "object") return [];
       const p = value as Record<string, unknown>;
       if (typeof p.id !== "string" || typeof p.name !== "string" || typeof p.mainRepoPath !== "string" ||
@@ -544,13 +551,13 @@ export class DesktopAppBridge extends EventEmitter {
   async getRepositoryTrust(projectId: string, workspaceId?: string): Promise<RepositoryTrustSnapshot> {
     // The unhydrated list reports "absent" even when the repository itself has never been trusted.
     const reply = await this.request(
-      { type: "list_projects", prefer_hydrated: true },
+      { type: "list_repositories", prefer_hydrated: true },
       30_000,
-      (m) => m.type === "project_list" && m.hydration_complete !== false
+      (m) => repositoryList(m) !== undefined && m.hydration_complete !== false
     );
-    const project = Array.isArray(reply.projects)
-      ? reply.projects.find((p): p is Record<string, unknown> => isRecord(p) && p.id === projectId)
-      : undefined;
+    const repositories = repositoryList(reply) ??
+      (Array.isArray(reply.repositories) ? reply.repositories : Array.isArray(reply.projects) ? reply.projects : []);
+    const project = repositories.find((p): p is Record<string, unknown> => isRecord(p) && p.id === projectId);
     if (!project || typeof project.name !== "string" || typeof project.mainRepoPath !== "string") {
       throw new Error("The desktop did not return this repository. Refresh Tools.");
     }
@@ -567,7 +574,7 @@ export class DesktopAppBridge extends EventEmitter {
         10_000,
         (m) => m.type === "workspace_run_config"
       );
-      if (workspace.project_id !== projectId || workspace.workspace_id !== workspaceId || !isRecord(workspace.run_config)) {
+      if ((workspace.repository_id ?? workspace.project_id) !== projectId || workspace.workspace_id !== workspaceId || !isRecord(workspace.run_config)) {
         throw new Error("The desktop returned a different workspace. Close and reopen Tools.");
       }
       if (typeof project.runConfigTrustKey === "string" && project.runConfigTrustKey !== workspace.run_config.trustKey) {
@@ -608,7 +615,7 @@ export class DesktopAppBridge extends EventEmitter {
         throw new DesktopConflictError("Repository trust changed. Refresh Tools and review it again before accepting.");
       }
       const reply = await this.request({
-        type: "accept_repo_config", project_id: projectId, host_id: "local",
+        type: "accept_repo_config", repository_id: projectId, project_id: projectId, host_id: "local",
         session_id: sessionId, workspace_id: workspaceId, sha256,
         trust_all_future_changes: true,
       }, 30_000, (m) => m.type === "command_result");
@@ -626,11 +633,14 @@ export class DesktopAppBridge extends EventEmitter {
 
   async registerProject(payload: Record<string, unknown>): Promise<DesktopProject> {
     const reply = await this.request({ ...payload, open_session: false }, 300_000,
-      (m) => ["project_created", "project_create_failed", "project_requires_init"].includes(String(m.type)));
-    if (reply.type !== "project_created") {
-      throw new Error(String(reply.message || "The desktop could not register this project."));
+      (m) => [
+        "repository_created", "repository_create_failed", "repository_requires_init",
+        "project_created", "project_create_failed", "project_requires_init",
+      ].includes(String(m.type)));
+    if (reply.type !== "repository_created" && reply.type !== "project_created") {
+      throw new Error(String(reply.message || reply.error || "The desktop could not register this project."));
     }
-    const p = reply.project as Partial<DesktopProject> | undefined;
+    const p = (reply.repository ?? reply.project) as Partial<DesktopProject> | undefined;
     if (!p?.id || !p.name || !p.mainRepoPath || !["repository", "folder"].includes(String(p.containerKind))) {
       throw new Error("Desktop returned an incomplete project. Check its repository list before trying again.");
     }
@@ -642,7 +652,7 @@ export class DesktopAppBridge extends EventEmitter {
     let ready = false;
     await this.waitForReply({
       type: project.containerKind === "folder" ? "create_folder_workspace" : "create_worktree_workspace",
-      project_id: project.id, workspace_id: requestId, request_id: requestId, name, defer_init: false,
+      repository_id: project.id, project_id: project.id, workspace_id: requestId, request_id: requestId, name, defer_init: false,
     }, (m) => {
       if (m.type === "workspace_created" && m.request_id === requestId) {
         const w = m.workspace as Record<string, unknown> | undefined;

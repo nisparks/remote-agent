@@ -166,9 +166,10 @@ it("reads hydrated trust and binds the review to the active workspace", async (t
   const { bridge, sent } = connectedBridge(t);
   const reading = bridge.getRepositoryTrust("project", "workspace");
   assert.equal(sent[0].prefer_hydrated, true);
-  receive(bridge, { type: "project_list", request_id: sent[0].request_id, hydration_complete: false, projects: [] });
+  assert.equal(sent[0].type, "list_repositories");
+  receive(bridge, { type: "repository_list", request_id: sent[0].request_id, hydration_complete: false, repositories: [] });
   assert.equal(sent.length, 1, "an unhydrated absent status is not a trust decision");
-  receive(bridge, { type: "project_list", request_id: sent[0].request_id, hydration_complete: true, projects: [{
+  receive(bridge, { type: "repository_list", request_id: sent[0].request_id, hydration_complete: true, repositories: [{
     id: "project", name: "Mesh <to> Solid", mainRepoPath: untrustedRepository.repositoryPath,
     runConfigTrustKey: "trust-generation",
     repoConfigTrustByHost: [{
@@ -180,7 +181,7 @@ it("reads hydrated trust and binds the review to the active workspace", async (t
   assert.equal(sent[1].type, "get_workspace_run_config");
   assert.equal(sent[1].workspace_id, "workspace");
   receive(bridge, {
-    type: "workspace_run_config", request_id: sent[1].request_id, project_id: "project", workspace_id: "workspace",
+    type: "workspace_run_config", request_id: sent[1].request_id, repository_id: "project", workspace_id: "workspace",
     run_config: { trustKey: "trust-generation", repoConfigTrust: {
       status: "repository_untrusted", currentSha256: untrustedRepository.sha256,
     } },
@@ -198,7 +199,7 @@ it("rejects foreign, inconsistent, and incomplete repository review snapshots", 
     project_id: "other-project", workspace_id: "workspace", run_config: { trustKey: "v1" },
   };
   t.mock.method(bridge, "request", async (payload: Message) =>
-    payload.type === "list_projects" ? { projects: [project] } : workspace);
+    payload.type === "list_repositories" ? { repositories: [project] } : workspace);
   await assert.rejects(bridge.getRepositoryTrust("project", "workspace"), /different workspace/);
   workspace = { project_id: "project", workspace_id: "workspace", run_config: { trustKey: "v0" } };
   await assert.rejects(bridge.getRepositoryTrust("project", "workspace"), /changed while loading/);
@@ -241,7 +242,7 @@ it("accepts only the reviewed repository snapshot and confirms persistent native
     DesktopConflictError
   );
   assert.deepEqual({ ...sent[0], request_id: undefined }, {
-    type: "accept_repo_config", project_id: "project", host_id: "local", session_id: "s",
+    type: "accept_repo_config", repository_id: "project", project_id: "project", host_id: "local", session_id: "s",
     workspace_id: "workspace", sha256: snapshot.sha256, trust_all_future_changes: true, request_id: undefined,
   });
   snapshot = { ...snapshot, status: "absent", hasTrustGrant: true, trustAllFutureChanges: true, canAccept: false };
