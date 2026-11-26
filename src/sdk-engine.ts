@@ -39,6 +39,13 @@ export interface SdkStatus {
   cliVersion: string | null;
 }
 
+export interface SdkModelSelection {
+  model: string;
+  reasoningEffort?: string;
+  contextTier?: string;
+  autoTier?: string;
+}
+
 function getEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
   const direct = env[name];
   if (direct !== undefined) return direct;
@@ -208,6 +215,60 @@ export class CopilotSdkEngine {
     return undefined;
   }
 
+  private normalizeModelSnapshot(
+    snapshot: Record<string, unknown> | null | undefined,
+    fallback: SdkModelSelection
+  ): SdkModelSelection {
+    const model =
+      (typeof snapshot?.modelId === "string" && snapshot.modelId) ||
+      (typeof snapshot?.model === "string" && snapshot.model) ||
+      fallback.model;
+    const inference =
+      snapshot && typeof snapshot.inference === "object"
+        ? (snapshot.inference as Record<string, unknown>)
+        : null;
+    const contextTier =
+      (typeof snapshot?.contextTier === "string" && snapshot.contextTier) ||
+      (typeof inference?.contextTier === "string" && inference.contextTier) ||
+      fallback.contextTier;
+    const reasoningEffort =
+      (typeof snapshot?.reasoningEffort === "string" && snapshot.reasoningEffort) ||
+      (typeof inference?.reasoningEffort === "string" && inference.reasoningEffort) ||
+      fallback.reasoningEffort;
+    const autoTier =
+      (typeof snapshot?.autoTier === "string" && snapshot.autoTier) ||
+      (typeof snapshot?.autoTierIdCompat === "string" && snapshot.autoTierIdCompat) ||
+      fallback.autoTier;
+
+    if (model === "auto") {
+      return { model, autoTier };
+    }
+    return {
+      model,
+      reasoningEffort,
+      contextTier: contextTier || "default",
+    };
+  }
+
+  private async resumeSession(params: {
+    sessionId: string;
+    cwd?: string;
+    onEvent?: (event: Record<string, unknown>) => void;
+  }): Promise<any> {
+    const client = await this.ensureClient();
+    const approveAll = this.sdkModule?.approveAll as unknown;
+    const mcpServers = this.loadMcpConfig();
+    const session = await client.resumeSession(params.sessionId, {
+      workingDirectory: params.cwd,
+      mcpServers,
+      onPermissionRequest: typeof approveAll === "function" ? approveAll : undefined,
+    });
+    if (params.onEvent && typeof session.on === "function") {
+      session.on((ev: Record<string, unknown>) => params.onEvent!(ev));
+    }
+    return session;
+  }
+
   private async ensureClient(): Promise<any> {
     if (!this.sdkModule) {
       await this.initialize();
@@ -256,21 +317,7 @@ export class CopilotSdkEngine {
     attachmentPaths?: string[];
     onEvent?: (event: Record<string, unknown>) => void;
   }): Promise<{ messageId?: string; method: "copilot-sdk" }> {
-    const client = await this.ensureClient();
-    const approveAll = this.sdkModule?.approveAll as unknown;
-    const mcpServers = this.loadMcpConfig();
-
-    const session = await client.resumeSession(params.sessionId, {
-      workingDirectory: params.cwd,
-      mcpServers,
-      onPermissionRequest: typeof approveAll === "function" ? approveAll : undefined,
-    });
-
-    if (params.onEvent && typeof session.on === "function") {
-      session.on((ev: Record<string, unknown>) => {
-        params.onEvent!(ev);
-      });
-    }
+    const session = await this.resumeSession(params);
 
     const attachments = (params.attachmentPaths || []).map((p) => ({
       type: "file",
@@ -284,6 +331,60 @@ export class CopilotSdkEngine {
     });
 
     return { messageId, method: "copilot-sdk" };
+  }
+
+  async setSessionModel(params: {
+    sessionId: string;
+    selection: SdkModelSelection;
+    cwd?: string;
+    onEvent?: (event: Record<string, unknown>) => void;
+  }): Promise<SdkModelSelection & { method: "copilot-sdk" }> {
+    const session = await this.resumeSession(params);
+    try {
+      if (params.selection.model === "auto") {
+        if (typeof session.setModel === "function") {
+          await session.setModel("auto");
+        } else {
+          await session.rpc?.model?.switchTo?.({ modelId: "auto" });
+        }
+        if (params.selection.autoTier) {
+          if (typeof session.setAutoTier === "function") {
+            await session.setAutoTier(params.selection.autoTier);
+          } else {
+            await session.rpc?.model?.switchAutoTier?.({ autoTier: params.selection.autoTier });
+          }
+        }
+      } else {
+        const options: Record<string, string> = {};
+        if (params.selection.reasoningEffort) options.reasoningEffort = params.selection.reasoningEffort;
+        if (params.selection.contextTier) options.contextTier = params.selection.contextTier;
+        if (typeof session.setModel === "function") {
+          await session.setModel(
+            params.selection.model,
+            Object.keys(options).length > 0 ? options : undefined
+          );
+        } else {
+          await session.rpc?.model?.switchTo?.({ modelId: params.selection.model, ...options });
+        }
+      }
+
+      let snapshot: Record<string, unknown> | null = null;
+      try {
+        snapshot = ((await session.rpc?.model?.getCurrent?.()) ?? null) as Record<string, unknown> | null;
+      } catch {
+        // Use the requested values when the snapshot can't be read.
+      }
+      const selection = this.normalizeModelSnapshot(snapshot, params.selection);
+      return { ...selection, method: "copilot-sdk" };
+    } finally {
+      if (typeof session.disconnect === "function") {
+        try {
+          await session.disconnect();
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
+    }
   }
 
   async stop(): Promise<void> {

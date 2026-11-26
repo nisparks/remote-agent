@@ -22,7 +22,7 @@ import {
   type ModelCatalog,
   type ModelSelection,
 } from "./model-catalog.js";
-import { CopilotSdkEngine } from "./sdk-engine.js";
+import { CopilotSdkEngine, type SdkModelSelection } from "./sdk-engine.js";
 import { SessionStateStore } from "./session-store.js";
 import { CreationError, SessionCreationService } from "./session-creation.js";
 import { TlsManager } from "./tls.js";
@@ -2525,9 +2525,63 @@ export class RemoteAgentServer {
             return;
           }
           if (!this.bridge.isConnected()) {
-            this.sendJson(res, 503, {
-              error: "The desktop Copilot app isn't connected, so the model can't be changed right now.",
-            });
+            const current = this.currentModelChoice(sessionId);
+            const model = patch.model || current?.model;
+            if (!model) {
+              this.sendJson(res, 404, {
+                error: "No model is recorded for this session yet, so it can't be changed from here.",
+              });
+              return;
+            }
+            const selection: SdkModelSelection = model === "auto"
+              ? {
+                  model: "auto",
+                  autoTier: patch.autoTier || (current?.model === "auto" ? current.autoTier : undefined),
+                }
+              : {
+                  model,
+                  reasoningEffort:
+                    patch.reasoningEffort !== undefined
+                      ? patch.reasoningEffort
+                      : current?.model === model
+                        ? current.reasoningEffort
+                        : undefined,
+                  contextTier:
+                    patch.contextTier !== undefined
+                      ? patch.contextTier
+                      : current?.model === model
+                        ? current.contextTier
+                        : "default",
+                };
+            const summary = this.store.listSessions().find((session) => session.id === sessionId);
+            try {
+              const applied = await this.sdk.setSessionModel({
+                sessionId,
+                selection,
+                cwd: summary?.cwd,
+                onEvent: (event) => this.forwardSessionEvent(sessionId, event as Record<string, unknown>),
+              });
+              this.afterModelChange();
+              this.sendJson(res, 200, {
+                ok: true,
+                model: applied.model,
+                reasoningEffort: applied.reasoningEffort,
+                contextTier: applied.contextTier,
+                autoTier: applied.autoTier,
+                queued: false,
+                adjustments: [
+                  "Changed through standalone SDK fallback because the desktop app is disconnected.",
+                ],
+                mode: body.mode,
+                method: applied.method,
+              });
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              logEvent("warn", "sdk model switch failed", { sessionId, model: selection.model, error: message });
+              this.sendJson(res, 502, {
+                error: `The standalone SDK couldn't change the model: ${message}`,
+              });
+            }
             return;
           }
 

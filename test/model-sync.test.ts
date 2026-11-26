@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { it } from "node:test";
 import { WebSocket } from "ws";
 import { DesktopAppBridge } from "../src/desktop-bridge.js";
+import { CopilotSdkEngine } from "../src/sdk-engine.js";
 import { SessionStateStore } from "../src/session-store.js";
 import { RemoteAgentServer } from "../src/server.js";
 import type { ModelCatalog, ModelPickerView } from "../src/model-catalog.js";
@@ -26,6 +27,67 @@ function notification(ws: WebSocket, type: string) {
     ws.on("message", read);
   });
 }
+
+it("changes session models through SDK fallback when the desktop bridge is disconnected", async (t) => {
+  const calls: Array<Record<string, unknown>> = [];
+  t.mock.method(DesktopAppBridge.prototype, "start", () => {});
+  t.mock.method(DesktopAppBridge.prototype, "isConnected", () => false);
+  t.mock.method(CopilotSdkEngine.prototype, "initialize", async () => ({
+    available: true,
+    sdkPath: "fake",
+    cliPath: "fake",
+    cliVersion: "1",
+  }));
+  t.mock.method(CopilotSdkEngine.prototype, "setSessionModel", async (params) => {
+    calls.push(params as unknown as Record<string, unknown>);
+    return { method: "copilot-sdk", model: "auto", autoTier: "hydrafusion" };
+  });
+  t.mock.method(SessionStateStore.prototype, "listSessions", () => ([
+    {
+      id: "fallback-session",
+      workspaceId: "fallback-session",
+      title: "Fixture",
+      sessionType: "project",
+      isRunning: false,
+      activityStatus: "idle",
+      mode: "interactive",
+      model: "auto",
+      contextTier: "default",
+      autoTier: "balance",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      counts: { turns: 0, artifacts: 0, images: 0, models3d: 0, todos: 0, todosDone: 0 },
+    },
+  ]));
+  t.mock.method(SessionStateStore.prototype, "getSessionModelConfig", () => ({
+    model: "auto",
+    contextTier: "default",
+  }));
+  t.mock.method(SessionStateStore.prototype, "getRecordedModelState", () => ({
+    model: "auto",
+    contextTier: "default",
+    autoTier: "balance",
+  }));
+
+  const server = new RemoteAgentServer({
+    port: 0, host: "127.0.0.1", customToken: "sdk-model-fixture",
+    allowLocalhostBypass: false, enableWanAutoStart: false,
+  });
+  const { port } = await server.start();
+  t.after(() => server.stop());
+  const response = await fetch(`http://127.0.0.1:${port}/api/sessions/fallback-session/config`, {
+    method: "POST",
+    headers: { Authorization: "Bearer sdk-model-fixture", "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "auto", autoTier: "hydrafusion" }),
+  });
+  assert.equal(response.status, 200, await response.clone().text());
+  const body = await response.json() as { method?: string; adjustments?: string[]; autoTier?: string };
+  assert.equal(body.method, "copilot-sdk");
+  assert.equal(body.autoTier, "hydrafusion");
+  assert.match(String(body.adjustments?.[0] || ""), /standalone SDK fallback/i);
+  assert.equal(calls.length, 1);
+  assert.equal((calls[0].selection as { autoTier?: string }).autoTier, "hydrafusion");
+});
 
 it("turns on Copilot Fusion with its levels for a session the desktop hasn't loaded yet", async (t) => {
   const account = {

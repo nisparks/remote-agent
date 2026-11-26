@@ -93,4 +93,54 @@ export class CopilotClient {
     assert.ok(fakeSdk.calls.some((call) => call.type === "send"));
     assert.ok(fakeSdk.calls.some((call) => call.type === "stop"));
   });
+
+  it("changes session models through the SDK fallback and disconnects cleanly", async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-agent-sdk-model-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const sdkPath = path.join(dir, "fake-sdk.mjs");
+    fs.writeFileSync(
+      sdkPath,
+      `
+export const calls = [];
+export class CopilotClient {
+  async start() { calls.push({ type: "start" }); }
+  async resumeSession(sessionId) {
+    calls.push({ type: "resume", sessionId });
+    return {
+      async setModel(model, options) { calls.push({ type: "setModel", model, options }); },
+      async setAutoTier(autoTier) { calls.push({ type: "setAutoTier", autoTier }); },
+      rpc: { model: { async getCurrent() {
+        calls.push({ type: "getCurrent" });
+        return { modelId: "auto", autoTier: "hydrafusion-max" };
+      } } },
+      async disconnect() { calls.push({ type: "disconnect" }); },
+    };
+  }
+  async stop() { calls.push({ type: "stop" }); }
+}
+`
+    );
+
+    const engine = new CopilotSdkEngine({
+      sdkPaths: [sdkPath],
+      cliPath: process.execPath,
+      env: { ...process.env, COPILOT_CLI_PATH: process.execPath },
+    });
+    await engine.initialize();
+    const result = await engine.setSessionModel({
+      sessionId: "session-model",
+      selection: { model: "auto", autoTier: "balance" },
+    });
+    await engine.stop();
+
+    const fakeSdk = (await import(pathToFileURL(sdkPath).href)) as {
+      calls: Array<{ type: string; model?: string; autoTier?: string }>;
+    };
+    assert.equal(result.method, "copilot-sdk");
+    assert.equal(result.model, "auto");
+    assert.equal(result.autoTier, "hydrafusion-max");
+    assert.ok(fakeSdk.calls.some((call) => call.type === "setModel" && call.model === "auto"));
+    assert.ok(fakeSdk.calls.some((call) => call.type === "setAutoTier" && call.autoTier === "balance"));
+    assert.ok(fakeSdk.calls.some((call) => call.type === "disconnect"));
+  });
 });
