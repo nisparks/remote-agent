@@ -17,6 +17,9 @@ Monitor, inspect (high-res images, 3D `.stl` meshes, Markdown docs, and Git diff
 | **⏳ Queued Steering Visibility** | Prompts sent while a session is busy (`Immediate Steer` or `Queue for Next Turn`) appear immediately in the stream as **`You • ⏳ QUEUED STEERING • WILL ADMIT AT NEXT STEP`** until admitted by the Desktop agent. |
 | **✅ Delivery Confirmation** | Every message (and any answer, plan response or review batch that has to wake an idle session) waits up to 20 s for the Desktop app to confirm it took it, loading the session first if needed. If the Desktop refuses it, the phone says why and puts your text and attachments back in the composer to resend; if it doesn't answer in time, the message stays marked **Desktop hasn't confirmed this yet**. |
 | **🖼️ Pinch-to-Zoom Lightbox & Touch Markup Studio** | Tap any image or CAD render to open in **🔍 Zoom / Pan Mode** (2-finger pinch-zoom up to `8×`, 1-finger pan, double-tap `2.5×`). Tap **`✏️ Annotate`** to draw freehand redlines and send the annotated PNG straight into the active Copilot session. |
+| **Video, audio & published replies** | Desktop `publish_chat_update` replies retain their message, attachment titles, images, videos, documents, comparison images and links in the Stream. Tap a video or audio card for native playback with seeking and download. MP4/WebM/MOV and MP3/WAV/M4A/OGG/FLAC are recognized; actual playback depends on the device's codecs. New files take priority in large galleries. |
+| **Desktop Panels** | The **Panels** tab shows open editor files, browser links, text-based canvases, and read-only widgets. Editor files use the same media, Markdown, image, STL and document viewers as artifacts. Canvas events refresh the phone and open panels are recovered from Desktop's persisted state after reconnect. |
+| **Full Desktop window view** | **Panels → View Copilot Desktop window** displays opt-in, read-only window snapshots, including custom canvases, browser previews, terminals, diagrams and any other UI currently visible in Copilot. Captures only the connected GitHub Copilot window, never the screen or another application. No clicks/keys are forwarded. |
 | **🧊 Interactive 3D `.stl` CAD Viewer** | Built-in binary & ASCII `.stl` mesh parser with 60fps touch orbit, pinch-to-zoom, pan, wireframe toggle, and 1-tap 3D snapshot annotation. |
 | **📲 1-Tap Over-The-Air `.apk` / `.exe` Updates** | Automatically indexes build outputs (`releases/`, `app/build/outputs/apk/`) per session and renders **`⬇ INSTALL APK`** cards inline in chat and in the Artifacts tab. |
 | **🎛️ Full Model, Reasoning & Context Control** | The composer's model picker mirrors the desktop app's own: the **Copilot Fusion** toggle and effort levels (`Standard` / `High` / `Max`), individual models, reasoning efforts, and long-context windows come live from the desktop app for each session (`GET /api/sessions/:id/models`), so new models appear without an update. Switch them, plus Execution Mode (`Interactive`, `Plan`, `Autopilot`), from the mobile composer bar (`POST /api/sessions/:id/config`). |
@@ -27,6 +30,16 @@ Monitor, inspect (high-res images, 3D `.stl` meshes, Markdown docs, and Git diff
 | **🔒 Single-Port HTTP + Let's Encrypt HTTPS** | Multiplexes both `http://` (`ws://`) and `https://` (`wss://`) on port `4321` via first-byte TLS inspection (`src/tls.ts`), supporting both local LAN Wi-Fi and encrypted WAN access. |
 
 ---
+
+### Mobile viewing boundaries
+
+Published files are read from the receiving session's captured Library, not a child session's original worktree. Videos stream with HTTP byte ranges (including through a peer desktop), so seeking does not download the whole file into server memory. Playback continues through conversation refreshes and stops when the viewer closes. Android inline playback uses the existing app; fullscreen playback requires the updated APK.
+
+Native content viewers are session-specific. For anything that cannot be rendered natively, the **Full Desktop view** shows the actual Copilot window as JPEG snapshots about every two seconds. It requires the updated Windows helper and an open, non-minimized Copilot window; Windows capture errors are shown explicitly, without whole-screen fallback. It shows whichever session/panel is currently visible on Desktop, does not select a session for you, and is not smooth video streaming. Capture starts only when you tap View, pauses when the page is hidden, and stops on close or a session switch. Frames are not retained on disk after the response.
+
+Custom extension controls, terminal input, browser login/cookie state, and widget editing remain in Desktop. Public browser links open on the phone; desktop-local URLs such as `127.0.0.1` are labelled rather than incorrectly opened on the phone (use Full Desktop view to see them). Published browser screenshots remain viewable. Unsupported or missing attachments display a notice instead of vanishing.
+
+Markdown previews render text, tables and images; local image/link targets must stay inside the document's directory. HTML is a **script-disabled, sandboxed** preview, not an embedded app. PDF preview depends on the browser (Download is always available). Other binary/CAD formats download rather than being decoded as text. Files with unsupported codecs can be downloaded for another player.
 
 ## ⚡ 5-Minute Onboarding Guide
 

@@ -1648,6 +1648,27 @@ button.composer-icon-btn:focus-visible {
   font-size: 12.5px;
 }
 
+.desktop-panels { display: flex; flex-direction: column; gap: 12px; }
+.shared-content { border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-top: 8px; min-width: 0; overflow-wrap: anywhere; }
+.shared-content > .btn { display: inline-block; margin: 8px 0; }
+.content-notice { color: var(--text-secondary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.panel-text { white-space: pre-wrap; overflow: auto; max-height: 50dvh; font-size: 12px; }
+.widget-item { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }
+.document-image { max-width: 100%; height: auto; }
+.rendered-document { white-space: normal; font-family: inherit; line-height: 1.55; }
+.media-card { background: var(--bg-card); color: var(--text-primary); padding: 0; text-align: left; cursor: pointer; }
+.media-play-icon { font-size: 36px; color: var(--accent); }
+.media-viewer { overflow: auto; gap: 12px; padding-bottom: calc(12px + var(--safe-bottom)); }
+.media-viewer [hidden], #downloadMediaBtn[hidden] { display: none !important; }
+.media-viewer video { width: 100%; max-height: calc(100dvh - 180px); background: #000; }
+.media-viewer audio { width: min(100%, 700px); }
+.desktop-window-viewport { flex: 1; min-height: 0; width: 100%; overflow: auto; }
+.desktop-window-image { display: block; width: 100%; height: auto; max-width: none; }
+.desktop-window-zoom { display: flex; gap: 8px; }
+.media-viewer iframe, .doc-viewer-content iframe { width: 100%; min-height: 65dvh; border: 0; background: #fff; }
+#mediaModalTitle { overflow-wrap: anywhere; font-size: 14px; }
+#mediaModal .modal-header { padding-top: calc(10px + var(--safe-top)); }
+
 .qr-card {
   background: var(--bg-card);
   border: 1px solid var(--border);

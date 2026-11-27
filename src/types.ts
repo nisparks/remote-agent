@@ -31,7 +31,7 @@ export interface RepositoryTrustSnapshot {
   canAccept: boolean;
 }
 
-export type ArtifactCategory = "image" | "3d" | "document" | "data" | "code" | "other";
+export type ArtifactCategory = "image" | "video" | "audio" | "3d" | "document" | "data" | "code" | "other";
 
 export interface ArtifactItem {
   id: string;
@@ -44,6 +44,28 @@ export interface ArtifactItem {
   updatedAt: string;
   source: "session-files" | "checkpoint" | "referenced" | "workspace";
   url: string;
+}
+
+export interface SharedContentItem {
+  id: string;
+  kind: string;
+  title: string;
+  description?: string;
+  files: ArtifactItem[];
+  url?: string;
+  unavailableReason?: string;
+}
+
+export interface CanvasItem extends SharedContentItem {
+  canvasId: string;
+  instanceId: string;
+  text?: string;
+}
+
+export interface DesktopWidget {
+  type: string;
+  loading: boolean;
+  data: unknown;
 }
 
 export interface PendingUserInput {
@@ -142,6 +164,7 @@ export interface ConversationTurn {
   isStreaming?: boolean;
   toolCalls: ToolCallItem[];
   artifacts: ArtifactItem[];
+  attachments?: SharedContentItem[];
 }
 
 export interface SessionTodoItem {

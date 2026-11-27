@@ -90,4 +90,11 @@ it("streams live progress only to phones viewing that session, without raw event
   assert.equal(permissions[0].event.data.requestId, "permission-1");
   assert.equal(permissions[0].event.data.permissionRequest, undefined, "full permission details are fetched over the authenticated API");
   assert.equal(elsewhere.received.filter((m) => m.event?.type?.startsWith("permission.")).length, 0);
+
+  emit({ type: "session.canvas.recorded", data: { instanceId: "editor", canvasId: "editor", input: { content: "large input".repeat(1000) } } });
+  await sleep(100);
+  const canvas = viewer.received.find((m) => m.event?.type === "session.canvas.recorded");
+  assert.equal(canvas?.event.data.instanceId, "editor");
+  assert.equal(canvas?.event.data.input, undefined);
+  assert.ok(!elsewhere.received.some((m) => m.event?.type === "session.canvas.recorded"));
 });

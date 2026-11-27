@@ -7,10 +7,13 @@ import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { DETAIL_EVENT_TYPES, EventLogIndexer, JsonlLineScanner, fileIdentity } from "./event-log.js";
 import { applyPermissionEvent } from "./permissions.js";
+import { canvasContent, chatUpdate, pathInside, sharedContent } from "./desktop-content.js";
 import { modelsFromAppState, type CatalogModel, type DesktopModelPreferences } from "./model-catalog.js";
 import type {
   ArtifactCategory,
   ArtifactItem,
+  CanvasItem,
+  DesktopWidget,
   ConversationTurn,
   CopilotQuotaStatus,
   DetachedShellItem,
@@ -68,6 +71,17 @@ const EXTENSION_MIME_MAP: Record<string, { category: ArtifactCategory; mime: str
   ".gif": { category: "image", mime: "image/gif" },
   ".svg": { category: "image", mime: "image/svg+xml" },
   ".bmp": { category: "image", mime: "image/bmp" },
+  ".mp4": { category: "video", mime: "video/mp4" },
+  ".m4v": { category: "video", mime: "video/mp4" },
+  ".webm": { category: "video", mime: "video/webm" },
+  ".mov": { category: "video", mime: "video/quicktime" },
+  ".ogv": { category: "video", mime: "video/ogg" },
+  ".mp3": { category: "audio", mime: "audio/mpeg" },
+  ".wav": { category: "audio", mime: "audio/wav" },
+  ".m4a": { category: "audio", mime: "audio/mp4" },
+  ".aac": { category: "audio", mime: "audio/aac" },
+  ".ogg": { category: "audio", mime: "audio/ogg" },
+  ".flac": { category: "audio", mime: "audio/flac" },
   ".stl": { category: "3d", mime: "model/stl" },
   ".obj": { category: "3d", mime: "model/obj" },
   ".step": { category: "3d", mime: "application/step" },
@@ -301,6 +315,7 @@ export class SessionStateStore {
       data: {
         turns: ConversationTurn[];
         artifacts: ArtifactItem[];
+        canvases: CanvasItem[];
         subAgents: SubAgentItem[];
         detachedShells: DetachedShellItem[];
         awaitingUserInput: PendingUserInput | null;
@@ -362,6 +377,44 @@ export class SessionStateStore {
     } else {
       this.quickCountsCache.clear();
       this.sessionDetailCache.clear();
+    }
+  }
+
+  invalidateArtifactCache(sessionId: string): void {
+    this.sessionDetailCache.delete(sessionId);
+    this.artifactPathCache.clear();
+  }
+
+  getSessionPanels(sessionId: string, cwd: string | undefined, recorded: CanvasItem[] = []): {
+    canvases: CanvasItem[]; widgets: DesktopWidget[]; panelsError?: string;
+  } {
+    if (!fs.existsSync(DATA_DB_PATH)) return { canvases: recorded, widgets: [] };
+    try {
+      const db = new DatabaseSync(DATA_DB_PATH, { readOnly: true });
+      try {
+        const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => row.name));
+        const filesDir = path.join(SESSION_STATE_DIR, sessionId, "files");
+        const context = {
+          sessionId, cwd, filesDir,
+          addFile: (filePath: string): ArtifactItem | null => {
+            const allowed = this.resolveAllowedArtifactFile(sessionId, filePath);
+            if (!allowed || !(pathInside(filesDir, allowed.resolved) || (cwd && pathInside(cwd, allowed.resolved)))) return null;
+            return this.buildArtifactItem(sessionId, allowed.resolved, "referenced", filesDir, allowed);
+          },
+        };
+        const canvases = tables.has("session_open_canvases")
+          ? db.prepare("SELECT payload FROM session_open_canvases WHERE session_id=? ORDER BY sort_order LIMIT 100").all(sessionId)
+            .map((row) => canvasContent(JSON.parse(String(row.payload)), context)).filter((item): item is CanvasItem => item !== null)
+          : recorded;
+        const widgets: DesktopWidget[] = tables.has("widget_states")
+          ? db.prepare("SELECT widget_type, loading, data_json FROM widget_states WHERE session_id=? AND active=1 LIMIT 20").all(sessionId)
+            .map((row) => ({ type: String(row.widget_type), loading: Boolean(row.loading), data: JSON.parse(String(row.data_json || "null")) }))
+          : [];
+        return { canvases, widgets };
+      } finally { db.close(); }
+    } catch (error) {
+      console.error("Desktop panels could not be read:", error instanceof Error ? error.message : error);
+      return { canvases: recorded, widgets: [], panelsError: "Desktop panels could not be refreshed. Showing recorded canvases." };
     }
   }
 
@@ -1526,6 +1579,7 @@ export class SessionStateStore {
   getSessionConversationAndArtifacts(sessionId: string, cwd?: string): {
     turns: ConversationTurn[];
     artifacts: ArtifactItem[];
+    canvases: CanvasItem[];
     subAgents: SubAgentItem[];
     detachedShells: DetachedShellItem[];
     awaitingUserInput: PendingUserInput | null;
@@ -1640,7 +1694,7 @@ export class SessionStateStore {
         return artifactsByPath.get(normalizedKey)!;
       }
       const allowed = this.resolveAllowedArtifactFile(sessionId, fullPath);
-      if (!allowed) return null;
+      if (!allowed || !isPathOwnedBySession(allowed.resolved)) return null;
       const item = this.buildArtifactItem(sessionId, allowed.resolved, source, baseDir, allowed);
       if (item) {
         artifactsByPath.set(normalizedKey, item);
@@ -1652,7 +1706,12 @@ export class SessionStateStore {
     const walkSessionFiles = (dir: string, source: ArtifactItem["source"], baseDir: string, depth = 0) => {
       if (depth > 4 || artifactsByPath.size >= 600 || !fs.existsSync(dir)) return;
       try {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        // Visit newest branches first: a large Library must not crowd out the latest deliverable.
+        const entries = fs.readdirSync(dir, { withFileTypes: true })
+          .filter((entry) => !entry.name.startsWith(".") && !IGNORED_ARTIFACT_DIRS.has(entry.name) && (entry.isFile() || entry.isDirectory()))
+          .map((entry) => ({ entry, modified: fs.statSync(path.join(dir, entry.name), { throwIfNoEntry: false })?.mtimeMs || 0 }))
+          .sort((a, b) => b.modified - a.modified);
+        for (const { entry } of entries) {
           if (artifactsByPath.size >= 600) break;
           if (entry.name.startsWith(".") || IGNORED_ARTIFACT_DIRS.has(entry.name)) continue;
           const full = path.join(dir, entry.name);
@@ -1686,6 +1745,11 @@ export class SessionStateStore {
     }
 
     const turns: ConversationTurn[] = [];
+    const canvases = new Map<string, CanvasItem>();
+    const contentContext = () => ({
+      sessionId, filesDir, cwd: sessionCwd,
+      addFile: (filePath: string) => addArtifact(filePath, "referenced", sessionCwd),
+    });
     const toolCallsById = new Map<string, ToolCallItem>();
     const toolCallOwnerTurn = new Map<string, ConversationTurn>();
     const subAgentsByCallId = new Map<string, SubAgentItem>();
@@ -1704,7 +1768,7 @@ export class SessionStateStore {
       if (!textOrJson) return [];
       const found: ArtifactItem[] = [];
       const seen = new Set<string>();
-      const regex = /([A-Za-z]:\\(?:\\\\|[^"'\s<>|?*])+?\.(?:png|jpg|jpeg|webp|gif|svg|stl|obj|step|stp|f3d|3mf|apk|aab|exe|zip|pdf|md|json|csv|patch))/gi;
+      const regex = /([A-Za-z]:\\(?:\\\\|[^"'\s<>|?*])+?\.(?:png|jpg|jpeg|webp|gif|svg|stl|obj|step|stp|f3d|3mf|apk|aab|exe|zip|pdf|md|json|csv|patch|mp4|m4v|webm|mov|ogv|mp3|wav|m4a|aac|ogg|flac))(?![\w.])/gi;
       for (const match of textOrJson.matchAll(regex)) {
         const rawPath = match[1].replace(/\\\\/g, "\\");
         const key = rawPath.toLowerCase();
@@ -1713,6 +1777,19 @@ export class SessionStateStore {
         const item = addArtifact(rawPath, "referenced", sessionCwd);
         if (item) {
           found.push(item);
+        }
+      }
+      for (const match of textOrJson.matchAll(/!?\[[^\]]*\]\((?:<([^>]+)>|([^\s)]+))\)/g)) {
+        let target = match[1] || match[2];
+        try { target = decodeURIComponent(target); } catch { continue; }
+        if (/^[a-z][a-z\d+.-]*:/i.test(target) && !path.isAbsolute(target)) continue;
+        const candidates = path.isAbsolute(target) ? [target]
+          : [path.resolve(sessionCwd || filesDir, target), path.resolve(filesDir, target)];
+        for (const candidate of candidates) {
+          const item = addArtifact(candidate, "referenced", sessionCwd);
+          if (!item) continue;
+          if (!found.some((a) => a.id === item.id)) found.push(item);
+          break;
         }
       }
       return found;
@@ -1749,6 +1826,9 @@ export class SessionStateStore {
             if (ctx && typeof ctx.cwd === "string" && !sessionCwd) {
               sessionCwd = ctx.cwd;
             }
+          } else if (type === "session.canvas.recorded") {
+            const item = canvasContent(data, contentContext());
+            if (item) canvases.set(item.instanceId, item);
           } else if (type === "assistant.turn_start") {
             const pCallId =
               (typeof data.parentToolCallId === "string" && data.parentToolCallId) ||
@@ -2050,6 +2130,21 @@ export class SessionStateStore {
             const success = data.success !== false;
             const resultObj = (data.result as Record<string, unknown>) || {};
             const resultContent = String(resultObj.content || "");
+            const update = success ? chatUpdate(resultObj) : null;
+            if (update) {
+              const attachments = (Array.isArray(update.attachments) ? update.attachments : [])
+                .map((item, index) => sharedContent(item, `${callId || ev.id}:${index}`, contentContext()));
+              const publishedTurn: ConversationTurn = ownerTurn && !ownerTurn.content && !ownerTurn.attachments?.length ? ownerTurn : {
+                id: `published:${callId || ev.id}`, role: "assistant", content: "", timestamp,
+                toolCalls: [], artifacts: [], parentToolCallId: ownerTurn?.parentToolCallId || evAgentId,
+              };
+              publishedTurn.content = String(update.message);
+              publishedTurn.attachments = attachments;
+              for (const item of attachments) for (const file of item.files) {
+                if (!publishedTurn.artifacts.some((a) => a.id === file.id)) publishedTurn.artifacts.push(file);
+              }
+              if (publishedTurn !== ownerTurn) turns.push(publishedTurn);
+            }
 
             if (tc) {
               tc.status = success ? "completed" : "failed";
@@ -2181,6 +2276,7 @@ export class SessionStateStore {
     const resultData = {
       turns: (mainTurns.length > 0 ? mainTurns : turns).slice(-250),
       artifacts,
+      canvases: [...canvases.values()],
       subAgents,
       detachedShells,
       awaitingUserInput,

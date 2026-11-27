@@ -8,8 +8,13 @@ import path from "node:path";
 import type { TLSSocket } from "node:tls";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { WebSocketServer, type WebSocket as WsClient } from "ws";
 import { AuthManager } from "./auth.js";
+import { serveArtifact } from "./artifact-response.js";
+import { pathInside } from "./desktop-content.js";
+import { DesktopPreview } from "./desktop-preview.js";
 import { DesktopAppBridge, DesktopConflictError } from "./desktop-bridge.js";
 import { LiveActivityTracker } from "./live-activity.js";
 import { canApproveWritesForSession, PERMISSION_EVENT_TYPES, withPermissionOptions } from "./permissions.js";
@@ -75,6 +80,10 @@ const FORWARDED_EVENT_TYPES = new Set([
   "subagent.failed",
   "session.title_changed",
   "session.model_change",
+  "session.canvas.opened",
+  "session.canvas.recorded",
+  "session.canvas.closed",
+  "session.widget.updated",
   ...PERMISSION_EVENT_TYPES,
 ]);
 
@@ -185,6 +194,7 @@ export class RemoteAgentServer {
   private pendingFileBroadcasts = new Map<string, NodeJS.Timeout>();
   private lastFileBroadcastAt = new Map<string, number>();
   private readonly live = new LiveActivityTracker();
+  private readonly desktopPreview = new DesktopPreview();
   /** Session each phone has open. Phones that never said get every session's events (older UIs). */
   private clientWatch = new WeakMap<WsClient, string>();
   private liveTimers = new Map<string, NodeJS.Timeout>();
@@ -675,6 +685,7 @@ export class RemoteAgentServer {
           normalized.includes("/files/")
         ) {
           this.store.invalidateSessionCache(sessionId);
+          if (normalized.includes("/files/")) this.store.invalidateArtifactCache(sessionId);
           this.scheduleSessionFileUpdate(sessionId, normalized);
         }
       });
@@ -1737,6 +1748,10 @@ export class RemoteAgentServer {
           if (req.headers["content-type"]) {
             headers["Content-Type"] = String(req.headers["content-type"]);
           }
+          for (const name of ["range", "if-range"]) {
+            if (req.headers[name]) headers[name] = String(req.headers[name]);
+          }
+          headers["Accept-Encoding"] = "identity";
 
           let rawBody: Buffer | undefined;
           if (method !== "GET" && method !== "HEAD") {
@@ -1747,21 +1762,30 @@ export class RemoteAgentServer {
             rawBody = Buffer.concat(chunks);
           }
 
+          const abort = new AbortController();
+          res.on("close", () => abort.abort());
           const upstreamRes = await fetch(targetUrl, {
             method,
             headers,
             body: rawBody ? (rawBody as any) : undefined,
+            signal: abort.signal,
           });
 
           const contentType = upstreamRes.headers.get("content-type") || "application/json";
-          const buf = Buffer.from(await upstreamRes.arrayBuffer());
-          res.writeHead(upstreamRes.status, {
+          const responseHeaders: Record<string, string> = {
             "Content-Type": contentType,
-            "Content-Length": buf.length,
             "Cache-Control": "no-cache",
-          });
-          res.end(buf);
+          };
+          for (const name of ["content-length", "accept-ranges", "content-range", "content-disposition", "content-security-policy", "x-content-type-options", "referrer-policy"]) {
+            const value = upstreamRes.headers.get(name);
+            if (value) responseHeaders[name] = value;
+          }
+          res.writeHead(upstreamRes.status, responseHeaders);
+          if (upstreamRes.body && method !== "HEAD") {
+            await pipeline(Readable.fromWeb(upstreamRes.body), res);
+          } else res.end();
         } catch (err) {
+          if (res.headersSent || res.destroyed) { res.destroy(); return; }
           this.sendJson(res, 502, {
             error: `Failed to reach peer desktop '${peer.name}' at ${baseTarget}: ${err instanceof Error ? err.message : String(err)}`,
           });
@@ -1777,6 +1801,22 @@ export class RemoteAgentServer {
         }
         const result = this.store.launchDesktopApp(body.app);
         this.sendJson(res, result.ok ? 200 : 404, result);
+        return;
+      }
+
+      if (pathname === "/api/desktop-preview" && method === "GET") {
+        const pid = this.bridge.getPid();
+        if (!this.bridge.isConnected() || !pid) {
+          this.sendJson(res, 503, { error: "The Copilot Desktop app is not connected." });
+          return;
+        }
+        try {
+          const image = await this.desktopPreview.capture(pid, path.join(RELEASES_DIR, "desktop-app", "RemoteAgentDesktop.exe"));
+          res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": image.length, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+          res.end(image);
+        } catch (error) {
+          this.sendJson(res, 503, { error: error instanceof Error ? error.message : "Desktop capture failed." });
+        }
         return;
       }
 
@@ -2027,6 +2067,7 @@ export class RemoteAgentServer {
             session: summary,
             turns: details.turns,
             artifacts: details.artifacts,
+            ...this.store.getSessionPanels(sessionId, summary.cwd || details.sessionCwd, details.canvases),
             subAgents: details.subAgents,
             detachedShells: details.detachedShells,
             todos,
@@ -2047,53 +2088,22 @@ export class RemoteAgentServer {
           return;
         }
 
-        if (subRoute === "artifact" && method === "GET") {
+        if (subRoute === "artifact" && (method === "GET" || method === "HEAD")) {
           const targetPath = parsedUrl.searchParams.get("path") || "";
-          const allowedPath = this.store.resolveAllowedArtifactPath(sessionId, targetPath);
+          let allowedPath = this.store.resolveAllowedArtifactPath(sessionId, targetPath);
+          const relative = parsedUrl.searchParams.get("relative");
+          if (allowedPath && relative) {
+            const directory = path.dirname(allowedPath);
+            const candidate = path.resolve(directory, relative);
+            const resolved = pathInside(directory, candidate) ? this.store.resolveAllowedArtifactPath(sessionId, candidate) : null;
+            allowedPath = resolved && pathInside(directory, resolved) ? resolved : null;
+          }
           if (!allowedPath) {
             this.sendJson(res, 404, { error: "Artifact not found or outside allowed workspace paths" });
             return;
           }
 
-          const stat = fs.statSync(allowedPath);
-          const ext = path.extname(allowedPath).toLowerCase();
-          const mimeMap: Record<string, string> = {
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".webp": "image/webp",
-            ".gif": "image/gif",
-            ".svg": "image/svg+xml",
-            ".bmp": "image/bmp",
-            ".stl": "model/stl",
-            ".obj": "model/obj",
-            ".apk": "application/vnd.android.package-archive",
-            ".exe": "application/vnd.microsoft.portable-executable",
-            ".zip": "application/zip",
-            ".pdf": "application/pdf",
-            ".md": "text/markdown; charset=utf-8",
-            ".json": "application/json; charset=utf-8",
-            ".txt": "text/plain; charset=utf-8",
-            ".log": "text/plain; charset=utf-8",
-            ".csv": "text/csv; charset=utf-8",
-            ".py": "text/plain; charset=utf-8",
-            ".ts": "text/plain; charset=utf-8",
-            ".js": "text/plain; charset=utf-8",
-            ".patch": "text/plain; charset=utf-8",
-          };
-          const contentType = mimeMap[ext] || "application/octet-stream";
-          const isDownloadableBinary = [".apk", ".aab", ".exe", ".zip", ".f3d", ".3mf", ".step", ".stp"].includes(ext) || parsedUrl.searchParams.get("download") === "1";
-          const headers: Record<string, string | number> = {
-            "Content-Type": contentType,
-            "Content-Length": stat.size,
-            "Cache-Control": "no-cache",
-          };
-          if (isDownloadableBinary) {
-            headers["Content-Disposition"] = `attachment; filename="${path.basename(allowedPath)}"`;
-          }
-
-          res.writeHead(200, headers);
-          fs.createReadStream(allowedPath).pipe(res);
+          serveArtifact(req, res, allowedPath, parsedUrl.searchParams.get("download") === "1");
           return;
         }
 

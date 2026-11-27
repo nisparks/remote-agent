@@ -16,6 +16,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.KeyEvent;
+import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
@@ -80,6 +81,8 @@ public class MainActivity extends Activity {
 
     private FrameLayout root;
     private WebView webView;
+    private View fullScreenMediaView;
+    private WebChromeClient.CustomViewCallback fullScreenMediaCallback;
     private ValueCallback<Uri[]> filePathCallback;
     private SharedPreferences prefs;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -366,6 +369,25 @@ public class MainActivity extends Activity {
 
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
+            public void onShowCustomView(View view, CustomViewCallback callback) {
+                if (fullScreenMediaView != null) {
+                    callback.onCustomViewHidden();
+                    return;
+                }
+                fullScreenMediaView = view;
+                fullScreenMediaCallback = callback;
+                view.setBackgroundColor(Color.BLACK);
+                webView.setVisibility(View.GONE);
+                root.addView(view, new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            }
+
+            @Override
+            public void onHideCustomView() {
+                closeFullScreenMedia();
+            }
+
+            @Override
             public boolean onJsAlert(WebView view, String url, String message, android.webkit.JsResult result) {
                 Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
                 result.confirm();
@@ -386,7 +408,7 @@ public class MainActivity extends Activity {
                 Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("*/*");
-                intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "application/pdf", "text/*"});
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*", "audio/*", "application/pdf", "text/*"});
                 intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                 startActivityForResult(Intent.createChooser(intent, "Attach Photo or File"), FILE_CHOOSER_RESULT_CODE);
                 return true;
@@ -1218,8 +1240,22 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void closeFullScreenMedia() {
+        if (fullScreenMediaView == null) return;
+        root.removeView(fullScreenMediaView);
+        fullScreenMediaView = null;
+        if (webView != null) webView.setVisibility(View.VISIBLE);
+        WebChromeClient.CustomViewCallback callback = fullScreenMediaCallback;
+        fullScreenMediaCallback = null;
+        if (callback != null) callback.onCustomViewHidden();
+    }
+
     @Override
     public void onBackPressed() {
+        if (fullScreenMediaView != null) {
+            closeFullScreenMedia();
+            return;
+        }
         if (webView != null) {
             if ("settings".equals(localPageKind)) {
                 connectBest(true);

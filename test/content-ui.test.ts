@@ -1,0 +1,149 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import { it } from "node:test";
+
+const source = fs.readFileSync(new URL("../src/public/app.js", import.meta.url), "utf8");
+
+function harness() {
+  class Element {
+    innerHTML = "";
+    textContent = "";
+    href = "";
+    src = "";
+    controls = false;
+    preload = "";
+    children: Element[] = [];
+    attributes = new Map<string, string>();
+    events = new Map<string, () => void>();
+    classes = new Set<string>();
+    classList = {
+      add: (s: string) => this.classes.add(s), remove: (s: string) => this.classes.delete(s),
+      contains: (s: string) => this.classes.has(s),
+    };
+    paused = false;
+    loads = 0;
+    constructor(readonly tag = "div") {}
+    setAttribute(key: string, value: string) { this.attributes.set(key, value); }
+    removeAttribute(key: string) { if (key === "src") this.src = ""; this.attributes.delete(key); }
+    addEventListener(key: string, callback: () => void) { this.events.set(key, callback); }
+    append(...elements: Element[]) { this.children.push(...elements); }
+    replaceChildren(...elements: Element[]) { this.children = elements; }
+    querySelectorAll(selector: string) { return selector === "video, audio" ? this.children.filter((c) => ["video", "audio"].includes(c.tag)) : []; }
+    pause() { this.paused = true; }
+    load() { this.loads++; }
+  }
+  const elements = new Map<string, Element>();
+  const element = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id)!;
+  };
+  const refreshes: number[] = [];
+  let captureRequests = 0;
+  const ctx = vm.createContext({
+    URL, URLSearchParams, console, AbortController, setTimeout, clearTimeout,
+    fetch: async () => {
+      captureRequests++;
+      return { ok: false, json: async () => ({ error: "Copilot is minimized" }) };
+    },
+    localStorage: { getItem: () => null },
+    document: { getElementById: element, addEventListener() {}, createElement: (tag: string) => new Element(tag) },
+    window: { location: { href: "https://phone.example/", host: "phone.example" }, addEventListener() {}, history: { pushState() {} } },
+    refresh: (delay: number) => refreshes.push(delay),
+  });
+  vm.runInContext(source.replace(/\ninit\(\);\s*$/, "") + `
+    state.token = "private-token";
+    state.activeSessionId = "current";
+    scheduleActiveSessionRefresh = refresh;
+  `, ctx);
+  const ui = vm.runInContext(`({
+    markdown: renderMarkdown, shared: renderSharedContent, url: withTokenUrl,
+    open: openMediaViewer, release: releaseViewer, event: handleLiveWsMessage,
+    desktop: openDesktopView,
+    desktopActive() { return state.desktopView !== null; },
+    artifactOutsideGallery(art) { state.turns = [{ artifacts: [art] }]; return findArtifact(art.id); },
+  })`, ctx) as {
+    markdown(text: string, artifact?: object): string;
+    shared(item: object): string;
+    url(url: string): string;
+    open(artifact: object): void;
+    release(id: string): void;
+    event(message: object): void;
+    desktop(): void;
+    desktopActive(): boolean;
+    artifactOutsideGallery(art: object): object;
+  };
+  return { ...ui, element, refreshes, captures: () => captureRequests };
+}
+
+const video = { id: "video", name: "Demo.mp4", category: "video", url: "/api/sessions/current/artifact?path=demo.mp4" };
+
+it("shows published videos as playable cards with titles and keeps files outside the gallery cap clickable", () => {
+  const ui = harness();
+  const html = ui.shared({ title: 'Demo <unsafe>', kind: "video", files: [video] });
+  assert.match(html, /Demo &lt;unsafe&gt;/);
+  assert.match(html, /data-artifact-id="video"/);
+  assert.match(html, /VIDEO \/ MP4/);
+  assert.deepEqual(ui.artifactOutsideGallery(video), video);
+});
+
+it("uses native seekable media controls without autoplay, releases playback on close, and surfaces decode errors", () => {
+  const ui = harness();
+  ui.open(video);
+  const media = ui.element("mediaModalContent").children[0];
+  assert.equal(media.tag, "video");
+  assert.equal(media.controls, true);
+  assert.equal(media.preload, "metadata");
+  assert.equal(media.attributes.has("playsinline"), true);
+  assert.equal(media.attributes.has("autoplay"), false);
+  assert.match(media.src, /token=private-token/);
+  media.events.get("error")!();
+  assert.match(ui.element("mediaModalContent").children[1].textContent, /Playback failed/);
+  ui.release("mediaModal");
+  assert.equal(media.paused, true);
+  assert.equal(media.src, "");
+  assert.equal(ui.element("mediaModalContent").children.length, 0);
+});
+
+it("renders Markdown images and local document assets without leaking auth to remote links or executing HTML", () => {
+  const ui = harness();
+  const art = { url: "/api/sessions/current/artifact?path=note.md" };
+  const html = ui.markdown("# Title\n![view](image.png)\n[external](https://example.com/view)\n<script>alert(1)</script>", art);
+  assert.match(html, /<h1>Title<\/h1>/);
+  assert.match(html, /relative=image.png&amp;token=private-token/);
+  assert.match(html, /href="https:\/\/example.com\/view"/);
+  assert.doesNotMatch(html, /example.com\/view\?token/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.equal(ui.url("https://other.example/file.mp4"), "https://other.example/file.mp4");
+  assert.doesNotMatch(ui.markdown("[bad](javascript:alert(1))"), /href=/);
+});
+
+it("makes unsupported panels explicit and does not send users to their phone's localhost", () => {
+  const ui = harness();
+  const html = ui.shared({ kind: "canvas", title: "Preview", url: "http://127.0.0.1:4173/", files: [] });
+  assert.match(html, /on the desktop, not your phone/);
+  assert.doesNotMatch(html, /href=/);
+  assert.match(ui.shared({ title: "Custom", files: [], unavailableReason: "Desktop only" }), /Desktop only/);
+  assert.doesNotMatch(ui.shared({ title: "Bad", files: [], url: "javascript:alert(1)" }), /href=/);
+});
+
+it("refreshes canvas lifecycle changes even without a new chat message", () => {
+  const ui = harness();
+  for (const type of ["session.canvas.opened", "session.canvas.recorded", "session.canvas.closed"]) {
+    ui.event({ type: "session_event", sessionId: "current", event: { type } });
+  }
+  assert.deepEqual(ui.refreshes, [200, 200, 200]);
+});
+
+it("only captures Desktop after explicit opening, surfaces capture refusal, and stops on close", async () => {
+  const ui = harness();
+  assert.equal(ui.captures(), 0);
+  ui.desktop();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ui.captures(), 1);
+  assert.equal(ui.desktopActive(), true);
+  assert.ok(ui.element("mediaModalContent").children.some((e) => e.textContent.includes("Copilot is minimized")));
+  ui.release("mediaModal");
+  assert.equal(ui.desktopActive(), false);
+  assert.equal(ui.element("mediaModalContent").children.length, 0);
+});

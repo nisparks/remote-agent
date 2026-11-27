@@ -90,6 +90,9 @@
           <button class="view-tab" data-tab="artifacts">
             <span>Artifacts</span> <span id="artifactsTabCount" class="tab-count">0</span>
           </button>
+          <button class="view-tab" data-tab="panels">
+            <span>Panels</span> <span id="panelsTabCount" class="tab-count">0</span>
+          </button>
           <button class="view-tab" data-tab="reviews">
             <span>Review</span> <span id="reviewsTabCount" class="tab-count">0</span>
           </button>
@@ -111,11 +114,17 @@
           <div class="filter-bar">
             <button class="filter-chip active" data-filter="all">All</button>
             <button class="filter-chip" data-filter="image">Images</button>
+            <button class="filter-chip" data-filter="video">Video</button>
+            <button class="filter-chip" data-filter="audio">Audio</button>
             <button class="filter-chip" data-filter="3d">3D / CAD</button>
             <button class="filter-chip" data-filter="document">Docs</button>
             <button class="filter-chip" data-filter="data">Code &amp; Data</button>
           </div>
           <div id="artifactsGrid" class="artifacts-grid"></div>
+        </section>
+
+        <section id="tab-panels" class="tab-pane">
+          <div id="panelsContainer" class="desktop-panels"></div>
         </section>
 
         <!-- Tab 3: Git Diff & Mobile Review Comment Queue -->
@@ -389,6 +398,7 @@
     <div class="modal-header">
       <div id="docModalTitle" style="font-weight: 700;">Artifact Preview</div>
       <div style="display: flex; gap: 6px;">
+        <a id="downloadDocBtn" class="btn btn-sm" target="_blank" rel="noopener noreferrer">Download</a>
         <button id="commentOnDocBtn" class="btn btn-sm btn-primary">💬 Add Review Comment</button>
         <button id="closeDocModalBtn" class="btn btn-sm">✕ Close</button>
       </div>
@@ -396,6 +406,17 @@
     <div class="modal-body">
       <div id="docModalContent" class="doc-viewer-content"></div>
     </div>
+  </div>
+
+  <div id="mediaModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="mediaModalTitle">
+    <div class="modal-header">
+      <strong id="mediaModalTitle">Media</strong>
+      <div style="display: flex; gap: 6px;">
+        <a id="downloadMediaBtn" class="btn btn-sm" target="_blank" rel="noopener noreferrer">Download</a>
+        <button id="closeMediaModalBtn" class="btn btn-sm" type="button">Close</button>
+      </div>
+    </div>
+    <div id="mediaModalContent" class="modal-body media-viewer"></div>
   </div>
 
   <!-- Modal 4: QR Code Pairing, Rolling MFA, Temporary Machine Lease & WAN Access Modal -->

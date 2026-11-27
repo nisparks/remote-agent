@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { applyPermissionEvent, PERMISSION_EVENT_TYPES } from "./permissions.js";
+import { chatUpdate } from "./desktop-content.js";
 import type { PendingPermissionRequest } from "./types.js";
 
 const HEAD_BYTES = 64;
@@ -18,6 +19,7 @@ export const DETAIL_EVENT_TYPES = new Set([
   "system.notification",
   "tool.execution_start",
   "tool.execution_complete",
+  "session.canvas.recorded",
   ...PERMISSION_EVENT_TYPES,
 ]);
 
@@ -27,6 +29,8 @@ export const META_EVENT_TYPES = new Set([
   "subagent.started",
   "subagent.completed",
   "system.notification",
+  "session.canvas.recorded",
+  "tool.execution_complete",
 ]);
 
 export function extractEventType(head: Buffer): string {
@@ -159,7 +163,7 @@ export interface SessionEventIndex {
   pendingPermissions: PendingPermissionRequest[];
 }
 
-const INDEX_FILE_PATH = path.join(os.homedir(), ".copilot", "remote-agent-cache", "event-index-v2.json");
+const INDEX_FILE_PATH = path.join(os.homedir(), ".copilot", "remote-agent-cache", "event-index-v3.json");
 const INDEX_CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_META_LINE_BYTES = 256 * 1024;
 const MAX_META_LINES_PER_SESSION = 500;
@@ -293,6 +297,11 @@ export class EventLogIndexer {
       working.scannedOffset,
       (type) => META_EVENT_TYPES.has(type) || PERMISSION_EVENT_TYPES.has(type),
       (line, offset, type) => {
+        if (type === "tool.execution_complete") {
+          let event: { data?: { success?: boolean; result?: unknown } };
+          try { event = JSON.parse(line); } catch { return; }
+          if (event.data?.success === false || !chatUpdate(event.data?.result)) return;
+        }
         if (PERMISSION_EVENT_TYPES.has(type) || type === "session.start") {
           let event: Record<string, unknown>;
           try { event = JSON.parse(line); } catch { return; }
@@ -356,7 +365,7 @@ export class EventLogIndexer {
         version?: number;
         sessions?: Record<string, SessionEventIndex>;
       };
-      if (raw.version !== 2 || !raw.sessions) return;
+      if (raw.version !== 3 || !raw.sessions) return;
       for (const [id, idx] of Object.entries(raw.sessions)) {
         if (idx && typeof idx.fileId === "string" && Array.isArray(idx.metaLines) && Array.isArray(idx.pendingPermissions)) {
           this.indexes.set(id, idx);
@@ -375,7 +384,7 @@ export class EventLogIndexer {
       const tmp = `${this.indexFile}.tmp`;
       fs.writeFileSync(
         tmp,
-        JSON.stringify({ version: 2, sessions: Object.fromEntries(this.indexes) }),
+        JSON.stringify({ version: 3, sessions: Object.fromEntries(this.indexes) }),
         "utf8"
       );
       fs.renameSync(tmp, this.indexFile);

@@ -13,6 +13,11 @@ internal static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        if (args.Length == 3 && args[0] == "--capture-copilot")
+        {
+            Environment.ExitCode = CopilotWindowCapture.Run(args[1], args[2]);
+            return;
+        }
         // Exactly one tray supervisor per user session; a second copy would start competing servers.
         using var singleInstance = new Mutex(true, @"Local\CopilotRemoteAgentDesktop", out bool isFirstInstance);
         if (!isFirstInstance)

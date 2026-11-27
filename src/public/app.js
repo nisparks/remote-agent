@@ -72,6 +72,10 @@ const state = {
   stlWireframe: false,
   currentStlArtifact: null,
   currentDocArtifact: null,
+  canvases: [],
+  widgets: [],
+  panelsError: null,
+  desktopView: null,
 };
 
   // Token & API Helpers
@@ -161,6 +165,8 @@ function resolvePeerPath(url) {
 
 function withTokenUrl(url) {
   const routed = resolvePeerPath(url);
+  const parsed = new URL(routed, window.location.href);
+  if (parsed.host !== window.location.host || !["http:", "https:", "ws:", "wss:"].includes(parsed.protocol)) return routed;
   if (!state.token) return routed;
   const sep = routed.includes("?") ? "&" : "?";
   return `${routed}${sep}token=${encodeURIComponent(state.token)}`;
@@ -227,7 +233,7 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-function renderMarkdown(rawText) {
+function renderMarkdown(rawText, artifact = null) {
   if (!rawText) return "";
   const codeBlocks = [];
   let text = String(rawText).replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (_m, lang, code) => {
@@ -240,6 +246,21 @@ function renderMarkdown(rawText) {
     return `@@CODE_BLOCK_${idx}@@`;
   });
 
+  const media = [];
+  text = text.replace(/(!?)\[([^\]]*)\]\((?:<([^>]+)>|([^\s)]+))\)/g, (match, image, title, quoted, plain) => {
+    const target = quoted || plain;
+    const external = safeContentUrl(target);
+    let url = external;
+    if (!url && artifact && !/^[a-z][a-z\d+.-]*:/i.test(target) && !target.startsWith("//")) {
+      url = withTokenUrl(`${artifact.url}&relative=${encodeURIComponent(target)}`);
+    }
+    if (!url) return match;
+    const html = image
+      ? `<img class="document-image" src="${escapeHtml(url)}" alt="${escapeHtml(title)}" loading="lazy" referrerpolicy="no-referrer" />`
+      : `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(title)}</a>`;
+    media.push(html);
+    return `@@DOCUMENT_MEDIA_${media.length - 1}@@`;
+  });
   text = escapeHtml(text);
 
   // Inline code
@@ -247,11 +268,6 @@ function renderMarkdown(rawText) {
   // Bold & Italic
   text = text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   text = text.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
-  // Markdown links [text](url)
-  text = text.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener">$1</a>'
-  );
 
   // Process lines for headings, tables & lists
   const lines = text.split(/\r?\n/);
@@ -337,6 +353,7 @@ function renderMarkdown(rawText) {
   if (inList) out.push("</ul>");
 
   let result = out.join("");
+  result = result.replace(/@@DOCUMENT_MEDIA_(\d+)@@/g, (_m, i) => media[Number(i)] || "");
   result = result.replace(/@@CODE_BLOCK_(\d+)@@/g, (_m, i) => codeBlocks[Number(i)] || "");
   return result;
 }
@@ -841,6 +858,10 @@ function handleLiveWsMessage(msg) {
     }
     if (sessionId !== state.activeSessionId || !event) return;
     const evType = event.type || "";
+    if (evType.startsWith("session.canvas.") || evType.startsWith("session.widget.")) {
+      scheduleActiveSessionRefresh(200);
+      return;
+    }
     if (event.agentId) {
       // Sub-agent progress: refresh its stream at a calmer pace; it never touches the root's live card.
       if (/^(assistant\.message|assistant\.turn_end|tool\.execution_complete|subagent\.)/.test(evType)) {
@@ -866,7 +887,7 @@ function handleLiveWsMessage(msg) {
 }
 
 // --- Back Gesture / History Overlay Management ---
-const OVERLAY_MODALS = ["newSessionModal", "permissionModeModal", "modelRatesModal", "imageModal", "stlModal", "docModal", "qrModal"];
+const OVERLAY_MODALS = ["newSessionModal", "permissionModeModal", "modelRatesModal", "imageModal", "stlModal", "docModal", "mediaModal", "qrModal"];
 // Full-screen dialogs that keep focus and screen readers out of the app behind them.
 const INERT_MODALS = new Set(["newSessionModal", "permissionModeModal", "modelRatesModal"]);
 
@@ -880,6 +901,7 @@ function closeAnyOpenOverlay() {
     const el = document.getElementById(id);
     if (el && el.classList.contains("open")) {
       el.classList.remove("open");
+      releaseViewer(id);
       if (INERT_MODALS.has(id)) document.querySelector(".app-shell")?.removeAttribute("inert");
       return true;
     }
@@ -907,6 +929,7 @@ function closeModalWithHistory(modalId) {
   const el = document.getElementById(modalId);
   if (el && el.classList.contains("open")) {
     el.classList.remove("open");
+    releaseViewer(modalId);
     if (INERT_MODALS.has(modalId)) document.querySelector(".app-shell")?.removeAttribute("inert");
     if (state.overlayDepth > 0 && window.history.state?.overlay) {
       state.overlayDepth = Math.max(0, state.overlayDepth - 1);
@@ -1339,9 +1362,14 @@ function applySessionPayload(data, scrollBottom = false) {
   state.activeSession = data.session;
   state.turns = data.turns || [];
   state.artifacts = data.artifacts || [];
+  state.canvases = data.canvases || [];
+  state.widgets = data.widgets || [];
+  state.panelsError = data.panelsError || null;
   state.subAgents = data.subAgents || [];
   state.detachedShells = data.detachedShells || [];
   if (switchedSession) {
+    releaseViewer("mediaModal");
+    document.getElementById("mediaModal")?.classList.remove("open");
     state.activeSubAgentId = null;
     state.activeDetachedShellId = null;
   }
@@ -1357,6 +1385,9 @@ function applySessionPayload(data, scrollBottom = false) {
         session: data.session,
         turns: (data.turns || []).slice(-60),
         artifacts: (data.artifacts || []).slice(0, 40),
+        canvases: data.canvases || [],
+        widgets: data.widgets || [],
+        panelsError: data.panelsError,
         subAgents: (data.subAgents || []).slice(0, 20),
         detachedShells: data.detachedShells || [],
         todos: data.todos || [],
@@ -1372,6 +1403,7 @@ function applySessionPayload(data, scrollBottom = false) {
   renderWorkspaceStatusBar();
   renderTurns(scrollBottom);
   renderArtifactsGallery();
+  renderPanels();
   renderReviewsQueue();
   renderTodosAndMcps();
   if (scrollBottom || state.stickToBottom) {
@@ -1380,6 +1412,12 @@ function applySessionPayload(data, scrollBottom = false) {
 }
 
 async function selectSession(sessionId) {
+  if (state.activeSessionId !== sessionId) {
+    releaseViewer("mediaModal");
+    document.getElementById("mediaModal")?.classList.remove("open");
+    releaseViewer("docModal");
+    document.getElementById("docModal")?.classList.remove("open");
+  }
   state.activeSessionId = sessionId;
   state.activeSubAgentId = null;
   state.activeDetachedShellId = null;
@@ -1411,6 +1449,10 @@ async function selectSession(sessionId) {
     renderActionBanner();
     state.turns = [];
     state.artifacts = [];
+    state.canvases = [];
+    state.widgets = [];
+    state.panelsError = null;
+    renderPanels();
     state.subAgents = [];
     state.detachedShells = [];
     state.todos = [];
@@ -2865,6 +2907,12 @@ function renderSessionHeader() {
 function renderInlineArtifactThumb(art) {
   const authedUrl = withTokenUrl(art.url);
   const ext = art.name.split(".").pop()?.toUpperCase() || "FILE";
+  if (art.category === "video" || art.category === "audio") {
+    return `<button type="button" class="inline-artifact-card media-card" data-artifact-id="${escapeHtml(art.id)}">
+      <span class="inline-artifact-3d"><span class="media-play-icon">&#9654;</span>${escapeHtml(art.category.toUpperCase())} / ${escapeHtml(ext)}</span>
+      <span class="inline-artifact-label">${escapeHtml(art.name)}</span>
+    </button>`;
+  }
   if (art.category === "image") {
     return `
       <div class="inline-artifact-card" data-artifact-id="${escapeHtml(art.id)}">
@@ -3450,13 +3498,15 @@ function renderTurns(scrollBottom = false) {
 
   sourceTurns.forEach((t, idx) => {
     const isLatestTurn = idx > lastUserIdx;
-    const inlineArtsHtml =
-      t.artifacts && t.artifacts.length > 0
-        ? `<div class="inline-artifacts">${t.artifacts
+    const attachedIds = new Set((t.attachments || []).flatMap((a) => a.files || []).map((a) => a.id));
+    const otherArtifacts = (t.artifacts || []).filter((a) => !attachedIds.has(a.id));
+    const inlineArtsHtml = (t.attachments || []).map(renderSharedContent).join("") +
+      (otherArtifacts.length > 0
+        ? `<div class="inline-artifacts">${otherArtifacts
             .slice(0, 8)
             .map(renderInlineArtifactThumb)
             .join("")}</div>`
-        : "";
+        : "");
 
     if (t.role === "user") {
       flushStepRows();
@@ -3577,7 +3627,7 @@ function renderTurns(scrollBottom = false) {
   container.querySelectorAll(".inline-artifact-card").forEach((el) => {
     el.addEventListener("click", () => {
       const id = el.getAttribute("data-artifact-id");
-      const art = state.artifacts.find((a) => a.id === id);
+      const art = findArtifact(id);
       if (art) openArtifactViewer(art);
     });
   });
@@ -3932,6 +3982,8 @@ function renderArtifactsGallery() {
       let previewHtml = "";
       if (a.category === "image") {
         previewHtml = `<img src="${escapeHtml(authedUrl)}" loading="lazy" alt="${escapeHtml(a.name)}" />`;
+      } else if (a.category === "video" || a.category === "audio") {
+        previewHtml = `<div class="artifact-icon-placeholder"><span class="media-play-icon">&#9654;</span><span>${escapeHtml(a.category.toUpperCase())} / ${escapeHtml(ext)}</span></div>`;
       } else if (a.category === "3d") {
         previewHtml = `
           <div class="artifact-icon-placeholder" style="color: #c084fc;">
@@ -3990,14 +4042,212 @@ function openArtifactViewer(art) {
   const ext = art.name.toLowerCase().split(".").pop() || "";
   if (art.category === "image") {
     openImageAnnotationModal(art);
+  } else if (art.category === "video" || art.category === "audio" || ext === "pdf") {
+    openMediaViewer(art);
   } else if (ext === "stl") {
     openStlViewerModal(art);
-  } else if (["pdf", "apk", "aab", "exe", "zip", "3mf", "f3d", "step", "stp"].includes(ext)) {
+  } else if (art.category === "other" || ["obj", "apk", "aab", "exe", "zip", "3mf", "f3d", "step", "stp"].includes(ext)) {
     const dlUrl = `${withTokenUrl(art.url)}&download=1`;
     window.open(dlUrl, "_blank");
   } else {
     openDocViewerModal(art);
   }
+}
+
+function safeContentUrl(value) {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.href : null;
+  } catch { return null; }
+}
+
+function findArtifact(id) {
+  return [...state.artifacts,
+    ...(state.turns || []).flatMap((t) => t.artifacts || []),
+    ...(state.subAgents || []).flatMap((sa) => (sa.turns || []).flatMap((t) => t.artifacts || [])),
+    ...(state.canvases || []).flatMap((c) => c.files || []),
+  ].find((a) => a.id === id);
+}
+
+function renderSharedContent(item) {
+  const url = safeContentUrl(item.url);
+  const localOnly = url && ["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname);
+  const link = url ? (localOnly
+    ? `<p class="content-notice">Desktop-local preview: <code>${escapeHtml(url)}</code>. This address is on the desktop, not your phone. Published screenshots are shown below.</p>`
+    : `<a class="btn btn-sm" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Open ${escapeHtml(item.kind === "canvas" ? "page" : item.kind)}</a>`) : "";
+  return `<article class="shared-content">
+    <strong>${escapeHtml(item.title)}</strong>
+    ${item.description ? `<p>${escapeHtml(item.description)}</p>` : ""}
+    ${link}
+    ${item.files?.length ? `<div class="inline-artifacts">${item.files.map(renderInlineArtifactThumb).join("")}</div>` : ""}
+    ${item.unavailableReason ? `<p class="content-notice">${escapeHtml(item.unavailableReason)}</p>` : ""}
+  </article>`;
+}
+
+function renderPanels() {
+  const container = document.getElementById("panelsContainer");
+  if (!container) return;
+  const canvases = state.canvases || [];
+  const widgets = state.widgets || [];
+  document.getElementById("panelsTabCount").textContent = canvases.length + widgets.length;
+  container.innerHTML = `<article class="shared-content"><strong>Full Desktop view</strong>
+    <p class="content-notice">View the currently displayed Copilot window, including custom canvases, browser previews and terminals. Read-only snapshots; this does not switch Desktop to your selected mobile session or send clicks/keys.</p>
+    <button type="button" id="openDesktopViewBtn" class="btn btn-primary">View Copilot Desktop window</button>
+  </article>` + (state.panelsError ? `<p role="alert">${escapeHtml(state.panelsError)}</p>` : "") +
+    `<p class="content-notice">Desktop canvas files and shared pages. Custom canvas controls and widget editing still run in Desktop.</p>` +
+    canvases.map((c) => `${renderSharedContent(c)}${c.text ? `<div class="panel-text">${renderMarkdown(c.text)}</div>` : ""}`).join("") +
+    widgets.map((w) => {
+      const data = w.data || {};
+      const items = Array.isArray(data.items) ? data.items : Array.isArray(data) ? data : [];
+      return `<article class="shared-content"><strong>${escapeHtml(w.type)}${w.loading ? " (loading)" : ""}</strong>
+        ${items.length ? items.map((item) => `<div class="widget-item">
+          ${item.checked === true ? "&#10003; " : ""}<strong>${escapeHtml(item.title || item.name || "")}</strong>
+          ${item.description ? `<p>${escapeHtml(item.description)}</p>` : ""}
+          ${safeContentUrl(item.url) ? `<a href="${escapeHtml(safeContentUrl(item.url))}" target="_blank" rel="noopener noreferrer">Open</a>` : ""}
+        </div>`).join("") : `<pre class="panel-text">${escapeHtml(JSON.stringify(data, null, 2))}</pre>`}</article>`;
+    }).join("") +
+    (!canvases.length && !widgets.length ? "<p>No open Desktop panels in this session. Shared files are in Artifacts and the Stream.</p>" : "");
+  document.getElementById("openDesktopViewBtn").addEventListener("click", openDesktopView);
+  container.querySelectorAll("[data-artifact-id]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const artifact = findArtifact(el.getAttribute("data-artifact-id"));
+      if (artifact) openArtifactViewer(artifact);
+    });
+  });
+}
+
+function releaseViewer(id) {
+  if (id === "mediaModal") {
+    if (state.desktopView) {
+      clearTimeout(state.desktopView.timer);
+      state.desktopView.controller?.abort();
+      if (state.desktopView.url) URL.revokeObjectURL(state.desktopView.url);
+      state.desktopView = null;
+    }
+    const container = document.getElementById("mediaModalContent");
+    container?.querySelectorAll("video, audio").forEach((media) => {
+      media.pause();
+      media.removeAttribute("src");
+      media.load();
+    });
+    container?.replaceChildren();
+  }
+  if (id === "docModal") state.currentDocArtifact = null;
+}
+
+function openMediaViewer(art) {
+  releaseViewer("mediaModal");
+  const container = document.getElementById("mediaModalContent");
+  const modal = document.getElementById("mediaModal");
+  const url = withTokenUrl(art.url);
+  document.getElementById("mediaModalTitle").textContent = art.name;
+  document.getElementById("downloadMediaBtn").hidden = false;
+  document.getElementById("downloadMediaBtn").href = `${url}&download=1`;
+  if (art.category === "video" || art.category === "audio") {
+    const media = document.createElement(art.category);
+    media.controls = true;
+    media.preload = "metadata";
+    media.setAttribute("playsinline", "");
+    media.src = url;
+    const notice = document.createElement("p");
+    notice.className = "content-notice";
+    notice.textContent = "Tap Play. If this device cannot decode the file, download it to open in another player.";
+    media.addEventListener("error", () => {
+      notice.textContent = "Playback failed. The file may be unavailable or use an unsupported codec. Download it or retry after reconnecting.";
+      notice.setAttribute("role", "alert");
+    });
+    container.append(media, notice);
+  } else {
+    const frame = document.createElement("iframe");
+    frame.title = art.name;
+    frame.setAttribute("sandbox", "");
+    frame.referrerPolicy = "no-referrer";
+    frame.src = url;
+    const notice = document.createElement("p");
+    notice.className = "content-notice";
+    notice.textContent = "PDF preview depends on your browser. Use Download if the preview is blank.";
+    container.append(frame, notice);
+  }
+  modal.classList.add("open");
+  pushOverlayHistory("mediaModal");
+}
+
+function openDesktopView() {
+  releaseViewer("mediaModal");
+  document.getElementById("mediaModalTitle").textContent = "Copilot Desktop - read only";
+  document.getElementById("downloadMediaBtn").hidden = true;
+  const container = document.getElementById("mediaModalContent");
+  const image = document.createElement("img");
+  image.className = "desktop-window-image";
+  image.alt = "Currently displayed GitHub Copilot Desktop window";
+  const viewport = document.createElement("div");
+  viewport.className = "desktop-window-viewport";
+  viewport.append(image);
+  const zoomControls = document.createElement("div");
+  zoomControls.className = "desktop-window-zoom";
+  let zoom = 1, pinchDistance = 0, pinchZoom = 1;
+  const setZoom = (value) => {
+    zoom = Math.max(1, Math.min(6, value));
+    image.style.width = `${zoom * 100}%`;
+  };
+  for (const [label, delta] of [["Zoom in", 0.5], ["Zoom out", -0.5], ["Fit", 0]]) {
+    const button = document.createElement("button");
+    button.className = "btn btn-sm";
+    button.textContent = label;
+    button.addEventListener("click", () => setZoom(delta ? zoom + delta : 1));
+    zoomControls.append(button);
+  }
+  const distance = (touches) => Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+  viewport.addEventListener("touchstart", (event) => {
+    if (event.touches.length === 2) { pinchDistance = distance(event.touches); pinchZoom = zoom; }
+  }, { passive: true });
+  viewport.addEventListener("touchmove", (event) => {
+    if (event.touches.length === 2 && pinchDistance > 0) {
+      event.preventDefault();
+      setZoom(pinchZoom * distance(event.touches) / pinchDistance);
+    }
+  }, { passive: false });
+  viewport.addEventListener("touchend", () => { pinchDistance = 0; });
+  const notice = document.createElement("p");
+  notice.className = "content-notice";
+  notice.setAttribute("role", "status");
+  notice.textContent = "Connecting. Captures only the Copilot window, never the rest of the screen. Keep Desktop open, not minimized.";
+  const retry = document.createElement("button");
+  retry.className = "btn btn-sm";
+  retry.textContent = "Retry";
+  retry.hidden = true;
+  container.append(viewport, zoomControls, notice, retry);
+  const view = { timer: null, controller: null, url: null };
+  state.desktopView = view;
+  const refresh = async () => {
+    if (state.desktopView !== view) return;
+    if (document.hidden) { view.timer = setTimeout(refresh, 2000); return; }
+    retry.hidden = true;
+    view.controller = new AbortController();
+    const timeout = setTimeout(() => view.controller?.abort(), 10000);
+    try {
+      const response = await fetch(withTokenUrl("/api/desktop-preview"), { signal: view.controller.signal, cache: "no-store" });
+      if (!response.ok) {
+        const body = await response.json();
+        throw new Error(body.error || `HTTP ${response.status}`);
+      }
+      const blob = await response.blob();
+      if (state.desktopView !== view) return;
+      if (view.url) URL.revokeObjectURL(view.url);
+      view.url = URL.createObjectURL(blob);
+      image.src = view.url;
+      notice.textContent = `Live window snapshot (${new Date().toLocaleTimeString()}). Pinch to zoom. This is the session currently visible on Desktop, not necessarily the one selected on your phone.`;
+      view.timer = setTimeout(refresh, 2000);
+    } catch (error) {
+      if (state.desktopView !== view) return;
+      notice.textContent = `Desktop view paused: ${error.message}. No screen-capture fallback is used.`;
+      retry.hidden = false;
+    } finally { clearTimeout(timeout); }
+  };
+  retry.addEventListener("click", refresh);
+  document.getElementById("mediaModal").classList.add("open");
+  pushOverlayHistory("mediaModal");
+  void refresh();
 }
 
 // --- Image Lightbox (Pinch-to-Zoom & Pan + Optional Touch Annotation Studio) ---
@@ -4689,16 +4939,38 @@ async function openDocViewerModal(art) {
   if (!modal) return;
 
   titleEl.textContent = `📄 ${art.name}`;
+  document.getElementById("downloadDocBtn").href = `${withTokenUrl(art.url)}&download=1`;
   contentEl.textContent = "Loading content...";
   modal.classList.add("open");
   pushOverlayHistory("docModal");
 
   try {
-    const res = await fetch(withTokenUrl(art.url));
+    if (art.sizeBytes === 0) { contentEl.textContent = "(Empty file)"; return; }
+    const res = await fetch(withTokenUrl(art.url), { headers: { Range: "bytes=0-99999" } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const text = await res.text();
-    contentEl.textContent = text.slice(0, 100_000);
+    if (state.currentDocArtifact !== art) return;
+    const ext = art.name.toLowerCase().split(".").pop();
+    if (ext === "md") {
+      contentEl.classList.add("rendered-document");
+      contentEl.innerHTML = renderMarkdown(text.slice(0, 100_000), art);
+    } else if (ext === "html") {
+      const frame = document.createElement("iframe");
+      frame.title = art.name;
+      frame.setAttribute("sandbox", "");
+      frame.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">${text.slice(0, 100_000)}`;
+      contentEl.replaceChildren(frame);
+    } else {
+      contentEl.classList.remove("rendered-document");
+      contentEl.textContent = text.slice(0, 100_000);
+    }
+    if (art.sizeBytes > 100_000) {
+      const note = document.createElement("p");
+      note.textContent = "Preview limited to the first 100 KB. Download for the complete file.";
+      contentEl.append(note);
+    }
   } catch (err) {
-    contentEl.textContent = `Failed to load file: ${err.message}`;
+    if (state.currentDocArtifact === art) contentEl.textContent = `Failed to load file: ${err.message}`;
   }
 }
 
@@ -6046,6 +6318,7 @@ function setupEventListeners() {
   document.getElementById("closeDocModalBtn")?.addEventListener("click", () => {
     closeModalWithHistory("docModal");
   });
+  document.getElementById("closeMediaModalBtn")?.addEventListener("click", () => closeModalWithHistory("mediaModal"));
   document.getElementById("commentOnDocBtn")?.addEventListener("click", async () => {
     if (!state.activeSessionId || !state.currentDocArtifact) return;
     const note = window.prompt(`Add review comment on ${state.currentDocArtifact.name}:`);

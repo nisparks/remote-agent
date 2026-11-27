@@ -1,0 +1,249 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, before, it } from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import http from "node:http";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import type { SessionStateStore } from "../src/session-store.js";
+import type { RemoteAgentServer } from "../src/server.js";
+
+const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "remote-agent-content-"));
+process.env.USERPROFILE = fakeHome;
+process.env.HOME = fakeHome;
+const sessionId = "content-session";
+const sessionDir = path.join(fakeHome, ".copilot", "session-state", sessionId);
+const filesDir = path.join(sessionDir, "files");
+const mediaFile = path.join(filesDir, "published-updates", "capture", "0-demo.mp4");
+const token = "content-fixture-token";
+let store: SessionStateStore;
+let server: RemoteAgentServer;
+let baseUrl: string;
+
+function captured(relative: string, owner = sessionId) {
+  return { reference: { scope: "workspace", sessionId: owner, path: relative, mediaType: "video/mp4" } };
+}
+
+function writeEvents(id: string, data: Array<{ type: string; data: unknown }>) {
+  const dir = path.join(fakeHome, ".copilot", "session-state", id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "events.jsonl"), data.map((e, i) =>
+    JSON.stringify({ type: e.type, id: `event-${i}`, timestamp: "2026-11-27T10:00:00.000Z", data: e.data })
+  ).join("\n") + "\n");
+}
+
+before(async () => {
+  fs.mkdirSync(path.dirname(mediaFile), { recursive: true });
+  fs.writeFileSync(mediaFile, "0123456789");
+  fs.writeFileSync(path.join(filesDir, "note.md"), "# Demo");
+  fs.writeFileSync(path.join(filesDir, "after.png"), "image");
+  const mod = await import("../src/session-store.js");
+  store = new mod.SessionStateStore({ persistEventIndex: false });
+  // This isolated home has no Desktop connection information or live sessions.
+  assert.equal(fs.existsSync(path.join(fakeHome, ".copilot", "run")), false);
+  const { RemoteAgentServer } = await import("../src/server.js");
+  server = new RemoteAgentServer({ port: 0, host: "127.0.0.1", customToken: token, allowLocalhostBypass: false, enableWanAutoStart: false });
+  baseUrl = `http://127.0.0.1:${(await server.start()).port}`;
+});
+
+after(async () => {
+  await server?.stop();
+  store?.stopBackgroundWork();
+  fs.rmSync(fakeHome, { recursive: true, force: true });
+});
+
+it("renders successful Desktop chat_update payloads, including an MP4 and before/after attachments", () => {
+  writeEvents(sessionId, [
+    { type: "assistant.message", data: { messageId: "tool-turn", content: "", toolRequests: [{ name: "publish_chat_update", toolCallId: "publish", arguments: {} }] } },
+    { type: "tool.execution_complete", data: { toolCallId: "publish", success: true, result: { content: JSON.stringify({
+      kind: "chat_update", version: 1, message: "Watch the **demo**.",
+      attachments: [
+        { kind: "video", title: "Demo in motion", file: captured("published-updates/capture/0-demo.mp4") },
+        { kind: "comparison", title: "Before and after", before: captured("after.png"), after: captured("note.md") },
+        { kind: "link", title: "Source", url: "https://example.com/demo" },
+        { kind: "image", title: "Missing", file: captured("missing.png") },
+      ],
+    }) } } },
+  ]);
+  const result = store.getSessionConversationAndArtifacts(sessionId);
+  const turn = result.turns.find((t) => t.id === "tool-turn")!;
+  assert.equal(turn.content, "Watch the **demo**.");
+  assert.equal(turn.attachments?.length, 4);
+  assert.equal(turn.attachments?.[0].title, "Demo in motion");
+  assert.equal(turn.attachments?.[0].files[0].category, "video");
+  assert.equal(turn.attachments?.[0].files[0].mimeType, "video/mp4");
+  assert.equal(turn.attachments?.[1].files.length, 2);
+  assert.equal(turn.attachments?.[2].url, "https://example.com/demo");
+  assert.match(turn.attachments?.[3].unavailableReason || "", /not available/);
+});
+
+it("keeps recorded canvases and successful published replies without their original tool-start event", async () => {
+  const id = "old-presentation";
+  writeEvents(id, [
+    { type: "tool.execution_complete", data: { success: true, toolCallId: "old", result: { content: JSON.stringify({ kind: "chat_update", message: "Older deliverable", attachments: [] }) } } },
+    { type: "tool.execution_complete", data: { success: false, toolCallId: "failed", result: { content: JSON.stringify({ kind: "chat_update", message: "Must not publish", attachments: [] }) } } },
+    { type: "session.canvas.recorded", data: { instanceId: "browser", canvasId: "browser", input: { url: "https://example.com/" } } },
+  ]);
+  const result = store.getSessionConversationAndArtifacts(id);
+  assert.deepEqual(result.turns.map((t) => t.content), ["Older deliverable"]);
+  assert.equal(result.canvases[0].url, "https://example.com/");
+  const { EventLogIndexer } = await import("../src/event-log.js");
+  const index = new EventLogIndexer(false);
+  try {
+    const meta = await index.refresh(id, path.join(fakeHome, ".copilot", "session-state", id, "events.jsonl"));
+    assert.equal(meta.metaLines.length, 2);
+    assert.ok(meta.metaLines.some((m) => m.line.includes("Older deliverable")));
+    assert.ok(!meta.metaLines.some((m) => m.line.includes("Must not publish")));
+  } finally { index.stop(); }
+});
+
+it("reads open canvases and widgets independently of the transcript cache", () => {
+  const db = new DatabaseSync(path.join(fakeHome, ".copilot", "data.db"));
+  try {
+    db.exec("CREATE TABLE session_open_canvases (session_id TEXT, payload TEXT, sort_order INTEGER); CREATE TABLE widget_states (session_id TEXT, widget_type TEXT, loading INTEGER, active INTEGER, data_json TEXT)");
+    const add = db.prepare("INSERT INTO session_open_canvases VALUES (?, ?, 0)");
+    add.run(sessionId, JSON.stringify({ instanceId: "video", canvasId: "editor", title: "Video canvas", input: { scope: "workspace", path: "published-updates/capture/0-demo.mp4" } }));
+    add.run(sessionId, JSON.stringify({ instanceId: "extension", canvasId: "custom", input: {} }));
+    add.run("another", JSON.stringify({ instanceId: "private", canvasId: "editor", input: {} }));
+    db.prepare("INSERT INTO widget_states VALUES (?, 'inbox', 0, 1, ?)").run(sessionId, JSON.stringify({ items: [{ id: "one", title: "Done", checked: true }] }));
+    const first = store.getSessionPanels(sessionId, undefined);
+    assert.equal(first.canvases.length, 2);
+    assert.equal(first.canvases[0].files[0].category, "video");
+    assert.match(first.canvases[1].unavailableReason || "", /interactive canvas/);
+    assert.equal(first.widgets.length, 1);
+    db.prepare("DELETE FROM session_open_canvases WHERE session_id=?").run(sessionId);
+    assert.equal(store.getSessionPanels(sessionId, undefined).canvases.length, 0);
+  } finally { db.close(); }
+});
+
+it("does not expose foreign-session files, unsafe URLs, or traversing canvas references", async () => {
+  const { canvasContent, sharedContent } = await import("../src/desktop-content.js");
+  const calls: string[] = [];
+  const context = { sessionId, filesDir, addFile: (file: string) => { calls.push(file); return null; } };
+  const foreign = sharedContent({ file: captured("note.md", "other"), url: "javascript:alert(1)" }, "id", context);
+  assert.deepEqual(foreign.files, []);
+  assert.equal(foreign.url, undefined);
+  canvasContent({ canvasId: "editor", instanceId: "unsafe", input: { scope: "workspace", path: "../../other/files/secret.txt" } }, context);
+  assert.deepEqual(calls, []);
+});
+
+it("discovers relative Markdown media references, including names containing spaces", () => {
+  const id = "markdown-media";
+  const directory = path.join(fakeHome, ".copilot", "session-state", id, "files");
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(directory, "my video.mp4"), "video");
+  writeEvents(id, [{ type: "assistant.message", data: { content: "[Watch](my%20video.mp4)", messageId: "message" } }]);
+  const result = store.getSessionConversationAndArtifacts(id);
+  assert.equal(result.turns[0].artifacts[0].name, "my video.mp4");
+});
+
+it("prioritizes recent gallery branches instead of truncating in directory-name order", () => {
+  const id = "large-gallery";
+  const directory = path.join(fakeHome, ".copilot", "session-state", id, "files");
+  fs.mkdirSync(path.join(directory, "a-old"), { recursive: true });
+  for (let i = 0; i < 610; i++) {
+    const file = path.join(directory, "a-old", `${i}.txt`);
+    fs.writeFileSync(file, "old");
+    fs.utimesSync(file, new Date(0), new Date(0));
+  }
+  fs.utimesSync(path.join(directory, "a-old"), new Date(0), new Date(0));
+  fs.mkdirSync(path.join(directory, "z-new"));
+  fs.writeFileSync(path.join(directory, "z-new", "latest.mp4"), "video");
+  assert.ok(store.getSessionConversationAndArtifacts(id).artifacts.some((a) => a.name === "latest.mp4"));
+});
+
+it("preserves multiple published results and the original assistant text in the same tool turn", () => {
+  const id = "multiple-updates";
+  writeEvents(id, [
+    { type: "assistant.message", data: { content: "Original text", toolRequests: [
+      { name: "publish_chat_update", toolCallId: "one", arguments: {} },
+      { name: "publish_chat_update", toolCallId: "two", arguments: {} },
+    ] } },
+    ...["one", "two"].map((call) => ({
+      type: "tool.execution_complete",
+      data: { toolCallId: call, success: true, result: { content: JSON.stringify({ kind: "chat_update", message: call, attachments: [] }) } },
+    })),
+  ]);
+  assert.deepEqual(store.getSessionConversationAndArtifacts(id).turns.map((t) => t.content), ["Original text", "one", "two"]);
+});
+
+it("requires authentication for Desktop viewing and reports a disconnected app without capturing", async () => {
+  assert.equal((await fetch(`${baseUrl}/api/desktop-preview`)).status, 401);
+  const response = await fetch(`${baseUrl}/api/desktop-preview?token=${token}`);
+  assert.equal(response.status, 503);
+  assert.match((await response.json()).error, /not connected/);
+});
+
+it("streams authenticated media with byte seeking, suffix ranges, HEAD, and explicit range errors", async () => {
+  const url = `${baseUrl}/api/sessions/${sessionId}/artifact?path=${encodeURIComponent(mediaFile)}`;
+  assert.equal((await fetch(url)).status, 401);
+  const headers = { Authorization: `Bearer ${token}` };
+  const full = await fetch(url, { headers });
+  assert.equal(full.headers.get("content-type"), "video/mp4");
+  assert.equal(full.headers.get("accept-ranges"), "bytes");
+  assert.equal(await full.text(), "0123456789");
+  for (const [range, expected, contentRange] of [
+    ["bytes=2-5", "2345", "bytes 2-5/10"],
+    ["bytes=8-", "89", "bytes 8-9/10"],
+    ["bytes=-3", "789", "bytes 7-9/10"],
+  ]) {
+    const response = await fetch(url, { headers: { ...headers, Range: range } });
+    assert.equal(response.status, 206);
+    assert.equal(response.headers.get("content-range"), contentRange);
+    assert.equal(await response.text(), expected);
+  }
+  for (const range of ["bytes=99-", "bytes=5-1", "bytes=-0", "bytes=0-1,3-4", "bytes=99999999999999999999-"]) {
+    const response = await fetch(url, { headers: { ...headers, Range: range } });
+    assert.equal(response.status, 416, range);
+    assert.equal(response.headers.get("content-range"), "bytes */10");
+    assert.equal(await response.text(), "");
+  }
+  const head = await fetch(url, { method: "HEAD", headers });
+  assert.equal(head.headers.get("content-length"), "10");
+  assert.equal(await head.text(), "");
+});
+
+it("contains relative document assets and serves active document types sandboxed", async () => {
+  const url = `${baseUrl}/api/sessions/${sessionId}/artifact?token=${token}&path=${encodeURIComponent(path.join(filesDir, "note.md"))}`;
+  const inside = await fetch(`${url}&relative=after.png`);
+  assert.equal(inside.status, 200);
+  assert.match(inside.headers.get("content-security-policy") || "", /sandbox/);
+  await inside.arrayBuffer();
+  assert.equal((await fetch(`${url}&relative=..%2F..%2Foutside`)).status, 404);
+  const download = await fetch(`${url}&download=1`);
+  assert.match(download.headers.get("content-disposition") || "", /attachment/);
+  await download.arrayBuffer();
+});
+
+it("preserves range requests and download headers while streaming media through a peer host", async () => {
+  const upstream = http.createServer((req, res) => {
+    assert.equal(req.headers.authorization, "Bearer peer-fixture");
+    assert.equal(req.headers.range, "bytes=2-5");
+    assert.ok(!req.url?.includes(token));
+    res.writeHead(206, {
+      "Content-Type": "video/mp4", "Content-Length": 4, "Content-Range": "bytes 2-5/10",
+      "Accept-Ranges": "bytes", "Content-Disposition": "attachment; filename=demo.mp4",
+    });
+    res.end("2345");
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const port = (upstream.address() as AddressInfo).port;
+  store.upsertPeerHost({ id: "media-peer", name: "Media peer", lanUrl: `http://127.0.0.1:${port}`, token: "peer-fixture" });
+  try {
+    const response = await fetch(`${baseUrl}/api/peer-proxy/media-peer/api/sessions/example/artifact?token=${token}`, {
+      headers: { Range: "bytes=2-5" },
+    });
+    assert.equal(response.status, 206);
+    assert.equal(response.headers.get("content-range"), "bytes 2-5/10");
+    assert.equal(response.headers.get("content-length"), "4");
+    assert.match(response.headers.get("content-disposition") || "", /demo.mp4/);
+    assert.equal(await response.text(), "2345");
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    store.removePeerHost("media-peer");
+  }
+});
