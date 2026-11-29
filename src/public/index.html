@@ -177,6 +177,8 @@
               id="promptInput"
               class="composer-textarea"
               rows="1"
+              enterkeyhint="enter"
+              aria-describedby="composerSendHint"
               placeholder="Delegate a task or steer this session..."
             ></textarea>
             <div class="composer-toolbar">
@@ -213,7 +215,8 @@
                 </select>
                 <span id="contextMeterText" class="composer-context-text"></span>
               </div>
-              <button id="sendPromptBtn" class="composer-send-btn" title="Send message (Enter)">
+              <span id="composerSendHint" hidden>Enter adds a new line. Press Ctrl+Enter or use the send button to send.</span>
+              <button id="sendPromptBtn" class="composer-send-btn" title="Send message (Ctrl+Enter)" aria-label="Send message (Ctrl+Enter)">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
               </button>
             </div>

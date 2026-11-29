@@ -5631,6 +5631,16 @@ async function openQrModal(isUnauthenticated = false) {
   }
 }
 
+function isComposerSendShortcut(e) {
+  return e.key === "Enter" && Boolean(e.ctrlKey || e.metaKey) && !e.isComposing && e.keyCode !== 229;
+}
+
+function resizeComposer(input = document.getElementById("promptInput")) {
+  if (!input?.style) return;
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 120)}px`;
+}
+
 // --- Event Listeners Setup ---
 function setupEventListeners() {
   document.getElementById("newSessionBtn").addEventListener("click", openNewSession);
@@ -6141,6 +6151,7 @@ function setupEventListeners() {
     const sessionId = state.activeSessionId;
 
     input.value = "";
+    resizeComposer(input);
     state.stagedAttachments = [];
     renderStagedAttachments();
 
@@ -6173,7 +6184,10 @@ function setupEventListeners() {
       state.pendingSteering = state.pendingSteering.filter((x) => x.id !== optimisticItem.id);
       // Put the message back so it can be resent instead of retyped.
       if (state.activeSessionId === sessionId) {
-        if (input && !input.value.trim()) input.value = rawPrompt;
+        if (input && !input.value.trim()) {
+          input.value = rawPrompt;
+          resizeComposer(input);
+        }
         if (state.stagedAttachments.length === 0) {
           state.stagedAttachments = attachments;
           renderStagedAttachments();
@@ -6185,12 +6199,14 @@ function setupEventListeners() {
   };
 
   document.getElementById("sendPromptBtn")?.addEventListener("click", sendPrompt);
-  document.getElementById("promptInput")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+  const promptInput = document.getElementById("promptInput");
+  promptInput?.addEventListener("keydown", (e) => {
+    if (isComposerSendShortcut(e)) {
       e.preventDefault();
       sendPrompt();
     }
   });
+  promptInput?.addEventListener("input", () => resizeComposer(promptInput));
 
   // Image Lightbox & Annotation Modal actions
   document.getElementById("closeImageModalBtn")?.addEventListener("click", () => {

@@ -60,6 +60,7 @@ function harness() {
     markdown: renderMarkdown, shared: renderSharedContent, url: withTokenUrl,
     open: openMediaViewer, release: releaseViewer, event: handleLiveWsMessage,
     desktop: openDesktopView,
+    sendShortcut: isComposerSendShortcut,
     desktopActive() { return state.desktopView !== null; },
     artifactOutsideGallery(art) { state.turns = [{ artifacts: [art] }]; return findArtifact(art.id); },
   })`, ctx) as {
@@ -70,6 +71,7 @@ function harness() {
     release(id: string): void;
     event(message: object): void;
     desktop(): void;
+    sendShortcut(event: object): boolean;
     desktopActive(): boolean;
     artifactOutsideGallery(art: object): object;
   };
@@ -77,6 +79,16 @@ function harness() {
 }
 
 const video = { id: "video", name: "Demo.mp4", category: "video", url: "/api/sessions/current/artifact?path=demo.mp4" };
+
+it("keeps Enter for new lines and sends only with Ctrl/Cmd+Enter outside IME composition", () => {
+  const ui = harness();
+  assert.equal(ui.sendShortcut({ key: "Enter" }), false);
+  assert.equal(ui.sendShortcut({ key: "Enter", shiftKey: true }), false);
+  assert.equal(ui.sendShortcut({ key: "Enter", ctrlKey: true }), true);
+  assert.equal(ui.sendShortcut({ key: "Enter", metaKey: true }), true);
+  assert.equal(ui.sendShortcut({ key: "Enter", ctrlKey: true, isComposing: true }), false);
+  assert.equal(ui.sendShortcut({ key: "Enter", ctrlKey: true, keyCode: 229 }), false);
+});
 
 it("shows published videos as playable cards with titles and keeps files outside the gallery cap clickable", () => {
   const ui = harness();
