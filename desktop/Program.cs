@@ -19,13 +19,39 @@ internal static class Program
             return;
         }
         // Exactly one tray supervisor per user session; a second copy would start competing servers.
-        using var singleInstance = new Mutex(true, @"Local\CopilotRemoteAgentDesktop", out bool isFirstInstance);
+        const string mutexName = @"Local\CopilotRemoteAgentDesktop";
+        var singleInstance = new Mutex(true, mutexName, out bool isFirstInstance);
         if (!isFirstInstance)
         {
+            singleInstance.Dispose();
             return;
         }
-        if (!SupervisorDiagnostics.PrepareStartup(args.Contains("--recover"))) return;
-        SupervisorDiagnostics.Write("Supervisor starting.");
+        bool recovery = args.Contains("--recover");
+        if (!SupervisorDiagnostics.PrepareStartup(recovery))
+        {
+            singleInstance.Dispose();
+            return;
+        }
+        bool killOnCloseJob = LaunchGuard.IsInKillOnCloseJob();
+        SupervisorDiagnostics.Write($"Supervisor starting (recover={recovery}, killOnCloseJob={killOnCloseJob}).");
+        if (killOnCloseJob && !recovery)
+        {
+            singleInstance.ReleaseMutex();
+            singleInstance.Dispose();
+            if (LaunchGuard.TryHandOffToRecoveryTask(mutexName))
+            {
+                SupervisorDiagnostics.Write("Launched inside a kill-on-close job; handed off to the scheduled recovery task.");
+                return;
+            }
+            singleInstance = new Mutex(true, mutexName, out isFirstInstance);
+            if (!isFirstInstance)
+            {
+                singleInstance.Dispose();
+                return;
+            }
+            SupervisorDiagnostics.Write("Running inside the launcher's kill-on-close job; the supervisor stops if its launcher exits.");
+        }
+        using var ownedInstance = singleInstance;
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
             SupervisorDiagnostics.Write($"Unhandled exception: {e.ExceptionObject}");
@@ -585,16 +611,31 @@ public sealed class MainControlForm : Form
             }
 
             // Start node directly (not via cmd/npm) so this supervisor owns and can stop the real server process.
+            // Fatal V8 errors (such as out-of-memory) bypass the server's own logging, so Node writes a report instead.
+            string reportDirectory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".copilot", "logs", "node-reports");
+            Directory.CreateDirectory(reportDirectory);
             var psi = new ProcessStartInfo
             {
                 FileName = ResolveNodeExecutable(),
-                Arguments = "--no-warnings --import tsx src/server.ts",
+                Arguments = $"--no-warnings --report-on-fatalerror --report-directory=\"{reportDirectory}\" --import tsx src/server.ts",
                 WorkingDirectory = _repoRoot,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
             psi.Environment["PORT"] = _port.ToString();
             _serverProcess = Process.Start(psi);
+            if (_serverProcess != null)
+            {
+                int pid = _serverProcess.Id;
+                _serverProcess.EnableRaisingEvents = true;
+                _serverProcess.Exited += (sender, _) =>
+                {
+                    string code;
+                    try { code = $"0x{((Process)sender!).ExitCode:X8}"; } catch { code = "unknown"; }
+                    SupervisorDiagnostics.Write($"Bridge PID {pid} exited with code {code}.");
+                };
+            }
             SupervisorDiagnostics.Write($"Started bridge PID {_serverProcess?.Id} from {_repoRoot}.");
             _serverStartedUtc = DateTime.UtcNow;
             _statusHeaderLabel.Text = "Starting local bridge server on port 4321...";

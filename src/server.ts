@@ -58,6 +58,16 @@ const MODEL_CATALOG_CACHE_PATH = path.join(os.homedir(), ".copilot", "remote-age
 const REQUEST_SEEN = Symbol("remoteAgent.requestSeen");
 type MarkedSocket = net.Socket & { [REQUEST_SEEN]?: boolean; _parent?: net.Socket };
 
+// Recent request routes (no query strings, so no tokens) let stall warnings name the likely blocking work.
+const recentRequests: Array<{ at: number; route: string }> = [];
+function noteRequest(req: http.IncomingMessage): void {
+  recentRequests.push({ at: Date.now(), route: `${req.method} ${(req.url || "").split("?")[0].slice(0, 160)}` });
+  if (recentRequests.length > 40) recentRequests.shift();
+}
+function requestsSince(since: number): string[] {
+  return [...new Set(recentRequests.filter((r) => r.at >= since).map((r) => r.route))].slice(-10);
+}
+
 const LIVE_MIN_INTERVAL_MS = 350;
 // A phone this far behind is on a slow link; skip live frames for it rather than queue more.
 const LIVE_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
@@ -256,6 +266,7 @@ export class RemoteAgentServer {
 
     const reqHandler = (req: http.IncomingMessage, res: http.ServerResponse) => {
       (req.socket as MarkedSocket)[REQUEST_SEEN] = true;
+      noteRequest(req);
       this.handleHttpRequest(req, res).catch((err) => {
         logEvent("warn", "request failed", { path: (req.url || "").split("?")[0], ...describeError(err) });
         if (!res.headersSent) {
@@ -2962,14 +2973,16 @@ if (isMain) {
       setInterval(() => {
         const now = Date.now();
         const lag = now - lastTick - 1000;
+        if (lag > 1500) logEvent("warn", "event loop stalled", { lagMs: lag, recentRequests: requestsSince(lastTick - 5000) });
         lastTick = now;
-        if (lag > 1500) logEvent("warn", "event loop stalled", { lagMs: lag });
       }, 1000).unref();
       setInterval(() => {
         const mem = process.memoryUsage();
         logEvent("info", "health", {
           rssMB: Math.round(mem.rss / 1048576),
           heapMB: Math.round(mem.heapUsed / 1048576),
+          externalMB: Math.round(mem.external / 1048576),
+          arrayBuffersMB: Math.round(mem.arrayBuffers / 1048576),
         });
       }, 10 * 60_000).unref();
 

@@ -63,7 +63,15 @@ Write-Host "Auto-start now points at $exe"
 & (Join-Path $Target "scripts\install-supervisor-recovery.ps1") -Target $Target
 
 if (-not $NoStart) {
-    Start-Process -FilePath $exe -ArgumentList @("--minimized", "`"$Target`"") -WorkingDirectory $Target
+    # Copilot agent shells run children in a kill-on-close job, so a tray started here would die with the
+    # calling session. Task Scheduler starts it in the interactive session, outside the caller's job.
+    Remove-Item (Join-Path $copilotDir "logs\remote-agent-paused") -Force -ErrorAction SilentlyContinue
+    try {
+        Start-ScheduledTask -TaskName "CopilotRemoteAgent-SupervisorRecovery" -ErrorAction Stop
+    } catch {
+        Write-Warning "Could not start the recovery task ($($_.Exception.Message)); starting the tray directly."
+        Start-Process -FilePath $exe -ArgumentList @("--minimized", "`"$Target`"") -WorkingDirectory $Target
+    }
     $deadline = (Get-Date).AddSeconds(60)
     $healthy = $false
     while ((Get-Date) -lt $deadline) {
