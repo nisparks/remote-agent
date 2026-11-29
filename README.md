@@ -180,6 +180,7 @@ If you run GitHub Copilot across multiple machines (for example, a primary Windo
    ```
    - `deploy:local` copies the bridge to `%LOCALAPPDATA%\CopilotRemoteAgent\runtime`, points the `CopilotRemoteAgent` login entry (`HKCU\...\Run`) at it, and starts the tray app. Running from a stable folder means deleting or archiving a clone/worktree never takes the bridge offline. Re-run it after pulling updates.
 2. **One supervisor, no duplicates**:
+   - Deployment installs a per-user recovery task that relaunches a missing tray supervisor within one minute while signed in. It has no execution time limit and does not stop on battery power. **Quit Copilot Remote Agent** pauses recovery; manually launching the app resumes it. Supervisor starts, exits, and errors are recorded in `~\.copilot\logs\remote-agent-supervisor.log`.
    - `RemoteAgentDesktop.exe` is the only process that starts the bridge server. It is single-instance, checks `/api/health` every 5 seconds, restarts the server only after ~20 seconds of failed checks (with backoff), and never starts a second server while another process owns port `4321`.
    - When it starts, it also launches `github.exe` (GitHub Copilot Desktop) if it is not already running.
 3. **Finish setup: replace old admin servers + sign in after Windows Update restarts (UAC)**:

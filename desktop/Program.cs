@@ -24,6 +24,12 @@ internal static class Program
         {
             return;
         }
+        if (!SupervisorDiagnostics.PrepareStartup(args.Contains("--recover"))) return;
+        SupervisorDiagnostics.Write("Supervisor starting.");
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            SupervisorDiagnostics.Write($"Unhandled exception: {e.ExceptionObject}");
+        Application.ApplicationExit += (_, _) => SupervisorDiagnostics.Write("Application exited.");
         ApplicationConfiguration.Initialize();
         Application.Run(new MainControlForm(args));
     }
@@ -278,6 +284,7 @@ public sealed class MainControlForm : Form
         trayMenu.Items.Add(new ToolStripSeparator());
         trayMenu.Items.Add("Quit Copilot Remote Agent", null, (_, _) =>
         {
+            SupervisorDiagnostics.PauseRecovery();
             _exitingExplicitly = true;
             Close();
         });
@@ -357,6 +364,7 @@ public sealed class MainControlForm : Form
 
         FormClosing += (_, e) =>
         {
+            SupervisorDiagnostics.Write($"Form closing: {e.CloseReason}, explicit={_exitingExplicitly}");
             if (!_exitingExplicitly && e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
@@ -506,6 +514,11 @@ public sealed class MainControlForm : Form
             _restartBackoff = TimeSpan.FromSeconds(Math.Min(60, _restartBackoff.TotalSeconds * 2));
             _healthFailures = 0;
         }
+        catch (Exception ex)
+        {
+            SupervisorDiagnostics.Write($"Supervisor check failed: {ex}");
+            _statusHeaderLabel.Text = $"Supervisor check failed: {ex.Message}; retrying.";
+        }
         finally
         {
             _supervising = false;
@@ -582,11 +595,13 @@ public sealed class MainControlForm : Form
             };
             psi.Environment["PORT"] = _port.ToString();
             _serverProcess = Process.Start(psi);
+            SupervisorDiagnostics.Write($"Started bridge PID {_serverProcess?.Id} from {_repoRoot}.");
             _serverStartedUtc = DateTime.UtcNow;
             _statusHeaderLabel.Text = "Starting local bridge server on port 4321...";
         }
         catch (Exception ex)
         {
+            SupervisorDiagnostics.Write($"Failed to start bridge: {ex}");
             _statusHeaderLabel.Text = $"Failed to start server: {ex.Message}";
         }
     }
