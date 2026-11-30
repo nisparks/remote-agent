@@ -1042,6 +1042,7 @@ html, body {
   gap: 4px;
 }
 .inline-artifact-label {
+  display: block;
   padding: 5px 8px;
   font-size: 11px;
   white-space: nowrap;
@@ -1491,6 +1492,14 @@ button.composer-icon-btn:focus-visible {
   color: var(--text-secondary);
   display: flex;
   justify-content: space-between;
+}
+.artifact-time {
+  display: block;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.inline-artifact-card .artifact-time {
+  padding: 0 8px 5px;
 }
 
 /* Diff & Review Cards */

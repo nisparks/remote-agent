@@ -1502,7 +1502,7 @@ function detailSignature(d) {
   return [
     turns.length,
     recent,
-    (d?.artifacts || []).length,
+    (d?.artifacts || []).map((a) => `${a.id}:${a.updatedAt || ""}`).join(","),
     subs,
     (d?.detachedShells || []).map((s) => `${s.state || ""}${(s.logPreview || "").length}`).join(","),
     (d?.pendingSteering || []).map((p) => `${p.id}${p.unconfirmed ? 1 : 0}`).join(","),
@@ -2904,20 +2904,30 @@ function renderSessionHeader() {
   }
 }
 
+const artifactDateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+function renderArtifactTimestamp(updatedAt) {
+  if (!updatedAt) return "";
+  const date = new Date(updatedAt);
+  if (Number.isNaN(date.getTime())) return "";
+  return `<time class="artifact-time" datetime="${date.toISOString()}">Modified ${escapeHtml(artifactDateTime.format(date))}</time>`;
+}
+
 function renderInlineArtifactThumb(art) {
   const authedUrl = withTokenUrl(art.url);
   const ext = art.name.split(".").pop()?.toUpperCase() || "FILE";
+  const caption = `<span class="inline-artifact-label">${escapeHtml(art.name)}</span>${renderArtifactTimestamp(art.updatedAt)}`;
   if (art.category === "video" || art.category === "audio") {
     return `<button type="button" class="inline-artifact-card media-card" data-artifact-id="${escapeHtml(art.id)}">
       <span class="inline-artifact-3d"><span class="media-play-icon">&#9654;</span>${escapeHtml(art.category.toUpperCase())} / ${escapeHtml(ext)}</span>
-      <span class="inline-artifact-label">${escapeHtml(art.name)}</span>
+      ${caption}
     </button>`;
   }
   if (art.category === "image") {
     return `
       <div class="inline-artifact-card" data-artifact-id="${escapeHtml(art.id)}">
         <img class="inline-artifact-thumb" src="${escapeHtml(authedUrl)}" loading="lazy" alt="${escapeHtml(art.name)}" />
-        <div class="inline-artifact-label">${escapeHtml(art.name)}</div>
+        ${caption}
       </div>
     `;
   }
@@ -2928,7 +2938,7 @@ function renderInlineArtifactThumb(art) {
           <span style="font-size: 24px;">🧊</span>
           <span>3D ${escapeHtml(ext)}</span>
         </div>
-        <div class="inline-artifact-label">${escapeHtml(art.name)}</div>
+        ${caption}
       </div>
     `;
   }
@@ -2939,7 +2949,7 @@ function renderInlineArtifactThumb(art) {
           <span style="font-size: 24px;">⬇</span>
           <span>INSTALL ${escapeHtml(ext)}</span>
         </div>
-        <div class="inline-artifact-label">${escapeHtml(art.name)}</div>
+        ${caption}
       </div>
     `;
   }
@@ -2949,7 +2959,7 @@ function renderInlineArtifactThumb(art) {
         <span style="font-size: 22px;">📄</span>
         <span>${escapeHtml(ext)}</span>
       </div>
-      <div class="inline-artifact-label">${escapeHtml(art.name)}</div>
+      ${caption}
     </div>
   `;
 }
@@ -4023,6 +4033,7 @@ function renderArtifactsGallery() {
               <span>${formatBytes(a.sizeBytes)}</span>
               <span>${escapeHtml(a.source)}</span>
             </div>
+            ${renderArtifactTimestamp(a.updatedAt)}
           </div>
         </div>
       `;

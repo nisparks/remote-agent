@@ -204,6 +204,7 @@ If you run GitHub Copilot across multiple machines (for example, a primary Windo
   - Tap **`Trace: Smart / Full`** above the composer to toggle between auto-folding older step batches and expanding every step in the session.
   - Scroll up anytime without losing your place; tap **`↓ Latest activity`** to snap back to the bottom.
 - **Composer**: **Enter/Return** adds a new line. Send with the send button, or **Ctrl+Enter** (**⌘+Enter** on Mac).
+- **Artifacts**: The gallery and inline file cards show when the file was last modified, in your device's local time.
 - **Image Lightbox & Markup**:
   - Opens in **🔍 Zoom / Pan Mode** by default (2-finger pinch-zoom, 1-finger drag, double-tap `2.5×`).
   - Tap **`✏️ Annotate`** to draw redline feedback on the image and send it directly to Copilot or add it to your Review Queue.

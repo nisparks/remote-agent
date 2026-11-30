@@ -61,6 +61,8 @@ function harness() {
     open: openMediaViewer, release: releaseViewer, event: handleLiveWsMessage,
     desktop: openDesktopView,
     sendShortcut: isComposerSendShortcut,
+    gallery(art) { state.artifacts = [art]; renderArtifactsGallery(); return document.getElementById("artifactsGrid").innerHTML; },
+    signature: detailSignature,
     desktopActive() { return state.desktopView !== null; },
     artifactOutsideGallery(art) { state.turns = [{ artifacts: [art] }]; return findArtifact(art.id); },
   })`, ctx) as {
@@ -72,6 +74,8 @@ function harness() {
     event(message: object): void;
     desktop(): void;
     sendShortcut(event: object): boolean;
+    gallery(art: object): string;
+    signature(detail: object): string;
     desktopActive(): boolean;
     artifactOutsideGallery(art: object): object;
   };
@@ -79,6 +83,19 @@ function harness() {
 }
 
 const video = { id: "video", name: "Demo.mp4", category: "video", url: "/api/sessions/current/artifact?path=demo.mp4" };
+
+it("shows the file's local modification date and time in gallery and inline cards", () => {
+  const ui = harness();
+  const updatedAt = "2024-01-03T02:05:00.000Z";
+  const art = { ...video, updatedAt };
+  const localTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(updatedAt));
+  for (const render of [ui.gallery, (file: object) => ui.shared({ title: "Video", files: [file] })]) {
+    assert.ok(render(art).includes(`datetime="${updatedAt}">Modified ${localTime}</time>`));
+    assert.doesNotMatch(render(video), /<time\b/);
+    assert.doesNotMatch(render({ ...art, updatedAt: "invalid" }), /<time\b/);
+  }
+  assert.notEqual(ui.signature({ artifacts: [art] }), ui.signature({ artifacts: [{ ...art, updatedAt: "2024-01-04T02:05:00.000Z" }] }));
+});
 
 it("keeps Enter for new lines and sends only with Ctrl/Cmd+Enter outside IME composition", () => {
   const ui = harness();
