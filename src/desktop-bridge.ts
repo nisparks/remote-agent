@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { WebSocket } from "ws";
 import {
   isPermissionMode,
   isSessionMode,
@@ -254,7 +255,8 @@ export class DesktopAppBridge extends EventEmitter {
 
     try {
       const url = `ws://127.0.0.1:${info.port}/?token=${encodeURIComponent(info.token)}`;
-      const ws = new WebSocket(url);
+      // Unlike Node 22's built-in client, ws emits close even when the handshake fails.
+      const ws = new WebSocket(url, { handshakeTimeout: 10_000 });
       this.ws = ws;
 
       ws.onopen = () => {

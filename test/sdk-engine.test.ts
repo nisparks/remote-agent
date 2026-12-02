@@ -28,18 +28,22 @@ describe("Copilot SDK engine", () => {
     }
   });
 
-  it("starts the SDK against the discovered CLI instead of its optional platform package", async (t) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-agent-sdk-"));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const sdkPath = path.join(dir, "fake-sdk.mjs");
-    fs.writeFileSync(
-      sdkPath,
-      `
+  for (const scenario of ["paired Desktop runtime", "explicit CLI override", "legacy SDK"] as const) {
+    it(`resumes and sends with the ${scenario}`, async (t) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-agent-sdk-"));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const sdkPath = path.join(dir, "fake-sdk.mjs");
+      const paired = path.join(dir, "copilot-sdk", "cli", "1.2.3-4", "copilot-runtime.exe");
+      fs.mkdirSync(path.dirname(paired), { recursive: true });
+      fs.writeFileSync(paired, "");
+      fs.writeFileSync(path.join(dir, "cliVersion.d.ts"), 'export declare const COPILOT_CLI_VERSION = "1.2.3-4";\n');
+      const legacy = scenario === "legacy SDK";
+      fs.writeFileSync(sdkPath, `
 export const calls = [];
 export const RuntimeConnection = {
-  forStdio(options) {
+  ${legacy ? "forStdio" : "forSpawnedStdio"}(options) {
     calls.push({ type: "connection", options });
-    return { kind: "stdio", path: options.path };
+    return { factoryResult: options.path };
   },
 };
 export class CopilotClient {
@@ -63,36 +67,29 @@ export class CopilotClient {
     calls.push({ type: "stop" });
   }
 }
-`
-    );
+`);
+      const usePair = scenario === "paired Desktop runtime";
+      const engine = new CopilotSdkEngine({
+        sdkPaths: [sdkPath], platform: usePair ? "win32" : process.platform,
+        env: { LOCALAPPDATA: dir, PATH: "", COPILOT_CLI_PATH: usePair ? undefined : process.execPath },
+      });
+      const status = await engine.initialize();
+      const result = await engine.resumeAndSend({ sessionId: "session-1", prompt: "hello" });
+      await engine.stop();
 
-    const engine = new CopilotSdkEngine({
-      sdkPaths: [sdkPath],
-      cliPath: process.execPath,
-      env: { ...process.env, COPILOT_CLI_PATH: process.execPath },
+      const fakeSdk = (await import(pathToFileURL(sdkPath).href)) as {
+        calls: Array<{ type: string; options?: Record<string, unknown> }>;
+      };
+      const executable = usePair ? paired : process.execPath;
+      assert.equal(status.available, true);
+      assert.deepEqual(fakeSdk.calls.find((c) => c.type === "connection")?.options, { path: executable });
+      assert.deepEqual(fakeSdk.calls.find((c) => c.type === "construct")?.options, legacy
+        ? { connection: { factoryResult: executable } }
+        : { mode: "coding-agent", runtime: { factoryResult: executable } });
+      assert.equal(result.messageId, "message-1");
+      assert.deepEqual(fakeSdk.calls.map((c) => c.type), ["connection", "construct", "start", "resume", "send", "stop"]);
     });
-    const status = await engine.initialize();
-    const result = await engine.resumeAndSend({ sessionId: "session-1", prompt: "hello" });
-    await engine.stop();
-
-    const fakeSdk = (await import(pathToFileURL(sdkPath).href)) as {
-      calls: Array<{ type: string; options?: Record<string, unknown> }>;
-    };
-    const connectionCall = fakeSdk.calls.find((call) => call.type === "connection");
-    const constructCall = fakeSdk.calls.find((call) => call.type === "construct");
-
-    assert.equal(status.available, true);
-    assert.equal(status.cliPath, path.normalize(process.execPath));
-    assert.deepEqual(connectionCall?.options, { path: path.normalize(process.execPath) });
-    assert.equal(
-      (constructCall?.options?.connection as { path?: string } | undefined)?.path,
-      path.normalize(process.execPath)
-    );
-    assert.equal(result.messageId, "message-1");
-    assert.ok(fakeSdk.calls.some((call) => call.type === "start"));
-    assert.ok(fakeSdk.calls.some((call) => call.type === "send"));
-    assert.ok(fakeSdk.calls.some((call) => call.type === "stop"));
-  });
+  }
 
   it("changes session models through the SDK fallback and disconnects cleanly", async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-agent-sdk-model-"));
@@ -102,6 +99,7 @@ export class CopilotClient {
       sdkPath,
       `
 export const calls = [];
+export const RuntimeConnection = { forSpawnedStdio: (opts) => ({ kind: "spawned-stdio", ...opts }) };
 export class CopilotClient {
   async start() { calls.push({ type: "start" }); }
   async resumeSession(sessionId) {

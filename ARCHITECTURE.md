@@ -143,7 +143,8 @@ The desktop emits megabytes of events a minute (token deltas, Fusion `assistant.
 
 ### 4.3 `@github/copilot-sdk` Standalone Fallback (`CopilotSdkEngine`)
 - Dynamically loads `@github/copilot-sdk` from `%LOCALAPPDATA%\Programs\GitHub Copilot\copilot-sdk`.
-- Resolves the independently installed `copilot` executable from `COPILOT_CLI_PATH`, `PATH`, or the WinGet links directory and supplies it through `RuntimeConnection.forStdio`. This avoids requiring the SDK shim's optional `@github/copilot-sdk-<platform>` package.
+- With current Windows Desktop SDKs, uses the `copilot-runtime.exe` matching the SDK's declared CLI build under `%LOCALAPPDATA%\copilot-sdk\cli`. The independent CLI on `PATH` can speak a different protocol. An explicit `COPILOT_CLI_PATH` takes precedence. If the paired runtime is absent, the bridge uses the installed CLI (`PATH` or WinGet) when available.
+- Uses the SDK's `forSpawnedStdio` factory with `mode: "coding-agent"` and the `runtime` option; older SDKs use `forStdio` and `connection`.
 - When a target session is not managed by a running `github.exe` instance (or if `github.exe` is closed), uses `CopilotClient` to `resumeSession(sessionId)` with `~/.copilot/mcp-config.json` MCP servers enabled.
 
 ### 4.4 Mobile Companion PWA (Android-First Web Client)

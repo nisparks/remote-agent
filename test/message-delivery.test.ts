@@ -1,12 +1,50 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { createServer } from "node:http";
 import { it } from "node:test";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { DesktopAppBridge } from "../src/desktop-bridge.js";
 import { CopilotSdkEngine } from "../src/sdk-engine.js";
 import { RemoteAgentServer } from "../src/server.js";
 
 type Reply = Record<string, unknown>;
+
+it("reconnects to Desktop after the first WebSocket handshake fails", { timeout: 10_000 }, async (t) => {
+  const http = createServer();
+  const desktop = new WebSocketServer({ noServer: true });
+  let attempts = 0;
+  http.on("upgrade", (req, socket, head) => {
+    if (++attempts === 1) return socket.destroy();
+    desktop.handleUpgrade(req, socket, head, (ws) => {
+      ws.on("message", (raw) => {
+        const request = JSON.parse(String(raw));
+        if (request.type === "send_message") {
+          ws.send(JSON.stringify({ type: "session_message_sent", request_id: request.request_id, message_id: "after-reconnect" }));
+        }
+      });
+    });
+  });
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  const address = http.address();
+  assert.ok(address && typeof address !== "string");
+  const bridge = new DesktopAppBridge();
+  t.mock.method(bridge as unknown as { readConnectionInfo(): unknown }, "readConnectionInfo",
+    () => ({ port: address.port, pid: null, token: "fixture" }));
+  t.after(() => {
+    bridge.stop();
+    for (const ws of desktop.clients) ws.terminate();
+    desktop.close();
+    http.close();
+  });
+  const connected = new Promise<void>((resolve) => bridge.on("status", (s) => { if (s.connected) resolve(); }));
+  bridge.start();
+  await connected;
+  const result = await bridge.sendMessage({ sessionId: "s", prompt: "hi" });
+  assert.equal(result.confirmed, true);
+  assert.equal(result.messageId, "after-reconnect");
+  assert.equal(attempts, 2);
+});
 
 it("reports whether the desktop app took a message", async (t) => {
   const bridge = new DesktopAppBridge();

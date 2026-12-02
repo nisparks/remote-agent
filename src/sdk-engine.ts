@@ -76,6 +76,19 @@ function isExecutableFile(candidate: string, platform: NodeJS.Platform): boolean
   }
 }
 
+// Desktop extracts its companion runtime separately from both the SDK and the user's PATH CLI.
+function desktopRuntimePath(sdkPath: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | null {
+  const localAppData = getEnvValue(env, "LOCALAPPDATA");
+  if (platform !== "win32" || !localAppData) return null;
+  const versionFile = path.join(path.dirname(sdkPath), "cliVersion.d.ts");
+  if (!fs.existsSync(versionFile)) return null;
+  const version = /^export declare const COPILOT_CLI_VERSION = "(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)";/m
+    .exec(fs.readFileSync(versionFile, "utf8"))?.[1];
+  if (!version) return null;
+  const runtime = path.join(localAppData, "copilot-sdk", "cli", version, "copilot-runtime.exe");
+  return isExecutableFile(runtime, platform) ? runtime : null;
+}
+
 export function resolveCopilotCliPath(options: ResolveCopilotCliOptions = {}): string | null {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
@@ -281,15 +294,19 @@ export class CopilotSdkEngine {
         opts?: Record<string, unknown>
       ) => any;
       let clientOptions: Record<string, unknown> | undefined;
-      if (this.cliPath) {
-        const runtimeConnection = this.sdkModule.RuntimeConnection as
-          | { forStdio?: (opts: { path: string }) => unknown }
-          | undefined;
-        const connection =
-          typeof runtimeConnection?.forStdio === "function"
-            ? runtimeConnection.forStdio({ path: this.cliPath })
-            : { kind: "stdio", path: this.cliPath };
-        clientOptions = { connection };
+      const factories = this.sdkModule.RuntimeConnection as {
+        forSpawnedStdio?: (opts?: { path: string }) => unknown;
+        forStdio?: (opts: { path: string }) => unknown;
+      } | undefined;
+      if (typeof factories?.forSpawnedStdio === "function") {
+        const override = this.configuredCliPath || getEnvValue(this.env, "COPILOT_CLI_PATH");
+        const paired = !override && this.sdkPath ? desktopRuntimePath(this.sdkPath, this.env, this.platform) : null;
+        const executable = paired ?? this.cliPath;
+        clientOptions = { mode: "coding-agent", runtime: factories.forSpawnedStdio(executable ? { path: executable } : undefined) };
+      } else if (this.cliPath && typeof factories?.forStdio === "function") {
+        clientOptions = { connection: factories.forStdio({ path: this.cliPath }) };
+      } else if (this.cliPath) {
+        throw new Error("The installed Copilot SDK does not expose a supported stdio connection factory. Update GitHub Copilot Desktop and the Remote Agent.");
       }
 
       const client = clientOptions ? new CopilotClientCtor(clientOptions) : new CopilotClientCtor();
