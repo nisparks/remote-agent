@@ -333,6 +333,8 @@ export class DesktopAppBridge extends EventEmitter {
         }
       }
       this.emit("workspaces_updated", msg.workspaces);
+    } else if (type === "general_chat_sessions_list" && Array.isArray(msg.sessions)) {
+      this.emit("chats_updated");
     } else if (type === "session_event") {
       const sessionId = String(msg.session_id || "");
       const ev = (msg.event as Record<string, unknown>) || {};

@@ -118,6 +118,44 @@ it("reads open canvases and widgets independently of the transcript cache", () =
   } finally { db.close(); }
 });
 
+it("keeps a recent chat's whole visible family navigable, including on older Desktop schemas", async () => {
+  const db = new DatabaseSync(path.join(fakeHome, ".copilot", "data.db"));
+  try {
+    db.exec(`
+      CREATE TABLE sessions (id PRIMARY KEY, title, session_type, mode, model, reasoning_effort, context_tier,
+        is_running, was_interrupted, created_at, updated_at, archived_at, forked_from_session_id,
+        total_input_tokens, total_output_tokens, total_cached_tokens, total_reasoning_tokens, total_nano_aiu,
+        context_current_tokens, context_input_token_limit);
+      CREATE TABLE workspaces (id, session_id, project_id, worktree_id, updated_at, name, branch, archived_at,
+        source_path, creator_session_id, coordinating_creator_session_id, last_diff_files_changed,
+        last_diff_insertions, last_diff_deletions);
+      CREATE TABLE worktrees (id, path, base_branch);
+      CREATE TABLE projects (id, name, github_owner, github_repo, main_repo_path, github_account_id, copilot_account_id);
+      CREATE TABLE chat_parent_links (session_id PRIMARY KEY, parent_session_id);
+      INSERT INTO chat_parent_links VALUES ('child', 'parent'), ('recent', 'child'), ('sibling', 'parent'), ('archived', 'parent');
+    `);
+    const insert = db.prepare("INSERT INTO sessions(id,title,session_type,updated_at) VALUES (?, ?, 'general_chat', ?)");
+    for (const id of ["parent", "child", "sibling", "archived", "unrelated"]) insert.run(id, id, "2024");
+    db.exec("UPDATE sessions SET archived_at = '2025' WHERE id = 'archived'");
+    for (let i = 0; i < 80; ++i) insert.run(`other-${i}`, "Other", "2025");
+    insert.run("recent", "Latest grandchild", "2026");
+
+    const response = await fetch(`${baseUrl}/api/sessions?token=${token}`);
+    assert.equal(response.status, 200);
+    const { sessions } = await response.json() as { sessions: Array<{ id: string; parentSessionId?: string }> };
+    const links = new Map(sessions.map((s) => [s.id, s.parentSessionId]));
+    assert.ok(links.has("parent"));
+    assert.equal(links.get("recent"), "child");
+    assert.equal(links.get("child"), "parent");
+    assert.equal(links.get("sibling"), "parent");
+    assert.ok(!links.has("archived") && !links.has("unrelated"));
+
+    db.exec("DROP TABLE chat_parent_links; UPDATE sessions SET forked_from_session_id='parent' WHERE id='recent'");
+    store.invalidateSessionsList();
+    assert.equal(store.listSessions().find((s) => s.id === "recent")?.parentSessionId, "parent");
+  } finally { db.close(); }
+});
+
 it("does not expose foreign-session files, unsafe URLs, or traversing canvas references", async () => {
   const { canvasContent, sharedContent } = await import("../src/desktop-content.js");
   const calls: string[] = [];

@@ -1184,9 +1184,13 @@ export class SessionStateStore {
       if (fs.existsSync(DATA_DB_PATH)) {
         const db = new DatabaseSync(DATA_DB_PATH, { open: true, readOnly: true });
         try {
+          const hasChatLinks = Boolean(db.prepare(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_parent_links'"
+          ).get());
           const rows = db
             .prepare(
               `
+              WITH RECURSIVE visible AS (
               SELECT
                 s.id AS session_id,
                 s.title AS session_title,
@@ -1210,15 +1214,14 @@ export class SessionStateStore {
                 s.context_current_tokens AS context_current_tokens,
                 s.context_input_token_limit AS context_input_token_limit,
                 s.archived_at AS session_archived_at,
-                s.forked_from_session_id AS forked_from_session_id,
+                COALESCE(${hasChatLinks ? "cl.parent_session_id," : ""}
+                  w.coordinating_creator_session_id, w.creator_session_id, s.forked_from_session_id) AS parent_session_id,
                 w.id AS workspace_id,
                 w.name AS workspace_name,
                 w.branch AS workspace_branch,
                 w.project_id AS project_id,
                 w.archived_at AS workspace_archived_at,
                 w.source_path AS workspace_source_path,
-                w.creator_session_id AS creator_session_id,
-                w.coordinating_creator_session_id AS coordinating_creator_session_id,
                 w.last_diff_files_changed AS last_diff_files_changed,
                 w.last_diff_insertions AS last_diff_insertions,
                 w.last_diff_deletions AS last_diff_deletions,
@@ -1231,12 +1234,22 @@ export class SessionStateStore {
                 p.github_account_id AS github_account_id,
                 p.copilot_account_id AS copilot_account_id
               FROM sessions s
+              ${hasChatLinks ? "LEFT JOIN chat_parent_links cl ON cl.session_id = s.id" : ""}
               LEFT JOIN workspaces w ON w.session_id = s.id OR w.id = s.id
               LEFT JOIN worktrees wt ON wt.id = w.worktree_id
               LEFT JOIN projects p ON p.id = w.project_id
               WHERE s.archived_at IS NULL AND (w.archived_at IS NULL OR w.id IS NULL)
-              ORDER BY updated_at DESC
-              LIMIT 80
+              ), recent AS (
+                SELECT session_id FROM visible ORDER BY updated_at DESC LIMIT 80
+              ), family(id) AS (
+                SELECT session_id FROM recent
+                UNION
+                SELECT v.session_id FROM visible v JOIN family f ON v.parent_session_id = f.id
+                UNION
+                SELECT p.session_id FROM family f JOIN visible v ON v.session_id = f.id
+                  JOIN visible p ON p.session_id = v.parent_session_id
+              )
+              SELECT * FROM visible WHERE session_id IN family ORDER BY updated_at DESC
             `
             )
             .all() as Array<Record<string, unknown>>;
@@ -1282,11 +1295,7 @@ export class SessionStateStore {
             const acctId = String(row.copilot_account_id || row.github_account_id || "");
             const accountLogin = accountById.get(acctId) || defaultAccountLogin;
 
-            const parentSessionId =
-              (typeof row.coordinating_creator_session_id === "string" && row.coordinating_creator_session_id) ||
-              (typeof row.creator_session_id === "string" && row.creator_session_id) ||
-              (typeof row.forked_from_session_id === "string" && row.forked_from_session_id) ||
-              undefined;
+            const parentSessionId = typeof row.parent_session_id === "string" ? row.parent_session_id : undefined;
 
             const filesChanged = Number(row.last_diff_files_changed || 0);
             const insertions = Number(row.last_diff_insertions || 0);

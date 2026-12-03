@@ -1333,6 +1333,12 @@ async function monitorCreation(view) {
   }
 }
 
+function familySignature(sessions, sessionId) {
+  const parentId = sessions.find((s) => s.id === sessionId)?.parentSessionId;
+  return JSON.stringify([parentId, sessions.filter((s) => s.id === parentId || s.parentSessionId === sessionId)
+    .map((s) => [s.id, s.title, s.isRunning, s.branch, s.model, s.updatedAt])]);
+}
+
 async function loadSessionsList(autoSelectFirst = true) {
   const peer = state.activePeerId;
   const modeRevision = sessionModeRevision;
@@ -1343,11 +1349,19 @@ async function loadSessionsList(autoSelectFirst = true) {
       scheduleSessionsListRefresh(150);
       return;
     }
+    const previous = state.sessions;
     state.sessions = data.sessions || [];
     try {
       localStorage.setItem("ra_persisted_sessions_v1", JSON.stringify(state.sessions.slice(0, 25)));
     } catch {}
     renderSessionsList();
+    const active = state.activeSession;
+    if (active && familySignature(previous, active.id) !== familySignature(state.sessions, active.id)) {
+      active.parentSessionId = state.sessions.find((s) => s.id === active.id)?.parentSessionId;
+      renderAgentHierarchyBar();
+      renderWorkspaceStatusBar();
+      renderTodosAndMcps();
+    }
     if (autoSelectFirst && !state.activeSessionId && state.sessions.length > 0) {
       const savedId = localStorage.getItem("ra_active_session_id");
       const match = savedId && state.sessions.find((s) => s.id === savedId);
@@ -2610,7 +2624,8 @@ function moveSessionInOrder(sessionId, delta, currentIdsList) {
   saveUiPrefsToServer();
 }
 
-function renderSessionCardHtml(s, isChild = false) {
+function renderSessionCardHtml(s, depth = 0) {
+  const isChild = depth > 0;
   const isActive = s.id === state.activeSessionId;
   const isPinned = (state.uiPrefs?.pinnedSessionIds || []).includes(s.id);
   let badgeClass = s.isRunning ? "badge-busy" : "badge-idle";
@@ -2629,9 +2644,10 @@ function renderSessionCardHtml(s, isChild = false) {
     badgeText = "Paused";
   }
 
-  const runningAgents = s.counts?.runningSubAgents || 0;
+  const children = state.sessions.filter((x) => x.parentSessionId === s.id);
+  const runningAgents = (s.counts?.runningSubAgents || 0) + children.filter((x) => x.isRunning).length;
   const totalAgents = s.counts?.subAgents || 0;
-  const childCount = state.sessions.filter((x) => x.parentSessionId === s.id).length;
+  const childCount = children.length;
   let subAgentBadgeHtml = "";
   if (runningAgents > 0) {
     subAgentBadgeHtml = `<span class="subagent-badge" title="Active background sub-agents">⚡ ${runningAgents} agent${runningAgents > 1 ? "s" : ""}</span>`;
@@ -2643,7 +2659,7 @@ function renderSessionCardHtml(s, isChild = false) {
   }
 
   return `
-    <div class="session-card ${isActive ? "active" : ""} ${isChild ? "child-session" : ""}" data-session-id="${escapeHtml(s.id)}">
+    <div class="session-card ${isActive ? "active" : ""} ${isChild ? "child-session" : ""}" ${depth > 1 ? `style="margin-left:${14 * Math.min(depth, 4)}px"` : ""} data-session-id="${escapeHtml(s.id)}">
       <div class="session-card-top">
         <div class="session-card-title">${isChild ? "↳ " : ""}${escapeHtml(s.title)}</div>
         <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
@@ -2707,7 +2723,7 @@ function renderSessionsList() {
   const visibleOrderIds = filtered.map((s) => s.id);
 
   if (searchVal) {
-    listEl.innerHTML = filtered.map((s) => renderSessionCardHtml(s, false)).join("");
+    listEl.innerHTML = filtered.map((s) => renderSessionCardHtml(s)).join("");
   } else {
     const pinnedSet = new Set(pinnedIds);
     const byId = new Map(filtered.map((s) => [s.id, s]));
@@ -2722,14 +2738,14 @@ function renderSessionsList() {
     if (pinnedSessions.length > 0) {
       sectionsHtml.push(
         `<div class="session-group-label" style="color:#58a6ff;">${pinSvg} <span>Pinned (${pinnedSessions.length})</span></div>` +
-          pinnedSessions.map((s) => renderSessionCardHtml(s, false)).join("")
+          pinnedSessions.map((s) => renderSessionCardHtml(s)).join("")
       );
     }
 
     if (groupBy === "flat") {
       sectionsHtml.push(
         `<div class="session-group-label">${folderSvg} <span>All Sessions (${unpinned.length})</span></div>` +
-          unpinned.map((s) => renderSessionCardHtml(s, false)).join("")
+          unpinned.map((s) => renderSessionCardHtml(s)).join("")
       );
     } else if (groupBy === "status") {
       const activeList = unpinned.filter(
@@ -2741,13 +2757,13 @@ function renderSessionsList() {
       if (activeList.length > 0) {
         sectionsHtml.push(
           `<div class="session-group-label" style="color:var(--success);"><span>● Active &amp; Waiting (${activeList.length})</span></div>` +
-            activeList.map((s) => renderSessionCardHtml(s, false)).join("")
+            activeList.map((s) => renderSessionCardHtml(s)).join("")
         );
       }
       if (idleList.length > 0) {
         sectionsHtml.push(
           `<div class="session-group-label"><span>Idle Sessions (${idleList.length})</span></div>` +
-            idleList.map((s) => renderSessionCardHtml(s, false)).join("")
+            idleList.map((s) => renderSessionCardHtml(s)).join("")
         );
       }
     } else {
@@ -2762,12 +2778,12 @@ function renderSessionsList() {
         }
       }
 
-      const renderWithChildren = (s) => {
+      const rendered = new Set();
+      const renderWithChildren = (s, depth = 0) => {
+        if (rendered.has(s.id)) return "";
+        rendered.add(s.id);
         const kids = childrenByParent.get(s.id) || [];
-        return (
-          renderSessionCardHtml(s, false) +
-          kids.map((k) => renderSessionCardHtml(k, true)).join("")
-        );
+        return renderSessionCardHtml(s, depth) + kids.map((k) => renderWithChildren(k, depth + 1)).join("");
       };
 
       const topLevel = unpinned.filter((s) => !(s.parentSessionId && unpinnedById.has(s.parentSessionId)));
@@ -2788,15 +2804,17 @@ function renderSessionsList() {
       for (const [projName, items] of projectGroups.entries()) {
         sectionsHtml.push(
           `<div class="session-group-label">${folderSvg} <span>${escapeHtml(projName)}</span></div>` +
-            items.map(renderWithChildren).join("")
+            items.map((s) => renderWithChildren(s)).join("")
         );
       }
       if (chats.length > 0) {
         sectionsHtml.push(
           `<div class="session-group-label">${chatSvg} <span>Chats</span></div>` +
-            chats.map(renderWithChildren).join("")
+            chats.map((s) => renderWithChildren(s)).join("")
         );
       }
+      // An inconsistent parent cycle has no root; keep its sessions accessible.
+      for (const s of unpinned) if (!rendered.has(s.id)) sectionsHtml.push(renderWithChildren(s));
     }
 
     listEl.innerHTML = sectionsHtml.join("");
@@ -3300,7 +3318,7 @@ function renderAgentHierarchyBar() {
 
   for (const cs of childSessions) {
     pills.push(
-      `<button class="hierarchy-node-pill ${cs.isRunning ? "running" : ""}" data-jump-session="${escapeHtml(cs.id)}" title="Jump to Child Session">↳ ${escapeHtml(cs.title.slice(0, 22))}</button>`
+      `<button class="hierarchy-node-pill ${cs.isRunning ? "running" : ""}" data-jump-session="${escapeHtml(cs.id)}" title="${escapeHtml(cs.title)}">↳ ${escapeHtml(cs.title)}</button>`
     );
   }
 
@@ -5256,7 +5274,7 @@ function renderTodosAndMcps() {
 
     if (childSessions.length > 0) {
       blocks.push(
-        `<strong>Coordinated Child Sessions (${childSessions.length})</strong>` +
+        `<strong>Child Sessions (${childSessions.length})</strong>` +
           childSessions
             .map(
               (cs) => `

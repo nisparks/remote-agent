@@ -199,6 +199,7 @@ If you run GitHub Copilot across multiple machines (for example, a primary Windo
 ## 📱 Mobile UI & Gesture Reference
 
 - **Portrait-First Header**: Tap the session title at the top of the screen (or `☰`) to open the **Sessions Drawer**, grouped into **Project Folders** (with child/forked sessions indented beneath their parent) and **General Chats**.
+- **Child chats and sub-agents**: Open the parent session and tap a child’s name in the hierarchy bar to open its conversation. **Agents** in the status bar opens **Plan & Quota**, where child sessions show running/idle status separately from task-tool sub-agents. Use **Parent** in a child’s hierarchy bar to return.
 - **Stream Tab**:
   - Tap any `💭 Thought`, `>_` shell command, `TS`/`JS` file action, or `MCP` row to inspect full reasoning text, JSON arguments, and command output.
   - Tap **`Trace: Smart / Full`** above the composer to toggle between auto-folding older step batches and expanding every step in the session.

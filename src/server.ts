@@ -585,6 +585,11 @@ export class RemoteAgentServer {
       });
     });
 
+    this.bridge.on("chats_updated", () => {
+      this.store.invalidateSessionsList();
+      this.scheduleSessionsUpdated();
+    });
+
     this.bridge.on("busy_changed", () => {
       this.store.invalidateSessionsList();
       this.scheduleSessionsUpdated();

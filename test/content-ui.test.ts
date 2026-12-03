@@ -63,6 +63,7 @@ function harness() {
     sendShortcut: isComposerSendShortcut,
     gallery(art) { state.artifacts = [art]; renderArtifactsGallery(); return document.getElementById("artifactsGrid").innerHTML; },
     signature: detailSignature,
+    drawer(sessions) { state.sessions = sessions; renderSessionsList(); return document.getElementById("sessionsList").innerHTML; },
     desktopActive() { return state.desktopView !== null; },
     artifactOutsideGallery(art) { state.turns = [{ artifacts: [art] }]; return findArtifact(art.id); },
   })`, ctx) as {
@@ -76,6 +77,7 @@ function harness() {
     sendShortcut(event: object): boolean;
     gallery(art: object): string;
     signature(detail: object): string;
+    drawer(sessions: object[]): string;
     desktopActive(): boolean;
     artifactOutsideGallery(art: object): object;
   };
@@ -83,6 +85,17 @@ function harness() {
 }
 
 const video = { id: "video", name: "Demo.mp4", category: "video", url: "/api/sessions/current/artifact?path=demo.mp4" };
+
+it("keeps grandchildren in the mobile drawer and counts running chat children on the parent", () => {
+  const html = harness().drawer([
+    { id: "leaf", title: "Nested job", parentSessionId: "child", sessionType: "general_chat" },
+    { id: "root", title: "Coordinator", sessionType: "general_chat" },
+    { id: "child", title: "Room survey", parentSessionId: "root", sessionType: "general_chat", isRunning: true },
+  ]);
+  assert.deepEqual([...html.matchAll(/class="session-card [^"]*"[^>]*data-session-id="([^"]+)"/g)].map((m) => m[1]),
+    ["root", "child", "leaf"]);
+  assert.match(html, /⚡ 1 agent</);
+});
 
 it("shows the file's local modification date and time in gallery and inline cards", () => {
   const ui = harness();
