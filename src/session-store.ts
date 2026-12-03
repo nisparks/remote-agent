@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { DETAIL_EVENT_TYPES, EventLogIndexer, JsonlLineScanner, fileIdentity } from "./event-log.js";
 import { applyPermissionEvent } from "./permissions.js";
 import { canvasContent, chatUpdate, pathInside, sharedContent } from "./desktop-content.js";
+import { type CachedImageFile, indexImageFiles, transcriptImageName } from "./transcript-images.js";
 import { modelsFromAppState, type CatalogModel, type DesktopModelPreferences } from "./model-catalog.js";
 import type {
   ArtifactCategory,
@@ -304,6 +305,9 @@ export class SessionStateStore {
     { counts: RemoteSessionSummary["counts"]; cachedAt: number }
   >();
   private readonly indexer: EventLogIndexer;
+  private readonly imageDirectories = new Map<string, {
+    stamp: number; pending: boolean; abort: AbortController; files: Map<string, CachedImageFile>;
+  }>();
   private detailWindows = new Map<string, DetailEventWindow>();
   private sessionDetailCache = new Map<
     string,
@@ -367,6 +371,8 @@ export class SessionStateStore {
 
   stopBackgroundWork(): void {
     this.indexer.stop();
+    for (const dir of this.imageDirectories.values()) dir.abort.abort();
+    this.imageDirectories.clear();
   }
 
   invalidateSessionCache(sessionId?: string): void {
@@ -380,9 +386,51 @@ export class SessionStateStore {
     }
   }
 
-  invalidateArtifactCache(sessionId: string): void {
+  invalidateArtifactCache(sessionId: string, transcriptImagesChanged = true): void {
     this.sessionDetailCache.delete(sessionId);
     this.artifactPathCache.clear();
+    const dir = this.imageDirectories.get(sessionId);
+    if (dir && transcriptImagesChanged) dir.stamp = NaN;
+  }
+
+  private getTranscriptImages(sessionId: string, dir: string) {
+    let stat: fs.Stats | undefined;
+    try { stat = fs.lstatSync(dir, { throwIfNoEntry: false }); }
+    catch (error) {
+      console.warn("Could not check the transcript image directory:", error);
+      return;
+    }
+    if (!stat?.isDirectory()) return;
+    let cached = this.imageDirectories.get(sessionId);
+    if (!cached) {
+      cached = { stamp: NaN, pending: false, abort: new AbortController(), files: new Map() };
+      this.imageDirectories.set(sessionId, cached);
+      if (this.imageDirectories.size > DETAIL_MAX_PARSED_SESSIONS) {
+        const oldest = this.imageDirectories.keys().next().value!;
+        this.imageDirectories.get(oldest)!.abort.abort();
+        this.imageDirectories.delete(oldest);
+      }
+    } else {
+      this.imageDirectories.delete(sessionId);
+      this.imageDirectories.set(sessionId, cached);
+    }
+    if (!cached.pending && cached.stamp !== stat.mtimeMs) {
+      const current = cached;
+      current.stamp = stat.mtimeMs;
+      current.pending = true;
+      void indexImageFiles(dir, current.files, current.abort.signal).then((files) => {
+        if (current.abort.signal.aborted) return;
+        current.files = files;
+        this.sessionDetailCache.delete(sessionId);
+        this.onStaleDetailServed?.(sessionId, 50);
+      }).catch((error) => {
+        if (!current.abort.signal.aborted) {
+          current.stamp = NaN;
+          console.warn("Could not index transcript image files:", error);
+        }
+      }).finally(() => { current.pending = false; });
+    }
+    return cached.files;
   }
 
   getSessionPanels(sessionId: string, cwd: string | undefined, recorded: CanvasItem[] = []): {
@@ -399,7 +447,8 @@ export class SessionStateStore {
           addFile: (filePath: string): ArtifactItem | null => {
             const allowed = this.resolveAllowedArtifactFile(sessionId, filePath);
             if (!allowed || !(pathInside(filesDir, allowed.resolved) || (cwd && pathInside(cwd, allowed.resolved)))) return null;
-            return this.buildArtifactItem(sessionId, allowed.resolved, "referenced", filesDir, allowed);
+            return this.sessionDetailCache.get(sessionId)?.data.artifacts.find((f) => f.fullPath === allowed.resolved)
+              ?? this.buildArtifactItem(sessionId, allowed.resolved, "referenced", filesDir, allowed);
           },
         };
         const canvases = tables.has("session_open_canvases")
@@ -578,9 +627,9 @@ export class SessionStateStore {
     return found;
   }
 
-  private getDetailEventLines(sessionId: string, eventsPath: string): string[] {
+  private getDetailEventLines(sessionId: string, eventsPath: string, backfillImages: boolean): string[] {
     const win = this.loadDetailWindow(sessionId, eventsPath);
-    this.indexer.requestScan(sessionId, eventsPath, true);
+    this.indexer.requestScan(sessionId, eventsPath, true, backfillImages);
     if (!win) return [];
     if (win.startOffset === 0) return win.lines;
 
@@ -600,7 +649,7 @@ export class SessionStateStore {
 
   private getIndexStamp(sessionId: string): string {
     const idx = this.indexer.get(sessionId);
-    return idx ? `${idx.fileId}:${idx.metaLines.length}` : "";
+    return idx ? `${idx.fileId}:${idx.scannedOffset}:${!!idx.imageTimes}` : "";
   }
 
   getGitHubAccounts(): GitHubAccountInfo[] {
@@ -1568,15 +1617,23 @@ export class SessionStateStore {
         ? path.relative(baseDir, fullPath).replace(/\\/g, "/")
         : path.basename(fullPath);
       const id = crypto.createHash("sha1").update(fullPath.toLowerCase()).digest("hex").slice(0, 16);
+      const name = path.basename(fullPath);
+      const sessionFiles = path.join(SESSION_STATE_DIR, sessionId, "files");
+      const transcriptImage = transcriptImageName.test(name) &&
+        path.relative(path.join(sessionFiles, "transcript-images"), fullPath) === name;
+      const image = transcriptImage ? this.imageDirectories.get(sessionId)?.files.get(name) : undefined;
+      const captured = pathInside(path.join(sessionFiles, "published-updates"), fullPath);
       return {
         id,
-        name: path.basename(fullPath),
+        name,
         relativePath,
         fullPath,
         category,
         mimeType,
         sizeBytes: fileInfo.size,
-        updatedAt: new Date(fileInfo.mtimeMs).toISOString(),
+        updatedAt: transcriptImage || captured ? undefined : new Date(fileInfo.mtimeMs).toISOString(),
+        recordedAt: image && image.size === fileInfo.size && image.mtimeMs === fileInfo.mtimeMs
+          ? this.indexer.get(sessionId)?.imageTimes?.[image.digest] : undefined,
         source,
         url: `/api/sessions/${encodeURIComponent(sessionId)}/artifact?path=${encodeURIComponent(fullPath)}`,
       };
@@ -1690,6 +1747,8 @@ export class SessionStateStore {
     };
 
     const artifactsByPath = new Map<string, ArtifactItem>();
+    const transcriptDir = path.join(filesDir, "transcript-images");
+    const transcriptFiles = this.getTranscriptImages(sessionId, transcriptDir);
     const addArtifact = (fullPath: string, source: ArtifactItem["source"], baseDir?: string): ArtifactItem | null => {
       const lowerName = path.basename(fullPath).toLowerCase();
       if (IGNORED_ARTIFACT_SUFFIXES.some((sfx) => lowerName.endsWith(sfx))) {
@@ -1718,6 +1777,7 @@ export class SessionStateStore {
         // Visit newest branches first: a large Library must not crowd out the latest deliverable.
         const entries = fs.readdirSync(dir, { withFileTypes: true })
           .filter((entry) => !entry.name.startsWith(".") && !IGNORED_ARTIFACT_DIRS.has(entry.name) && (entry.isFile() || entry.isDirectory()))
+          .filter((entry) => dir !== transcriptDir || !entry.isFile() || !transcriptImageName.test(entry.name))
           .map((entry) => ({ entry, modified: fs.statSync(path.join(dir, entry.name), { throwIfNoEntry: false })?.mtimeMs || 0 }))
           .sort((a, b) => b.modified - a.modified);
         for (const { entry } of entries) {
@@ -1806,7 +1866,7 @@ export class SessionStateStore {
 
     if (fs.existsSync(eventsPath)) {
       try {
-        const lines = this.getDetailEventLines(sessionId, eventsPath);
+        const lines = this.getDetailEventLines(sessionId, eventsPath, !!transcriptFiles);
 
         for (const line of lines) {
           let ev: {
@@ -2150,6 +2210,10 @@ export class SessionStateStore {
               publishedTurn.content = String(update.message);
               publishedTurn.attachments = attachments;
               for (const item of attachments) for (const file of item.files) {
+                if (ev.timestamp && Number.isFinite(Date.parse(ev.timestamp)) &&
+                    pathInside(path.join(filesDir, "published-updates"), file.fullPath)) {
+                  file.publishedAt ??= new Date(ev.timestamp).toISOString();
+                }
                 if (!publishedTurn.artifacts.some((a) => a.id === file.id)) publishedTurn.artifacts.push(file);
               }
               if (publishedTurn !== ownerTurn) turns.push(publishedTurn);
@@ -2277,9 +2341,26 @@ export class SessionStateStore {
       } catch {}
     }
 
-    const allArtifacts = [...artifactsByPath.values()].sort(
-      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-    );
+    // Rank replay-cache files separately before merging: a restart can materialize thousands
+    // of copies at once. They must not exhaust the walk budget for ordinary deliverables.
+    const imageTimes = this.indexer.get(sessionId)?.imageTimes || {};
+    const seenImages = new Set<string>();
+    const rankedImages = [...(transcriptFiles || [])].sort(([a, x], [b, y]) =>
+      (imageTimes[y.digest] || "").localeCompare(imageTimes[x.digest] || "") || a.localeCompare(b));
+    for (const [name, { digest }] of rankedImages) {
+      if (seenImages.has(digest)) continue;
+      if (addArtifact(path.join(transcriptDir, name), "session-files", filesDir)) seenImages.add(digest);
+      if (seenImages.size === 300) break;
+    }
+    seenImages.clear();
+    const allArtifacts = [...artifactsByPath.values()].filter((item) => {
+      const digest = path.dirname(item.fullPath) === transcriptDir && transcriptFiles?.get(item.name)?.digest;
+      if (!digest) return true;
+      if (seenImages.has(digest)) return false;
+      seenImages.add(digest);
+      return true;
+    }).sort((a, b) => (b.publishedAt || b.recordedAt || b.updatedAt || "")
+      .localeCompare(a.publishedAt || a.recordedAt || a.updatedAt || ""));
     const artifacts = allArtifacts.slice(0, 300);
 
     const resultData = {

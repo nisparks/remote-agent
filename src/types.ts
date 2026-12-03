@@ -41,7 +41,9 @@ export interface ArtifactItem {
   category: ArtifactCategory;
   mimeType: string;
   sizeBytes: number;
-  updatedAt: string;
+  updatedAt?: string;
+  recordedAt?: string;
+  publishedAt?: string;
   source: "session-files" | "checkpoint" | "referenced" | "workspace";
   url: string;
 }

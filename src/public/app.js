@@ -1516,7 +1516,7 @@ function detailSignature(d) {
   return [
     turns.length,
     recent,
-    (d?.artifacts || []).map((a) => `${a.id}:${a.updatedAt || ""}`).join(","),
+    (d?.artifacts || []).map((a) => `${a.id}:${a.publishedAt || ""}:${a.recordedAt || ""}:${a.updatedAt || ""}`).join(","),
     subs,
     (d?.detachedShells || []).map((s) => `${s.state || ""}${(s.logPreview || "").length}`).join(","),
     (d?.pendingSteering || []).map((p) => `${p.id}${p.unconfirmed ? 1 : 0}`).join(","),
@@ -2924,17 +2924,19 @@ function renderSessionHeader() {
 
 const artifactDateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
-function renderArtifactTimestamp(updatedAt) {
-  if (!updatedAt) return "";
-  const date = new Date(updatedAt);
+function renderArtifactTimestamp(art) {
+  const timestamp = art.publishedAt || art.recordedAt || art.updatedAt;
+  if (!timestamp) return "";
+  const date = new Date(timestamp);
   if (Number.isNaN(date.getTime())) return "";
-  return `<time class="artifact-time" datetime="${date.toISOString()}">Modified ${escapeHtml(artifactDateTime.format(date))}</time>`;
+  const label = art.publishedAt ? "Published" : art.recordedAt ? "Recorded" : "Modified";
+  return `<time class="artifact-time" datetime="${date.toISOString()}">${label} ${escapeHtml(artifactDateTime.format(date))}</time>`;
 }
 
 function renderInlineArtifactThumb(art) {
   const authedUrl = withTokenUrl(art.url);
   const ext = art.name.split(".").pop()?.toUpperCase() || "FILE";
-  const caption = `<span class="inline-artifact-label">${escapeHtml(art.name)}</span>${renderArtifactTimestamp(art.updatedAt)}`;
+  const caption = `<span class="inline-artifact-label">${escapeHtml(art.name)}</span>${renderArtifactTimestamp(art)}`;
   if (art.category === "video" || art.category === "audio") {
     return `<button type="button" class="inline-artifact-card media-card" data-artifact-id="${escapeHtml(art.id)}">
       <span class="inline-artifact-3d"><span class="media-play-icon">&#9654;</span>${escapeHtml(art.category.toUpperCase())} / ${escapeHtml(ext)}</span>
@@ -4051,7 +4053,7 @@ function renderArtifactsGallery() {
               <span>${formatBytes(a.sizeBytes)}</span>
               <span>${escapeHtml(a.source)}</span>
             </div>
-            ${renderArtifactTimestamp(a.updatedAt)}
+            ${renderArtifactTimestamp(a)}
           </div>
         </div>
       `;

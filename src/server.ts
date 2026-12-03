@@ -701,7 +701,7 @@ export class RemoteAgentServer {
           normalized.includes("/files/")
         ) {
           this.store.invalidateSessionCache(sessionId);
-          if (normalized.includes("/files/")) this.store.invalidateArtifactCache(sessionId);
+          if (normalized.includes("/files/")) this.store.invalidateArtifactCache(sessionId, normalized.includes("/files/transcript-images/"));
           this.scheduleSessionFileUpdate(sessionId, normalized);
         }
       });

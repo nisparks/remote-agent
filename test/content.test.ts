@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -26,11 +27,11 @@ function captured(relative: string, owner = sessionId) {
   return { reference: { scope: "workspace", sessionId: owner, path: relative, mediaType: "video/mp4" } };
 }
 
-function writeEvents(id: string, data: Array<{ type: string; data: unknown }>) {
+function writeEvents(id: string, data: Array<{ type: string; data: unknown; timestamp?: string }>) {
   const dir = path.join(fakeHome, ".copilot", "session-state", id);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "events.jsonl"), data.map((e, i) =>
-    JSON.stringify({ type: e.type, id: `event-${i}`, timestamp: "2026-11-27T10:00:00.000Z", data: e.data })
+    JSON.stringify({ type: e.type, data: e.data, id: `event-${i}`, timestamp: e.timestamp ?? "2026-11-27T10:00:00.000Z" })
   ).join("\n") + "\n");
 }
 
@@ -74,9 +75,64 @@ it("renders successful Desktop chat_update payloads, including an MP4 and before
   assert.equal(turn.attachments?.[0].title, "Demo in motion");
   assert.equal(turn.attachments?.[0].files[0].category, "video");
   assert.equal(turn.attachments?.[0].files[0].mimeType, "video/mp4");
+  assert.equal(turn.attachments?.[0].files[0].publishedAt, "2026-11-27T10:00:00.000Z");
+  assert.equal(result.artifacts.find((f) => f.fullPath === mediaFile)?.publishedAt, turn.attachments[0].files[0].publishedAt);
   assert.equal(turn.attachments?.[1].files.length, 2);
   assert.equal(turn.attachments?.[2].url, "https://example.com/demo");
   assert.match(turn.attachments?.[3].unavailableReason || "", /not available/);
+});
+
+it("keeps image event times and gallery order across a replay and cold bridge restart", async () => {
+  const { SessionStateStore } = await import("../src/session-store.js");
+  const id = "replayed-images";
+  const folder = path.join(fakeHome, ".copilot", "session-state", id, "files");
+  const dir = path.join(folder, "transcript-images");
+  fs.mkdirSync(dir, { recursive: true });
+  const older = Buffer.alloc(3 * 1024 * 1024 + 17, 7); // Base64 crosses a 4 MiB index chunk.
+  const newer = Buffer.from([1, 2, 3]);
+  const date = (day: number) => `2024-01-0${day}T08:30:00.000Z`;
+  const image = (bytes: Buffer, day: number) => ({
+    type: "session.binary_asset", timestamp: date(day),
+    data: { assetId: `sha256:${createHash("sha256").update(bytes).digest("hex")}`, type: "image",
+      mimeType: "image/png", byteLength: bytes.length, data: bytes.toString("base64"), description: "preview" },
+  });
+  writeEvents(id, [image(older, 1), image(newer, 3), image(newer, 4)]);
+  const cachePath = (name: string) => path.join(dir, name.repeat(64) + ".png");
+  fs.writeFileSync(cachePath("a"), older);
+  fs.writeFileSync(cachePath("b"), newer);
+  fs.writeFileSync(cachePath("c"), Buffer.from([3, 2, 1])); // Same length, not the same asset.
+  const note = path.join(folder, "note.md");
+  fs.writeFileSync(note, "ordinary file");
+  fs.utimesSync(note, new Date(date(2)), new Date(date(2)));
+  // An up-to-date index from the previous release has no image times to return.
+  const { fileIdentity } = await import("../src/event-log.js");
+  const stat = fs.statSync(path.join(folder, "..", "events.jsonl"));
+  const cacheDir = path.join(fakeHome, ".copilot", "remote-agent-cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  fs.writeFileSync(path.join(cacheDir, "event-index-v3.json"), JSON.stringify({ version: 3, sessions: {
+    [id]: { fileId: fileIdentity(stat), scannedOffset: stat.size, fileSize: stat.size, fileMtimeMs: stat.mtimeMs,
+      metaLines: [], pendingPermissions: [], subAgentsStarted: 0, subAgentsCompleted: 0 },
+  } }));
+  async function snapshot() {
+    const cold = new SessionStateStore();
+    try {
+      let files = cold.getSessionConversationAndArtifacts(id).artifacts;
+      const deadline = Date.now() + 8000;
+      while (files.filter((f) => f.recordedAt).length !== 2 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        files = cold.getSessionConversationAndArtifacts(id).artifacts;
+      }
+      return files.map((f) =>
+        [f.fullPath === note ? "note" : "image", f.recordedAt, f.updatedAt]);
+    } finally { cold.stopBackgroundWork(); }
+  }
+  const expected = [["image", date(3), undefined], ["note", undefined, date(2)],
+    ["image", date(1), undefined], ["image", undefined, undefined]];
+  assert.deepEqual(await snapshot(), expected);
+  fs.copyFileSync(cachePath("a"), cachePath("d"));
+  fs.renameSync(cachePath("b"), cachePath("e"));
+  for (const name of fs.readdirSync(dir)) fs.utimesSync(path.join(dir, name), new Date(), new Date());
+  assert.deepEqual(await snapshot(), expected);
 });
 
 it("keeps recorded canvases and successful published replies without their original tool-start event", async () => {

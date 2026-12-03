@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { applyPermissionEvent, PERMISSION_EVENT_TYPES } from "./permissions.js";
 import { chatUpdate } from "./desktop-content.js";
+import { readImageRecord } from "./transcript-images.js";
 import type { PendingPermissionRequest } from "./types.js";
 
 const HEAD_BYTES = 64;
@@ -49,6 +50,7 @@ export class JsonlLineScanner {
   private headLen = 0;
   private decided = false;
   private keep = false;
+  private isBinaryAsset = false;
   private parts: Buffer[] = [];
   private partsBytes = 0;
   private firstLineBoundary = -1;
@@ -58,7 +60,8 @@ export class JsonlLineScanner {
     private readonly accept: (type: string) => boolean,
     private readonly onLine: (line: string, offset: number, type: string) => void,
     private readonly maxLineBytes: number,
-    startsMidLine = false
+    startsMidLine = false,
+    private readonly onBinaryAsset?: (start: number, end: number) => void
   ) {
     this.lineStart = startOffset;
     if (startsMidLine) {
@@ -85,6 +88,7 @@ export class JsonlLineScanner {
       const segEnd = nl === -1 ? chunk.length : nl;
       this.consume(chunk.subarray(i, segEnd), nl !== -1);
       if (nl === -1) break;
+      if (this.isBinaryAsset) this.onBinaryAsset?.(this.lineStart, chunkOffset + nl);
       this.finishLine();
       this.lineStart = chunkOffset + nl + 1;
       if (this.firstLineBoundary < 0) this.firstLineBoundary = this.lineStart;
@@ -102,7 +106,9 @@ export class JsonlLineScanner {
       }
       if (this.headLen >= HEAD_BYTES || lineEndsHere) {
         this.decided = true;
-        this.keep = this.accept(extractEventType(this.head.subarray(0, this.headLen)));
+        const type = extractEventType(this.head.subarray(0, this.headLen));
+        this.isBinaryAsset = type === "session.binary_asset";
+        this.keep = this.accept(type);
         if (!this.keep) {
           this.parts = [];
           this.partsBytes = 0;
@@ -136,6 +142,7 @@ export class JsonlLineScanner {
       }
     }
     this.headLen = 0;
+    this.isBinaryAsset = false;
     this.decided = false;
     this.keep = false;
     this.parts = [];
@@ -161,9 +168,10 @@ export interface SessionEventIndex {
   subAgentsCompleted: number;
   metaLines: IndexedMetaLine[];
   pendingPermissions: PendingPermissionRequest[];
+  imageTimes?: Record<string, string>;
 }
 
-const INDEX_FILE_PATH = path.join(os.homedir(), ".copilot", "remote-agent-cache", "event-index-v3.json");
+const INDEX_FILE_PATH = path.join(os.homedir(), ".copilot", "remote-agent-cache", "event-index-v4.json");
 const INDEX_CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_META_LINE_BYTES = 256 * 1024;
 const MAX_META_LINES_PER_SESSION = 500;
@@ -174,7 +182,7 @@ const MAX_META_LINES_PER_SESSION = 500;
  */
 export class EventLogIndexer {
   private readonly indexes = new Map<string, SessionEventIndex>();
-  private readonly queue: Array<{ sessionId: string; eventsPath: string }> = [];
+  private readonly queue: Array<{ sessionId: string; eventsPath: string; backfillImages: boolean }> = [];
   private readonly queued = new Set<string>();
   private readonly listeners = new Set<(sessionId: string) => void>();
   private draining = false;
@@ -210,7 +218,7 @@ export class EventLogIndexer {
     this.listeners.add(listener);
   }
 
-  requestScan(sessionId: string, eventsPath: string, priority = false): void {
+  requestScan(sessionId: string, eventsPath: string, priority = false, backfillImages = false): void {
     if (this.stopped) return;
     let stat: fs.Stats;
     try {
@@ -220,21 +228,22 @@ export class EventLogIndexer {
     }
     const existing = this.indexes.get(sessionId);
     if (existing && existing.fileId === fileIdentity(stat) && existing.fileSize === stat.size &&
-        existing.fileMtimeMs === stat.mtimeMs) {
+        existing.fileMtimeMs === stat.mtimeMs && (!backfillImages || existing.imageTimes)) {
       return;
     }
     if (this.queued.has(sessionId)) {
-      if (priority) {
+      if (priority || backfillImages) {
         const idx = this.queue.findIndex((q) => q.sessionId === sessionId);
-        if (idx > 0) this.queue.unshift(...this.queue.splice(idx, 1));
+        if (idx >= 0) this.queue[idx].backfillImages ||= backfillImages;
+        if (priority && idx > 0) this.queue.unshift(...this.queue.splice(idx, 1));
       }
       return;
     }
     this.queued.add(sessionId);
     if (priority) {
-      this.queue.unshift({ sessionId, eventsPath });
+      this.queue.unshift({ sessionId, eventsPath, backfillImages });
     } else {
-      this.queue.push({ sessionId, eventsPath });
+      this.queue.push({ sessionId, eventsPath, backfillImages });
     }
     void this.drain();
   }
@@ -258,7 +267,7 @@ export class EventLogIndexer {
         const item = this.queue.shift()!;
         this.queued.delete(item.sessionId);
         try {
-          const changed = await this.scan(item.sessionId, item.eventsPath);
+          const changed = await this.scan(item.sessionId, item.eventsPath, item.backfillImages);
           if (changed) {
             this.schedulePersist();
             for (const listener of this.listeners) listener(item.sessionId);
@@ -272,11 +281,11 @@ export class EventLogIndexer {
     }
   }
 
-  private async scan(sessionId: string, eventsPath: string): Promise<boolean> {
+  private async scan(sessionId: string, eventsPath: string, backfillImages: boolean): Promise<boolean> {
     const stat = await fs.promises.stat(eventsPath);
     const fileId = fileIdentity(stat);
     let idx = this.indexes.get(sessionId);
-    if (!idx || idx.fileId !== fileId || stat.size < idx.scannedOffset ||
+    if (!idx || (backfillImages && !idx.imageTimes) || idx.fileId !== fileId || stat.size < idx.scannedOffset ||
         (stat.size === idx.fileSize && stat.mtimeMs !== idx.fileMtimeMs)) {
       idx = {
         fileId,
@@ -287,11 +296,14 @@ export class EventLogIndexer {
         subAgentsCompleted: 0,
         metaLines: [],
         pendingPermissions: [],
+        imageTimes: {},
       };
     }
     if (stat.size === idx.fileSize && stat.mtimeMs === idx.fileMtimeMs && idx.scannedOffset > 0) return false;
 
-    const working: SessionEventIndex = { ...idx, metaLines: [...idx.metaLines] };
+    const imageTimes = idx.imageTimes ? { ...idx.imageTimes } : undefined;
+    const working: SessionEventIndex = { ...idx, metaLines: [...idx.metaLines], imageTimes };
+    const imageRanges: Array<[number, number]> = [];
     const pending = new Map(idx.pendingPermissions.map((request) => [request.requestId, request]));
     const scanner = new JsonlLineScanner(
       working.scannedOffset,
@@ -318,7 +330,7 @@ export class EventLogIndexer {
           working.metaLines = [first, ...working.metaLines.slice(-(MAX_META_LINES_PER_SESSION - 1))];
         }
       },
-      MAX_META_LINE_BYTES
+      MAX_META_LINE_BYTES, false, imageTimes ? (start, end) => imageRanges.push([start, end]) : undefined
     );
 
     const handle = await fs.promises.open(eventsPath, "r");
@@ -330,6 +342,13 @@ export class EventLogIndexer {
         const { bytesRead } = await handle.read(buf, 0, len, pos);
         if (bytesRead <= 0) break;
         scanner.push(bytesRead === len ? buf : buf.subarray(0, bytesRead), pos);
+        for (const [start, end] of imageRanges) {
+          const record = await readImageRecord(handle, start, end);
+          if (imageTimes && record && (!imageTimes[record.digest] || record.timestamp < imageTimes[record.digest])) {
+            imageTimes[record.digest] = record.timestamp;
+          }
+        }
+        imageRanges.length = 0;
         pos += bytesRead;
         // Yield and cap background I/O so the server stays responsive while indexing large logs.
         await new Promise((resolve) => setTimeout(resolve, 10));
@@ -360,12 +379,16 @@ export class EventLogIndexer {
 
   private load(): void {
     try {
-      if (!fs.existsSync(this.indexFile)) return;
-      const raw = JSON.parse(fs.readFileSync(this.indexFile, "utf8")) as {
+      // Upgrade existing permission/sub-agent indexes without rescanning every multi-GB
+      // transcript. Backfill image times when a session with cached images is actually opened.
+      const source = this.indexFile === INDEX_FILE_PATH && !fs.existsSync(this.indexFile)
+        ? path.join(path.dirname(this.indexFile), "event-index-v3.json") : this.indexFile;
+      if (!fs.existsSync(source)) return;
+      const raw = JSON.parse(fs.readFileSync(source, "utf8")) as {
         version?: number;
         sessions?: Record<string, SessionEventIndex>;
       };
-      if (raw.version !== 3 || !raw.sessions) return;
+      if ((raw.version !== 4 && raw.version !== 3) || !raw.sessions) return;
       for (const [id, idx] of Object.entries(raw.sessions)) {
         if (idx && typeof idx.fileId === "string" && Array.isArray(idx.metaLines) && Array.isArray(idx.pendingPermissions)) {
           this.indexes.set(id, idx);
@@ -384,7 +407,7 @@ export class EventLogIndexer {
       const tmp = `${this.indexFile}.tmp`;
       fs.writeFileSync(
         tmp,
-        JSON.stringify({ version: 3, sessions: Object.fromEntries(this.indexes) }),
+        JSON.stringify({ version: 4, sessions: Object.fromEntries(this.indexes) }),
         "utf8"
       );
       fs.renameSync(tmp, this.indexFile);

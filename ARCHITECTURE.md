@@ -198,6 +198,7 @@ The desktop emits megabytes of events a minute (token deltas, Fusion `assistant.
    - Every artifact discovered from `files/`, `checkpoints/`, or `events.jsonl` tool references is validated against the owning session's `~/.copilot/session-state/<id>`, `~/.copilot/attachments/remote-agent/<id>`, or that session's dedicated worktree `cwd`. Artifacts from other sessions never bleed across sessions.
 2. **Large `events.jsonl` Fast-Path & In-Memory Caching**:
    - `getSessionConversationAndArtifacts()` skips multi-megabyte non-conversation records (`session.binary_asset`, `hook.start`, `hook.end`, `session.usage_record`) prior to `JSON.parse()`, parsing 30+ MB session logs in ~80ms cold and `0ms` warm via `sessionDetailCache` keyed by `(eventsSize, eventsMtimeMs)`.
+   - The background event index reads binary image envelopes without decoding their base64 bodies. For an open gallery, the bridge matches restored `files/transcript-images` copies by content SHA-256, deduplicates them, and ranks them by the original event time. Their cache filenames and filesystem dates are not image identities or recording times.
    - On the client (`src/public/app.js`), Frame-1 `localStorage` hydration + background prefetching of top sessions (`schedulePrefetchTopSessions`) makes switching sessions instantaneous.
 3. **Multi-Desktop & Multi-Account Support**:
    - Reads configured GitHub accounts (`accounts` table in `~/.copilot/data.db`) and tags each session with its `@accountLogin`.

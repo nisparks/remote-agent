@@ -97,13 +97,18 @@ it("keeps grandchildren in the mobile drawer and counts running chat children on
   assert.match(html, /⚡ 1 agent</);
 });
 
-it("shows the file's local modification date and time in gallery and inline cards", () => {
+it("labels publication, recording and filesystem times in local time on gallery and inline cards", () => {
   const ui = harness();
   const updatedAt = "2024-01-03T02:05:00.000Z";
   const art = { ...video, updatedAt };
   const localTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(updatedAt));
   for (const render of [ui.gallery, (file: object) => ui.shared({ title: "Video", files: [file] })]) {
     assert.ok(render(art).includes(`datetime="${updatedAt}">Modified ${localTime}</time>`));
+    for (const [field, label] of [["recordedAt", "Recorded"], ["publishedAt", "Published"]]) {
+      assert.ok(render({ ...art, updatedAt: "2030-01-01", [field]: updatedAt })
+        .includes(`datetime="${updatedAt}">${label} ${localTime}</time>`));
+      assert.notEqual(ui.signature({ artifacts: [art] }), ui.signature({ artifacts: [{ ...art, [field]: updatedAt }] }));
+    }
     assert.doesNotMatch(render(video), /<time\b/);
     assert.doesNotMatch(render({ ...art, updatedAt: "invalid" }), /<time\b/);
   }
