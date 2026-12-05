@@ -160,7 +160,7 @@ The desktop emits megabytes of events a minute (token deltas, Fusion `assistant.
      - **Interactive Prompt & Plan Banner**: When a session is waiting on `ask_user` or plan approval, presents one-tap choice buttons or freeform reply right above the composer.
   3. **Artifacts & 3D/Media Gallery**:
      - Category filters: `All`, `Images`, `3D / CAD (.stl)`, `Docs (.md)`, `Data / Code`.
-     - **Interactive 3D STL Viewer**: WebGL/Canvas 3D mesh renderer supporting touch orbit, pinch-to-zoom, pan, wireframe overlay, and normal/shaded lighting so CAD exports can be inspected from every angle on Android.
+     - **Interactive 3D STL Viewer**: WebGL2 draws the full mesh with a depth buffer; a software depth buffer provides the same visibility on WebViews without WebGL2. The viewer supports touch orbit, pinch-to-zoom, pan, wireframe overlay, and shaded snapshots.
      - **Image Lightbox & Touch Annotation Studio**: Pinch-zoom image viewer with a built-in drawing canvas (freehand pen, arrow, rectangle, text label, color picker). Tap **"Send Markup to Copilot"** to rasterize the annotated image and send it with your comment directly into the Desktop session!
   4. **Git Diff & Review Comment Queue**:
      - Inspect modified files and unified diffs in the session's worktree.

@@ -1635,12 +1635,22 @@ button.composer-icon-btn:focus-visible {
 }
 
 #stlCanvas {
-  max-width: 100%;
-  max-height: calc(100dvh - 170px);
+  width: 100%;
+  height: 100%;
+  min-height: 0;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: #060911;
   touch-action: none;
+}
+
+#stlModal .modal-header,
+#stlModal .modal-header > div:last-child {
+  flex-wrap: wrap;
+}
+
+#stlModalTitle {
+  overflow-wrap: anywhere;
 }
 
 .doc-viewer-content {

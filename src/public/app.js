@@ -63,7 +63,7 @@ const state = {
   strokes: [],
   currentStroke: null,
   // 3D STL state
-  stlTriangles: [],
+  stlMesh: null,
   stlRotationX: -0.65,
   stlRotationZ: 0.6,
   stlZoom: 1.0,
@@ -1431,6 +1431,8 @@ async function selectSession(sessionId) {
     document.getElementById("mediaModal")?.classList.remove("open");
     releaseViewer("docModal");
     document.getElementById("docModal")?.classList.remove("open");
+    releaseViewer("stlModal");
+    document.getElementById("stlModal")?.classList.remove("open");
   }
   state.activeSessionId = sessionId;
   state.activeSubAgentId = null;
@@ -4148,6 +4150,14 @@ function renderPanels() {
 }
 
 function releaseViewer(id) {
+  if (id === "stlModal") {
+    stlRequest?.abort();
+    stlRequest = null;
+    state.stlMesh = null;
+    state.currentStlArtifact = null;
+    stlFrame = null;
+    stlGpu?.release();
+  }
   if (id === "mediaModal") {
     if (state.desktopView) {
       clearTimeout(state.desktopView.timer);
@@ -4682,196 +4692,297 @@ function setupAnnotationCanvasEvents() {
 }
 
 // --- Interactive 3D STL Mesh Viewer (Binary & ASCII STL Parser + Touch Orbit Renderer) ---
+const MAX_STL_FACETS = 2_000_000;
+const MAX_STL_BYTES = 128 * 1024 * 1024;
+let stlRequest = null;
+let stlFrame = null;
+let stlGpu;
+
 function parseStlBuffer(buffer) {
+  if (buffer.byteLength > MAX_STL_BYTES) throw new Error("This file exceeds the 128 MiB viewer limit.");
   const view = new DataView(buffer);
-  const triangles = [];
-
-  // Check if binary STL: 80-byte header + uint32 count + count * 50 bytes
-  if (buffer.byteLength >= 84) {
-    const triCount = view.getUint32(80, true);
-    const expectedByteLen = 84 + triCount * 50;
-    if (expectedByteLen === buffer.byteLength && triCount > 0 && triCount < 2_000_000) {
-      let offset = 84;
-      for (let i = 0; i < triCount; i++) {
-        const nx = view.getFloat32(offset, true);
-        const ny = view.getFloat32(offset + 4, true);
-        const nz = view.getFloat32(offset + 8, true);
-        const v1 = [
-          view.getFloat32(offset + 12, true),
-          view.getFloat32(offset + 16, true),
-          view.getFloat32(offset + 20, true),
-        ];
-        const v2 = [
-          view.getFloat32(offset + 24, true),
-          view.getFloat32(offset + 28, true),
-          view.getFloat32(offset + 32, true),
-        ];
-        const v3 = [
-          view.getFloat32(offset + 36, true),
-          view.getFloat32(offset + 40, true),
-          view.getFloat32(offset + 44, true),
-        ];
-        triangles.push({ n: [nx, ny, nz], v1, v2, v3 });
-        offset += 50;
+  const count = view.byteLength >= 84 ? view.getUint32(80, true) : 0;
+  const end = 84 + count * 50;
+  let visitVertices;
+  // A binary header may start with "solid". Trust the record layout, including harmless padding.
+  if (count && end <= view.byteLength && new Uint8Array(buffer, end).every((b) => b === 0 || b === 32 || (b >= 9 && b <= 13))) {
+    if (count > MAX_STL_FACETS) throw new Error("STL exceeds the 2 million facet limit.");
+    visitVertices = (visit) => {
+      for (let facet = 84; facet < end; facet += 50) {
+        for (let p = facet + 12; p < facet + 48; p += 12) {
+          visit(view.getFloat32(p, true), view.getFloat32(p + 4, true), view.getFloat32(p + 8, true));
+        }
       }
-      return triangles;
+    };
+  } else {
+    const header = new TextDecoder().decode(buffer.slice(0, 256));
+    if (!/^\s*solid\b/i.test(header) || header.includes("\0")) {
+      if (view.byteLength >= 8 && view.getUint32(0) === 0x89504e47 && view.getUint32(4) === 0x0d0a1a0a) {
+        throw new Error("This file is a PNG image, not an STL mesh.");
+      }
+      if (count > 0 && count <= MAX_STL_FACETS && end > view.byteLength) {
+        throw new Error(`Incomplete binary STL: ${count.toLocaleString()} facets require ${end.toLocaleString()} bytes; received ${view.byteLength.toLocaleString()}.`);
+      }
+      throw new Error("Not a complete binary or ASCII STL.");
     }
+    const text = new TextDecoder().decode(buffer);
+    const num = "[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?";
+    const vertex = `\\s+vertex\\s+(${num})\\s+(${num})\\s+(${num})`;
+    const facet = new RegExp(`\\s*facet\\s+normal(?:\\s+${num}){3}\\s+outer\\s+loop${vertex.repeat(3)}\\s+endloop\\s+endfacet\\b`, "iy");
+    const solidLine = /\s*(?:solid|endsolid)\b[^\r\n]*/iy;
+    visitVertices = (visit) => {
+      let i = 0;
+      while (i < text.length) {
+        facet.lastIndex = i;
+        const m = facet.exec(text);
+        if (m) {
+          for (let j = 1; j <= 7; j += 3) visit(Number(m[j]), Number(m[j + 1]), Number(m[j + 2]));
+          i = facet.lastIndex;
+        } else {
+          solidLine.lastIndex = i;
+          if (solidLine.test(text)) i = solidLine.lastIndex;
+          else if (!text.slice(i).trim()) break;
+          else throw new Error("Malformed or incomplete ASCII STL facet.");
+        }
+      }
+    };
   }
 
-  // Fallback: ASCII STL
-  const text = new TextDecoder().decode(buffer);
-  const vertexRegex = /vertex\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)/g;
-  const verts = [];
-  for (const m of text.matchAll(vertexRegex)) {
-    verts.push([ parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]) ]);
-  }
-  for (let i = 0; i + 2 < verts.length; i += 3) {
-    triangles.push({ n: [0, 0, 1], v1: verts[i], v2: verts[i + 1], v3: verts[i + 2] });
-  }
-  return triangles;
-}
-
-function normalizeStlTriangles(triangles) {
-  if (triangles.length === 0) return [];
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-
-  for (const t of triangles) {
-    for (const v of [t.v1, t.v2, t.v3]) {
-      if (v[0] < minX) minX = v[0];
-      if (v[1] < minY) minY = v[1];
-      if (v[2] < minZ) minZ = v[2];
-      if (v[0] > maxX) maxX = v[0];
-      if (v[1] > maxY) maxY = v[1];
-      if (v[2] > maxZ) maxZ = v[2];
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  let vertices = 0;
+  visitVertices((x, y, z) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) throw new Error("STL contains non-finite coordinates.");
+    if (++vertices > MAX_STL_FACETS * 3) throw new Error("STL exceeds the 2 million facet limit.");
+    min[0] = Math.min(min[0], x); max[0] = Math.max(max[0], x);
+    min[1] = Math.min(min[1], y); max[1] = Math.max(max[1], y);
+    min[2] = Math.min(min[2], z); max[2] = Math.max(max[2], z);
+  });
+  if (!vertices) throw new Error("STL has no facets.");
+  const dimensions = max.map((v, i) => v - min[i]);
+  const extent = Math.max(...dimensions);
+  if (!Number.isFinite(extent) || !extent) throw new Error("STL has no usable extent.");
+  const center = min.map((v, i) => v + dimensions[i] / 2);
+  const positions = new Float32Array(vertices * 3);
+  let radiusSquared = 0, i = 0, hasSurface = false;
+  visitVertices((x, y, z) => {
+    x = (x - center[0]) / extent; y = (y - center[1]) / extent; z = (z - center[2]) / extent;
+    positions[i++] = x; positions[i++] = y; positions[i++] = z;
+    radiusSquared = Math.max(radiusSquared, x * x + y * y + z * z);
+    if (!hasSurface && i % 9 === 0) {
+      const ax = positions[i - 6] - positions[i - 9], ay = positions[i - 5] - positions[i - 8], az = positions[i - 4] - positions[i - 7];
+      const bx = positions[i - 3] - positions[i - 9], by = positions[i - 2] - positions[i - 8], bz = positions[i - 1] - positions[i - 7];
+      hasSurface = ax * by !== ay * bx || ax * bz !== az * bx || ay * bz !== az * by;
     }
-  }
-
-  const cx = (minX + maxX) / 2;
-  const cy = (minY + maxY) / 2;
-  const cz = (minZ + maxZ) / 2;
-  const span = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1e-5);
-  const scale = 2.0 / span;
-
-  // Decimate if very high poly so mobile touch orbit stays 60fps
-  const step = triangles.length > 25000 ? Math.ceil(triangles.length / 25000) : 1;
-  const normalized = [];
-
-  for (let i = 0; i < triangles.length; i += step) {
-    const t = triangles[i];
-    const p1 = [(t.v1[0] - cx) * scale, (t.v1[1] - cy) * scale, (t.v1[2] - cz) * scale];
-    const p2 = [(t.v2[0] - cx) * scale, (t.v2[1] - cy) * scale, (t.v2[2] - cz) * scale];
-    const p3 = [(t.v3[0] - cx) * scale, (t.v3[1] - cy) * scale, (t.v3[2] - cz) * scale];
-
-    // Compute face normal
-    const ux = p2[0] - p1[0], uy = p2[1] - p1[1], uz = p2[2] - p1[2];
-    const vx = p3[0] - p1[0], vy = p3[1] - p1[1], vz = p3[2] - p1[2];
-    let nx = uy * vz - uz * vy;
-    let ny = uz * vx - ux * vz;
-    let nz = ux * vy - uy * vx;
-    const len = Math.hypot(nx, ny, nz) || 1;
-    nx /= len; ny /= len; nz /= len;
-
-    normalized.push({ p1, p2, p3, n: [nx, ny, nz] });
-  }
-
-  return {
-    triangles: normalized,
-    originalCount: triangles.length,
-    dimensions: [+(maxX - minX).toFixed(2), +(maxY - minY).toFixed(2), +(maxZ - minZ).toFixed(2)],
-  };
+  });
+  if (!hasSurface) throw new Error("STL contains only zero-area facets.");
+  return { positions, dimensions, radius: Math.sqrt(radiusSquared) };
 }
 
 async function openStlViewerModal(art) {
-  state.currentStlArtifact = art;
   const modal = document.getElementById("stlModal");
   const titleEl = document.getElementById("stlModalTitle");
   const statsEl = document.getElementById("stlModalStats");
   if (!modal) return;
 
+  releaseViewer("stlModal");
+  state.currentStlArtifact = art;
+  const request = stlRequest = new AbortController();
+  document.getElementById("stlSnapshotAnnotateBtn").disabled = true;
   titleEl.textContent = `🧊 ${art.name}`;
   statsEl.textContent = "Loading 3D STL geometry...";
   modal.classList.add("open");
   pushOverlayHistory("stlModal");
-
   try {
-    const res = await fetch(withTokenUrl(art.url));
-    const buf = await res.arrayBuffer();
-    const rawTris = parseStlBuffer(buf);
-    const norm = normalizeStlTriangles(rawTris);
-    state.stlTriangles = norm.triangles || [];
+    renderStlCanvas();
+    if (art.sizeBytes > MAX_STL_BYTES) throw new Error("This file exceeds the 128 MiB viewer limit.");
+    const res = await fetch(withTokenUrl(art.url), { signal: request.signal });
+    if (!res.ok) throw new Error(`Download failed (HTTP ${res.status}).`);
+    if (Number(res.headers.get("Content-Length")) > MAX_STL_BYTES) {
+      request.abort();
+      throw new Error("This file exceeds the 128 MiB viewer limit.");
+    }
+    const buffer = await res.arrayBuffer();
+    if (request !== stlRequest) return;
+    const mesh = parseStlBuffer(buffer);
+    state.stlMesh = mesh;
     state.stlRotationX = -0.65;
     state.stlRotationZ = 0.6;
     state.stlZoom = 1.0;
     state.stlPanX = 0;
     state.stlPanY = 0;
-    statsEl.textContent = `${norm.originalCount?.toLocaleString() || 0} tris • Size: ${
-      norm.dimensions ? norm.dimensions.join(" × ") : ""
-    } mm`;
+    statsEl.textContent = `${(mesh.positions.length / 9).toLocaleString()} tris • Size: ${
+      mesh.dimensions.map((v) => +v.toPrecision(5)).join(" × ")
+    } (STL units)`;
     renderStlCanvas();
+    document.getElementById("stlSnapshotAnnotateBtn").disabled = false;
   } catch (err) {
+    if (request !== stlRequest) return;
     statsEl.textContent = `Failed to load STL: ${err.message}`;
   }
 }
 
-function renderStlCanvas() {
-  const canvas = document.getElementById("stlCanvas");
-  if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  const w = canvas.width;
-  const h = canvas.height;
-  ctx.fillStyle = "#060911";
-  ctx.fillRect(0, 0, w, h);
-
-  const tris = state.stlTriangles;
-  if (!tris || tris.length === 0) return;
-
-  const cosZ = Math.cos(state.stlRotationZ), sinZ = Math.sin(state.stlRotationZ);
-  const cosX = Math.cos(state.stlRotationX), sinX = Math.sin(state.stlRotationX);
-  const baseScale = Math.min(w, h) * 0.36 * state.stlZoom;
-  const cx = w / 2 + state.stlPanX;
-  const cy = h / 2 + state.stlPanY;
-
-  const rot = (p) => {
-    const x1 = p[0] * cosZ - p[1] * sinZ;
-    const y1 = p[0] * sinZ + p[1] * cosZ;
-    const z1 = p[2];
-    const y2 = y1 * cosX - z1 * sinX;
-    const z2 = y1 * sinX + z1 * cosX;
-    return [x1, y2, z2];
-  };
-
-  const projected = [];
-  for (const t of tris) {
-    const r1 = rot(t.p1);
-    const r2 = rot(t.p2);
-    const r3 = rot(t.p3);
-    const rn = rot(t.n);
-    const depth = (r1[2] + r2[2] + r3[2]) / 3;
-    projected.push({ r1, r2, r3, rn, depth });
-  }
-
-  projected.sort((a, b) => a.depth - b.depth);
-
-  const light = [0.35, -0.45, 0.82];
-  for (const p of projected) {
-    const dot = Math.abs(p.rn[0] * light[0] + p.rn[1] * light[1] + p.rn[2] * light[2]);
-    const shade = Math.round(45 + dot * 175);
-    ctx.beginPath();
-    ctx.moveTo(cx + p.r1[0] * baseScale, cy - p.r1[1] * baseScale);
-    ctx.lineTo(cx + p.r2[0] * baseScale, cy - p.r2[1] * baseScale);
-    ctx.lineTo(cx + p.r3[0] * baseScale, cy - p.r3[1] * baseScale);
-    ctx.closePath();
-
-    if (!state.stlWireframe) {
-      ctx.fillStyle = `rgb(${Math.round(shade * 0.45)}, ${Math.round(shade * 0.78)}, ${shade})`;
-      ctx.fill();
-    } else {
-      ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
-      ctx.lineWidth = 0.8;
-      ctx.stroke();
+// Orthographic projection makes depth affine across each facet. A per-pixel depth
+// test works for concave and intersecting surfaces, including on WebViews without WebGL.
+function drawStlMesh(mesh, camera, w, h, pixelRatio, pixels, depth) {
+  const cz = Math.cos(camera.stlRotationZ), sz = Math.sin(camera.stlRotationZ);
+  const cx = Math.cos(camera.stlRotationX), sx = Math.sin(camera.stlRotationX);
+  const scale = 0.45 * Math.min(w, h) * camera.stlZoom / mesh.radius;
+  const centerX = w / 2 + camera.stlPanX * pixelRatio, centerY = h / 2 + camera.stlPanY * pixelRatio;
+  const p = new Float64Array(9), v = mesh.positions;
+  depth.fill(-Infinity);
+  pixels.fill(0xff110906); // Opaque #060911 in an RGBA ImageData buffer.
+  for (let i = 0; i < v.length; i += 9) {
+    for (let j = 0; j < 9; j += 3) {
+      const x = v[i + j], y = v[i + j + 1], z = v[i + j + 2], y1 = x * sz + y * cz;
+      p[j] = centerX + scale * (x * cz - y * sz);
+      p[j + 1] = centerY - scale * (y1 * cx - z * sx);
+      p[j + 2] = scale * (y1 * sx + z * cx);
+    }
+    const [x0, y0, z0, x1, y1, z1, x2, y2, z2] = p;
+    const minX = Math.max(0, Math.ceil(Math.min(x0, x1, x2) - 0.5));
+    const maxX = Math.min(w - 1, Math.floor(Math.max(x0, x1, x2) - 0.5));
+    const minY = Math.max(0, Math.ceil(Math.min(y0, y1, y2) - 0.5));
+    const maxY = Math.min(h - 1, Math.floor(Math.max(y0, y1, y2) - 0.5));
+    if (minX > maxX || minY > maxY) continue;
+    const ax = x1 - x0, ay = y1 - y0, bx = x2 - x0, by = y2 - y0;
+    const area = ax * by - ay * bx;
+    if (!area) continue;
+    const dzdx = ((z1 - z0) * by - (z2 - z0) * ay) / area;
+    const dzdy = (ax * (z2 - z0) - bx * (z1 - z0)) / area;
+    const light = Math.max(0, (0.35 * dzdx + 0.45 * dzdy + 0.82) / Math.sqrt(1 + dzdx * dzdx + dzdy * dzdy));
+    const shade = Math.round(64 + 175 * light);
+    const color = 0xff000000 | (shade << 16) | (Math.round(shade * 0.78) << 8) | Math.round(shade * 0.45);
+    const wire = camera.stlWireframe, thickness = 0.65 * pixelRatio;
+    const edgeA = wire && thickness * Math.hypot(bx, by), edgeB = wire && thickness * Math.hypot(ax, ay);
+    const edgeC = wire && thickness * Math.hypot(bx - ax, by - ay);
+    const sign = Math.sign(area), magnitude = Math.abs(area);
+    const dx = minX + 0.5 - x0;
+    for (let y = minY; y <= maxY; ++y) {
+      const dy = y + 0.5 - y0;
+      let a = sign * (dx * by - dy * bx), b = sign * (ax * dy - ay * dx);
+      let z = z0 + dzdx * dx + dzdy * dy;
+      let offset = y * w + minX;
+      for (let x = minX; x <= maxX; ++x, ++offset, a += sign * by, b -= sign * ay, z += dzdx) {
+        const c = magnitude - a - b;
+        if (a < -1e-8 || b < -1e-8 || c < -1e-8 || z <= depth[offset]) continue;
+        depth[offset] = z;
+        pixels[offset] = wire && (a <= edgeA || b <= edgeB || c <= edgeC) ? 0xfff8bd38 : color;
+      }
     }
   }
+}
+
+function createStlGpuRenderer() {
+  // Keep the visible canvas snapshot-ready and able to use the software depth buffer
+  // if a mobile WebView has no GPU context or loses it while the viewer is open.
+  const surface = document.createElement("canvas");
+  const gl = surface.getContext("webgl2", { alpha: false, depth: true, antialias: true });
+  if (!gl) return null;
+  const program = gl.createProgram();
+  const attach = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+    gl.deleteShader(shader);
+  };
+  attach(gl.VERTEX_SHADER, `#version 300 es
+    layout(location = 0) in vec3 point;
+    uniform vec4 angles;
+    uniform vec2 scale, pan;
+    out vec3 viewPoint, bary;
+    void main() {
+      float y = dot(point.xy, angles.yx);
+      viewPoint = vec3(point.x * angles.x - point.y * angles.y,
+                       y * angles.z - point.z * angles.w, y * angles.w + point.z * angles.z);
+      gl_Position = vec4(viewPoint.xy * scale + pan, -viewPoint.z, 1.0);
+      int k = gl_VertexID % 3;
+      bary = vec3(k == 0, k == 1, k == 2);
+    }`);
+  attach(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float;
+    in vec3 viewPoint, bary;
+    uniform float wire;
+    out vec4 color;
+    void main() {
+      vec3 normal = normalize(cross(dFdx(viewPoint), dFdy(viewPoint)));
+      float shade = 0.25 + 0.69 * max(0.0, dot(normal, vec3(-0.35, 0.45, 0.82)));
+      vec3 base = shade * vec3(0.45, 0.78, 1.0);
+      vec3 d = bary / max(fwidth(bary), vec3(1e-8));
+      float edge = wire > 0.0 ? 1.0 - smoothstep(0.0, wire, min(d.x, min(d.y, d.z))) : 0.0;
+      color = vec4(mix(base, vec3(0.22, 0.74, 0.97), edge), 1.0);
+    }`);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    console.warn("STL GPU initialization failed; using software depth buffer:", gl.getProgramInfoLog(program));
+    gl.deleteProgram(program);
+    return null;
+  }
+  const angles = gl.getUniformLocation(program, "angles"), scale = gl.getUniformLocation(program, "scale");
+  const pan = gl.getUniformLocation(program, "pan"), wire = gl.getUniformLocation(program, "wire");
+  let buffer, uploaded;
+  function release() {
+    if (buffer) gl.deleteBuffer(buffer);
+    buffer = uploaded = null;
+  }
+  return { release, draw(mesh, camera, w, h, ratio, ctx) {
+    if (gl.isContextLost()) return false;
+    if (surface.width !== w || surface.height !== h) { surface.width = w; surface.height = h; }
+    if (mesh !== uploaded) {
+      release();
+      buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.positions, gl.STATIC_DRAW);
+      if (gl.getError() !== gl.NO_ERROR) {
+        console.warn("STL GPU upload failed; using software depth buffer.");
+        release();
+        stlGpu = null;
+        return false;
+      }
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      uploaded = mesh;
+    }
+    gl.viewport(0, 0, w, h);
+    gl.useProgram(program);
+    gl.enable(gl.DEPTH_TEST);
+    gl.clearColor(6/255, 9/255, 17/255, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const span = Math.min(w, h) * 0.9 * camera.stlZoom / mesh.radius;
+    gl.uniform4f(angles, Math.cos(camera.stlRotationZ), Math.sin(camera.stlRotationZ),
+      Math.cos(camera.stlRotationX), Math.sin(camera.stlRotationX));
+    gl.uniform2f(scale, span / w, span / h);
+    gl.uniform2f(pan, 2 * camera.stlPanX * ratio / w, -2 * camera.stlPanY * ratio / h);
+    gl.uniform1f(wire, camera.stlWireframe ? ratio : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, mesh.positions.length / 3);
+    if (gl.isContextLost()) return false;
+    ctx.drawImage(surface, 0, 0);
+    return true;
+  } };
+}
+
+function renderStlCanvas() {
+  const canvas = document.getElementById("stlCanvas");
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  if (!width || !height) return;
+  const pixelRatio = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(1_500_000 / (width * height)));
+  const w = Math.max(1, Math.round(width * pixelRatio)), h = Math.max(1, Math.round(height * pixelRatio));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) throw new Error("This browser could not initialize the drawing canvas.");
+  if (!state.stlMesh) {
+    ctx.fillStyle = "#060911";
+    ctx.fillRect(0, 0, w, h);
+    return;
+  }
+  if (stlGpu === undefined) stlGpu = createStlGpuRenderer();
+  if (stlGpu?.draw(state.stlMesh, state, w, h, pixelRatio, ctx)) return;
+  if (!stlFrame || stlFrame.image.width !== w || stlFrame.image.height !== h) {
+    const image = ctx.createImageData(w, h);
+    stlFrame = { image, pixels: new Uint32Array(image.data.buffer), depth: new Float32Array(w * h) };
+  }
+  drawStlMesh(state.stlMesh, state, w, h, pixelRatio, stlFrame.pixels, stlFrame.depth);
+  ctx.putImageData(stlFrame.image, 0, 0);
 }
 
 function setupStlCanvasEvents() {
@@ -4881,6 +4992,11 @@ function setupStlCanvasEvents() {
   let lastX = 0;
   let lastY = 0;
   let lastPinchDist = null;
+  let frame = 0;
+  const redraw = () => {
+    if (!frame) frame = requestAnimationFrame(() => { frame = 0; if (state.stlMesh) renderStlCanvas(); });
+  };
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(redraw).observe(canvas);
 
   canvas.addEventListener("mousedown", (e) => {
     dragging = true;
@@ -4895,7 +5011,7 @@ function setupStlCanvasEvents() {
     lastY = e.clientY;
     state.stlRotationZ += dx * 0.01;
     state.stlRotationX += dy * 0.01;
-    renderStlCanvas();
+    redraw();
   });
   window.addEventListener("mouseup", () => {
     dragging = false;
@@ -4905,7 +5021,7 @@ function setupStlCanvasEvents() {
     (e) => {
       e.preventDefault();
       state.stlZoom = Math.max(0.25, Math.min(5.0, state.stlZoom * (e.deltaY < 0 ? 1.12 : 0.9)));
-      renderStlCanvas();
+      redraw();
     },
     { passive: false }
   );
@@ -4920,6 +5036,8 @@ function setupStlCanvasEvents() {
         lastY = e.touches[0].clientY;
       } else if (e.touches.length === 2) {
         dragging = false;
+        lastX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        lastY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
         lastPinchDist = Math.hypot(
           e.touches[0].clientX - e.touches[1].clientX,
           e.touches[0].clientY - e.touches[1].clientY
@@ -4940,7 +5058,7 @@ function setupStlCanvasEvents() {
         lastY = e.touches[0].clientY;
         state.stlRotationZ += dx * 0.012;
         state.stlRotationX += dy * 0.012;
-        renderStlCanvas();
+        redraw();
       } else if (e.touches.length === 2 && lastPinchDist) {
         const dist = Math.hypot(
           e.touches[0].clientX - e.touches[1].clientX,
@@ -4948,17 +5066,25 @@ function setupStlCanvasEvents() {
         );
         const ratio = dist / lastPinchDist;
         lastPinchDist = dist;
+        const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        state.stlPanX += midX - lastX;
+        state.stlPanY += midY - lastY;
+        lastX = midX;
+        lastY = midY;
         state.stlZoom = Math.max(0.25, Math.min(5.0, state.stlZoom * ratio));
-        renderStlCanvas();
+        redraw();
       }
     },
     { passive: false }
   );
 
-  canvas.addEventListener("touchend", () => {
-    dragging = false;
+  canvas.addEventListener("touchend", (e) => {
+    dragging = e.touches.length === 1;
+    if (dragging) { lastX = e.touches[0].clientX; lastY = e.touches[0].clientY; }
     lastPinchDist = null;
   });
+  canvas.addEventListener("touchcancel", () => { dragging = false; lastPinchDist = null; });
 }
 
 // --- Text / Markdown / JSON Artifact Viewer ---
@@ -6349,13 +6475,16 @@ function setupEventListeners() {
   });
   document.getElementById("stlSnapshotAnnotateBtn")?.addEventListener("click", () => {
     const stlCanvas = document.getElementById("stlCanvas");
-    if (!stlCanvas || !state.currentStlArtifact) return;
+    const art = state.currentStlArtifact;
+    if (!stlCanvas || !art || !state.stlMesh) return;
+    renderStlCanvas();
     const snapUrl = stlCanvas.toDataURL("image/png");
     document.getElementById("stlModal")?.classList.remove("open");
+    releaseViewer("stlModal");
     openImageAnnotationModal(
       {
-        ...state.currentStlArtifact,
-        name: `${state.currentStlArtifact.name}-3d-view.png`,
+        ...art,
+        name: `${art.name}-3d-view.png`,
       },
       snapUrl
     );

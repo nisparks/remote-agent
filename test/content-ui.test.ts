@@ -41,7 +41,7 @@ function harness() {
   const refreshes: number[] = [];
   let captureRequests = 0;
   const ctx = vm.createContext({
-    URL, URLSearchParams, console, AbortController, setTimeout, clearTimeout,
+    URL, URLSearchParams, TextDecoder, console, AbortController, setTimeout, clearTimeout,
     fetch: async () => {
       captureRequests++;
       return { ok: false, json: async () => ({ error: "Copilot is minimized" }) };
@@ -63,6 +63,12 @@ function harness() {
     sendShortcut: isComposerSendShortcut,
     gallery(art) { state.artifacts = [art]; renderArtifactsGallery(); return document.getElementById("artifactsGrid").innerHTML; },
     signature: detailSignature,
+    parseStl: parseStlBuffer,
+    raster(mesh) {
+      const pixels = new Uint32Array(128 * 128);
+      drawStlMesh(mesh, { ...state, stlRotationX: 0, stlRotationZ: 0 }, 128, 128, 1, pixels, new Float32Array(pixels.length));
+      return pixels;
+    },
     drawer(sessions) { state.sessions = sessions; renderSessionsList(); return document.getElementById("sessionsList").innerHTML; },
     desktopActive() { return state.desktopView !== null; },
     artifactOutsideGallery(art) { state.turns = [{ artifacts: [art] }]; return findArtifact(art.id); },
@@ -77,6 +83,8 @@ function harness() {
     sendShortcut(event: object): boolean;
     gallery(art: object): string;
     signature(detail: object): string;
+    parseStl(buffer: ArrayBuffer): { positions: Float32Array; dimensions: number[]; radius: number };
+    raster(mesh: { positions: Float32Array; radius: number }): Uint32Array;
     drawer(sessions: object[]): string;
     desktopActive(): boolean;
     artifactOutsideGallery(art: object): object;
@@ -85,6 +93,49 @@ function harness() {
 }
 
 const video = { id: "video", name: "Demo.mp4", category: "video", url: "/api/sessions/current/artifact?path=demo.mp4" };
+
+it("renders a dense, padded binary STL plate without dropping alternating facets", () => {
+  const ui = harness();
+  const n = 128, count = 2 * n * n, end = 84 + count * 50;
+  const buffer = new ArrayBuffer(end + 2), view = new DataView(buffer);
+  new Uint8Array(buffer).set(new TextEncoder().encode("solid binary header"));
+  view.setUint32(80, count, true);
+  view.setUint16(end, 0x0d0a);
+  for (let i = 0; i < count; i++) {
+    const x = (i >> 1) % n, y = Math.floor(i / (2 * n));
+    const vertices = i % 2 ? [[x, y], [x + 1, y + 1], [x, y + 1]] : [[x, y], [x + 1, y], [x + 1, y + 1]];
+    vertices.forEach(([a, b], j) => {
+      const p = 96 + i * 50 + j * 12;
+      view.setFloat32(p, a, true); view.setFloat32(p + 4, b, true);
+    });
+  }
+  const mesh = ui.parseStl(buffer);
+  assert.equal(mesh.positions.length / 9, count);
+  assert.deepEqual(Array.from(mesh.dimensions), [n, n, 0]);
+  const pixels = ui.raster(mesh);
+  for (let y = 25; y < 103; y++) for (let x = 25; x < 103; x++) {
+    assert.notEqual(pixels[y * 128 + x], pixels[0], `hole at ${x},${y}`);
+  }
+  assert.throws(() => ui.parseStl(buffer.slice(0, end - 1)), /complete/);
+  view.setFloat32(96, NaN, true);
+  assert.throws(() => ui.parseStl(buffer), /non-finite/);
+});
+
+it("resolves crossing ASCII STL faces per pixel regardless of facet order", () => {
+  const ui = harness();
+  const facet = (z1: number, z2: number) =>
+    `facet normal 0 0 0\nouter loop\nvertex -1e0 -1 ${z1}\nvertex 1 -1 ${z2}\nvertex 0 1 0\nendloop\nendfacet`;
+  const mesh = ui.parseStl(new TextEncoder().encode(`solid test\n${facet(-1, 1)}\n${facet(0, 0)}\nendsolid\n`).buffer);
+  const ramp = mesh.positions.slice(0, 9), flat = mesh.positions.slice(9);
+  const both = ui.raster(mesh);
+  const left = 75 * 128 + 55, right = 75 * 128 + 73;
+  assert.notEqual(both[left], both[right]);
+  assert.equal(both[left], ui.raster({ ...mesh, positions: flat })[left]);
+  assert.equal(both[right], ui.raster({ ...mesh, positions: ramp })[right]);
+  mesh.positions.set(flat); mesh.positions.set(ramp, 9);
+  assert.deepEqual(ui.raster(mesh), both);
+  assert.throws(() => ui.parseStl(new TextEncoder().encode("solid broken\nfacet normal 0 0 1\nvertex 0 0 1").buffer), /incomplete/);
+});
 
 it("keeps grandchildren in the mobile drawer and counts running chat children on the parent", () => {
   const html = harness().drawer([
