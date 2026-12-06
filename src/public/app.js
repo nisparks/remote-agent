@@ -1402,7 +1402,7 @@ function applySessionPayload(data, scrollBottom = false) {
         canvases: data.canvases || [],
         widgets: data.widgets || [],
         panelsError: data.panelsError,
-        subAgents: (data.subAgents || []).slice(0, 20),
+        subAgents: [...state.subAgents].sort((a, b) => subAgentActivity(b) - subAgentActivity(a)).slice(0, 20),
         detachedShells: data.detachedShells || [],
         todos: data.todos || [],
         reviews: data.reviews || [],
@@ -1514,7 +1514,8 @@ function detailSignature(d) {
       ].join(":")
     )
     .join("|");
-  const subs = (d?.subAgents || []).map((a) => `${a.status || ""}${(a.turns || []).length}`).join(",");
+  const subs = (d?.subAgents || []).map((a) =>
+    `${a.toolCallId}:${a.name}:${a.status}:${a.turns?.length || 0}:${subAgentActivity(a)}`).join(",");
   return [
     turns.length,
     recent,
@@ -3193,6 +3194,53 @@ function formatNativeThoughtRow(reasoningText) {
   `;
 }
 
+function activityTime(value) {
+  const ms = value ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? ms : -Infinity;
+}
+
+// Detail payloads are replaced, not mutated. Reuse this scan across the picker,
+// cards and change fingerprint until the next snapshot arrives.
+const subAgentActivityCache = new WeakMap();
+function subAgentActivity(agent) {
+  if (subAgentActivityCache.has(agent)) return subAgentActivityCache.get(agent);
+  let latest = Math.max(activityTime(agent.updatedAt), activityTime(agent.startedAt), activityTime(agent.completedAt));
+  for (const turn of agent.turns || []) {
+    latest = Math.max(latest, activityTime(turn.timestamp));
+    for (const tool of turn.toolCalls || []) {
+      latest = Math.max(latest, activityTime(tool.startedAt), activityTime(tool.completedAt));
+    }
+  }
+  subAgentActivityCache.set(agent, latest);
+  return latest;
+}
+
+function rankedAgents(sessionId) {
+  if (!sessionId) return [];
+  return [
+    ...state.sessions.filter((s) => s.parentSessionId === sessionId).map((s) => ({
+      kind: "session", id: s.id, name: s.title, running: s.isRunning,
+      time: activityTime(s.updatedAt), item: s,
+    })),
+    ...state.subAgents.map((a) => ({
+      kind: "task", id: a.toolCallId, name: a.name, running: a.status === "running",
+      time: subAgentActivity(a), item: a,
+    })),
+  ].sort((a, b) => b.time - a.time || a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
+}
+
+function openAgentTarget(kind, id) {
+  if (state.activeTab !== "stream") document.querySelector('.view-tab[data-tab="stream"]')?.click();
+  if (kind === "session") {
+    selectSession(id);
+    return;
+  }
+  state.activeSubAgentId = kind === "task" ? id : null;
+  state.activeDetachedShellId = kind === "shell" ? id : null;
+  renderAgentHierarchyBar();
+  renderTurns(kind === "task");
+}
+
 function renderWorkspaceStatusBar() {
   const bar = document.getElementById("workspaceStatusBar");
   if (!bar) return;
@@ -3238,7 +3286,7 @@ function renderWorkspaceStatusBar() {
       (state.subAgents ? state.subAgents.filter((a) => a.status === "running").length : s.counts?.runningSubAgents || 0) +
       state.sessions.filter((x) => x.parentSessionId === s.id && x.isRunning).length;
     pills.push(
-      `<button class="ws-pill" data-jump-tab="todos" title="View Sub-Agents &amp; Child Sessions">Agents <span style="color:${
+      `<button class="ws-pill" data-jump-tab="todos" data-jump-agents title="View Sub-Agents &amp; Child Sessions">Agents <span style="color:${
         runningCount > 0 ? "#d2a8ff" : "#94a3b8"
       }">${runningCount > 0 ? `${runningCount} active / ` : ""}${subAgentsCount}</span></button>`
     );
@@ -3272,6 +3320,7 @@ function renderWorkspaceStatusBar() {
       const targetTab = btn.getAttribute("data-jump-tab");
       if (targetTab) {
         document.querySelector(`.view-tab[data-tab="${targetTab}"]`)?.click();
+        if (btn.hasAttribute("data-jump-agents")) document.getElementById("subAgentsContainer")?.scrollIntoView({ block: "start" });
       }
     });
   });
@@ -3289,24 +3338,34 @@ function renderAgentHierarchyBar() {
   const s = state.activeSession;
   if (!s) {
     bar.style.display = "none";
-    bar.innerHTML = "";
     return;
   }
 
   const parentSess = s.parentSessionId
     ? state.sessions.find((x) => x.id === s.parentSessionId)
     : null;
-  const childSessions = state.sessions.filter((x) => x.parentSessionId === s.id);
-  const subAgents = state.subAgents || [];
+  const agents = rankedAgents(s.id);
   const detachedShells = state.detachedShells || [];
 
-  if (!parentSess && childSessions.length === 0 && subAgents.length === 0 && detachedShells.length === 0) {
+  if (!parentSess && !agents.length && !detachedShells.length) {
     bar.style.display = "none";
-    bar.innerHTML = "";
     return;
   }
 
   bar.style.display = "flex";
+  const picker = document.getElementById("agentJumpSelect");
+  const running = agents.filter((a) => a.running);
+  const group = (label, items) => items.length ? `<optgroup label="${label}">${items.map((a) =>
+    `<option data-kind="${a.kind}" value="${escapeHtml(a.id)}">${escapeHtml(a.name)} · ${
+      a.kind === "task" ? escapeHtml(a.item.description || "Task") : "Child chat"}</option>`
+  ).join("")}</optgroup>` : "";
+  const options = `<option value="">${running.length ? `Active (${running.length})` : "Jump to agent"}</option>` +
+    group("Active · newest first", running) + group("Other agents · newest first", agents.filter((a) => !a.running));
+  picker.hidden = !agents.length;
+  if (picker.dataset.rendered !== options) {
+    picker.innerHTML = options;
+    picker.dataset.rendered = options;
+  }
   const pills = [];
 
   if (parentSess) {
@@ -3320,13 +3379,14 @@ function renderAgentHierarchyBar() {
     `<button class="hierarchy-node-pill ${isMainActive ? "active" : ""}" data-select-main="1">Main Lead (${state.turns.length})</button>`
   );
 
-  for (const cs of childSessions) {
-    pills.push(
-      `<button class="hierarchy-node-pill ${cs.isRunning ? "running" : ""}" data-jump-session="${escapeHtml(cs.id)}" title="${escapeHtml(cs.title)}">↳ ${escapeHtml(cs.title)}</button>`
-    );
-  }
-
-  for (const sa of subAgents) {
+  for (const agent of agents) {
+    if (agent.kind === "session") {
+      pills.push(
+        `<button class="hierarchy-node-pill ${agent.running ? "running" : ""}" data-jump-session="${escapeHtml(agent.id)}" title="${escapeHtml(agent.name)}">↳ ${escapeHtml(agent.name)}</button>`
+      );
+      continue;
+    }
+    const sa = agent.item;
     const isSel = state.activeSubAgentId === sa.toolCallId || state.activeSubAgentId === sa.id;
     const isRun = sa.status === "running";
     const statusIcon = isRun ? "⚡" : sa.status === "failed" ? "✕" : "✓";
@@ -3344,50 +3404,16 @@ function renderAgentHierarchyBar() {
     );
   }
 
-  bar.innerHTML = pills.join("");
-
-  const ensureStreamTabActive = () => {
-    if (state.activeTab !== "stream") {
-      document.querySelector('.view-tab[data-tab="stream"]')?.click();
-    }
-  };
-
-  bar.querySelector("[data-select-main]")?.addEventListener("click", () => {
-    state.activeSubAgentId = null;
-    state.activeDetachedShellId = null;
-    ensureStreamTabActive();
-    renderAgentHierarchyBar();
-    renderTurns(false);
-  });
-
-  bar.querySelectorAll("[data-select-subagent]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.getAttribute("data-select-subagent");
-      state.activeSubAgentId = id;
-      state.activeDetachedShellId = null;
-      ensureStreamTabActive();
-      renderAgentHierarchyBar();
-      renderTurns(true);
-    });
-  });
-
-  bar.querySelectorAll("[data-select-shell]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.getAttribute("data-select-shell");
-      state.activeDetachedShellId = id;
-      state.activeSubAgentId = null;
-      ensureStreamTabActive();
-      renderAgentHierarchyBar();
-      renderTurns(false);
-    });
-  });
-
-  bar.querySelectorAll("[data-jump-session]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.getAttribute("data-jump-session");
-      if (id) selectSession(id);
-    });
-  });
+  const links = document.getElementById("agentHierarchyLinks");
+  const html = pills.join("");
+  if (links.dataset.rendered !== html) {
+    links.innerHTML = html;
+    links.dataset.rendered = html;
+  }
+  if (links.dataset.sessionId !== s.id) {
+    links.scrollLeft = 0;
+    links.dataset.sessionId = s.id;
+  }
 }
 
 function renderTurns(scrollBottom = false) {
@@ -5380,10 +5406,7 @@ function renderTodosAndMcps() {
     const parentSess = s?.parentSessionId
       ? state.sessions.find((x) => x.id === s.parentSessionId)
       : null;
-    const childSessions = s
-      ? state.sessions.filter((x) => x.parentSessionId === s.id)
-      : [];
-    const subAgents = state.subAgents || [];
+    const agents = rankedAgents(s?.id);
 
     const blocks = [];
     if (parentSess) {
@@ -5400,18 +5423,18 @@ function renderTodosAndMcps() {
       `);
     }
 
-    if (childSessions.length > 0) {
-      blocks.push(
-        `<strong>Child Sessions (${childSessions.length})</strong>` +
-          childSessions
-            .map(
-              (cs) => `
+    if (agents.length) blocks.push(`<strong>Agents (${agents.filter((a) => a.running).length} active / ${agents.length}) · Most recently updated</strong>`);
+    for (const { kind, item, time } of agents) {
+      const updated = Number.isFinite(time) ? ` · Updated ${formatTimeAgo(time)}` : "";
+      if (kind === "session") {
+        const cs = item;
+        blocks.push(`
               <div class="turn-card" style="padding: 10px 12px;">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                   <div>
                     <div style="font-weight:600;font-size:13px;">↳ ${escapeHtml(cs.title)}</div>
                     <div style="font-size:11.5px;color:var(--text-secondary);">
-                      ${cs.branch ? `#${escapeHtml(cs.branch)} · ` : ""}${escapeHtml(cs.model || "auto")} · ${formatTimeAgo(cs.updatedAt)}
+                      Child chat · ${cs.branch ? `#${escapeHtml(cs.branch)} · ` : ""}${escapeHtml(cs.model || "auto")}${updated}
                     </div>
                   </div>
                   <div style="display:flex;gap:6px;align-items:center;">
@@ -5419,39 +5442,21 @@ function renderTodosAndMcps() {
                     <button class="btn btn-sm jump-session-btn" data-target-session="${escapeHtml(cs.id)}">Open</button>
                   </div>
                 </div>
-              </div>`
-            )
-            .join("")
-      );
-    }
-
-    if (subAgents.length > 0) {
-      const runningCnt = subAgents.filter((a) => a.status === "running").length;
-      blocks.push(
-        `<strong>Background &amp; Sub-Agents (${
-          runningCnt > 0 ? `${runningCnt} running / ` : ""
-        }${subAgents.length} total)</strong>` +
-          subAgents
-            .map((sa) => {
-              const badgeCls =
-                sa.status === "running"
-                  ? "badge-busy"
-                  : sa.status === "failed"
-                  ? "badge-alert"
-                  : "badge-idle";
-              const stats = [];
-              stats.push(sa.mode === "background" ? "Background" : "Sync");
-              stats.push(sa.agentType);
-              if (sa.model) stats.push(sa.model);
-              if (sa.totalToolCalls) stats.push(`${sa.totalToolCalls} tools`);
-              if (sa.totalTokens) stats.push(`${formatCompactNum(sa.totalTokens)} tokens`);
-              if (sa.durationMs) stats.push(`${Math.round(sa.durationMs / 1000)}s`);
-              return `
-                <details class="turn-card" style="padding: 10px 12px;">
+              </div>`);
+      } else {
+        const sa = item;
+        const badgeCls = sa.status === "running" ? "badge-busy" : sa.status === "failed" ? "badge-alert" : "badge-idle";
+        const stats = [sa.mode === "background" ? "Background task" : "Sync task", sa.agentType];
+        if (sa.model) stats.push(sa.model);
+        if (sa.totalToolCalls) stats.push(`${sa.totalToolCalls} tools`);
+        if (sa.totalTokens) stats.push(`${formatCompactNum(sa.totalTokens)} tokens`);
+        if (sa.durationMs) stats.push(`${Math.round(sa.durationMs / 1000)}s`);
+        blocks.push(`
+                <details class="turn-card" data-task-id="${escapeHtml(sa.toolCallId)}" style="padding: 10px 12px;">
                   <summary style="cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                     <div>
                       <div style="font-weight:600;font-size:13px;">[${escapeHtml(sa.name)}] ${escapeHtml(sa.description)}</div>
-                      <div style="font-size:11.5px;color:var(--text-secondary);">${escapeHtml(stats.join(" · "))}</div>
+                      <div style="font-size:11.5px;color:var(--text-secondary);">${escapeHtml(stats.join(" · "))}${updated}</div>
                     </div>
                     <div style="display:flex;gap:6px;align-items:center;">
                       <button class="btn btn-sm inspect-subagent-from-tab-btn" data-subagent-id="${escapeHtml(sa.toolCallId)}">Open Stream →</button>
@@ -5465,20 +5470,17 @@ function renderTodosAndMcps() {
                   ? `Sub-Agent Output:\n${escapeHtml(sa.resultPreview)}`
                   : "No output recorded yet."
               }</div>
-                </details>`;
-            })
-            .join("")
-      );
+                </details>`);
+      }
     }
 
+    const expanded = new Set([...subAgentsEl.querySelectorAll("details[open]")].map((el) => el.dataset.taskId));
     subAgentsEl.innerHTML = blocks.join("");
+    for (const el of subAgentsEl.querySelectorAll("details[data-task-id]")) el.open = expanded.has(el.dataset.taskId);
     subAgentsEl.querySelectorAll(".jump-session-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const targetId = btn.getAttribute("data-target-session");
-        if (targetId) {
-          selectSession(targetId);
-          document.querySelector('.view-tab[data-tab="stream"]')?.click();
-        }
+        if (targetId) openAgentTarget("session", targetId);
       });
     });
     subAgentsEl.querySelectorAll(".inspect-subagent-from-tab-btn").forEach((btn) => {
@@ -5486,13 +5488,7 @@ function renderTodosAndMcps() {
         e.preventDefault();
         e.stopPropagation();
         const targetId = btn.getAttribute("data-subagent-id");
-        if (targetId) {
-          state.activeSubAgentId = targetId;
-          state.activeDetachedShellId = null;
-          document.querySelector('.view-tab[data-tab="stream"]')?.click();
-          renderAgentHierarchyBar();
-          renderTurns(true);
-        }
+        if (targetId) openAgentTarget("task", targetId);
       });
     });
   }
@@ -6119,6 +6115,20 @@ function setupEventListeners() {
 
   document.getElementById("jumpToBottomBtn")?.addEventListener("click", () => {
     scrollStreamToBottomIfSticky(true);
+  });
+
+  document.getElementById("agentJumpSelect")?.addEventListener("change", (event) => {
+    const picker = event.currentTarget;
+    const option = picker.selectedOptions[0];
+    picker.selectedIndex = 0;
+    if (option?.dataset.kind) openAgentTarget(option.dataset.kind, option.value);
+  });
+  document.getElementById("agentHierarchyLinks")?.addEventListener("click", (event) => {
+    const data = event.target.closest("button")?.dataset;
+    if (data?.jumpSession) openAgentTarget("session", data.jumpSession);
+    else if (data?.selectSubagent) openAgentTarget("task", data.selectSubagent);
+    else if (data?.selectShell) openAgentTarget("shell", data.selectShell);
+    else if (data?.selectMain) openAgentTarget("main");
   });
 
   // View Tabs switching

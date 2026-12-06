@@ -13,6 +13,8 @@ function harness() {
     src = "";
     controls = false;
     preload = "";
+    dataset: Record<string, string> = {};
+    style: Record<string, string> = {};
     children: Element[] = [];
     attributes = new Map<string, string>();
     events = new Map<string, () => void>();
@@ -63,6 +65,11 @@ function harness() {
     sendShortcut: isComposerSendShortcut,
     gallery(art) { state.artifacts = [art]; renderArtifactsGallery(); return document.getElementById("artifactsGrid").innerHTML; },
     signature: detailSignature,
+    agents(chats, tasks) {
+      state.activeSession = { id: "root" }; state.sessions = chats; state.subAgents = tasks;
+      renderAgentHierarchyBar(); renderTodosAndMcps();
+      return ["agentHierarchyLinks", "agentJumpSelect", "subAgentsContainer"].map(id => document.getElementById(id).innerHTML);
+    },
     parseStl: parseStlBuffer,
     raster(mesh) {
       const pixels = new Uint32Array(128 * 128);
@@ -83,6 +90,7 @@ function harness() {
     sendShortcut(event: object): boolean;
     gallery(art: object): string;
     signature(detail: object): string;
+    agents(chats: object[], tasks: object[]): [string, string, string];
     parseStl(buffer: ArrayBuffer): { positions: Float32Array; dimensions: number[]; radius: number };
     raster(mesh: { positions: Float32Array; radius: number }): Uint32Array;
     drawer(sessions: object[]): string;
@@ -93,6 +101,34 @@ function harness() {
 }
 
 const video = { id: "video", name: "Demo.mp4", category: "video", url: "/api/sessions/current/artifact?path=demo.mp4" };
+
+it("orders task and child-chat links and cards by activity, with running agents first in the jump picker", () => {
+  const ui = harness();
+  const at = (h: number) => `2026-12-01T${String(h).padStart(2, "0")}:00:00Z`;
+  const chats = [
+    { parentSessionId: "root", id: "chat", title: "Child", isRunning: true, updatedAt: at(10) },
+    { parentSessionId: "unrelated", id: "foreign", title: "Other", isRunning: true, updatedAt: at(18) },
+  ];
+  const agent = (id: string, extra: object) => ({ id, name: id, toolCallId: id, status: "running", ...extra });
+  const task = agent("task", { startedAt: at(1), turns: [{ timestamp: at(3), toolCalls: [{ completedAt: at(11) }] }] });
+  const done = agent("done", { status: "completed", startedAt: at(2), completedAt: at(12) });
+  const unknown = agent("unknown", { status: "failed", startedAt: "invalid" });
+  const [links, options, cards] = ui.agents(chats, [unknown, task, done]);
+  const targetIds = (s: string) => [...s.matchAll(/data-(?:jump-session|select-subagent|target-session|subagent-id)="([^"]+)"/g)].map((m) => m[1]);
+  const optionIds = (s: string) => [...s.matchAll(/data-kind="(?:session|task)" value="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(targetIds(links), ["done", "task", "chat", "unknown"]);
+  assert.deepEqual(targetIds(cards), targetIds(links));
+  assert.match(options, /Active \(2\)/);
+  assert.deepEqual(optionIds(options.split("</optgroup>")[0]), ["task", "chat"]);
+  assert.deepEqual(optionIds(options), ["task", "chat", "done", "unknown"]);
+
+  const updated = { ...task, turns: [{ timestamp: at(3), toolCalls: [{ completedAt: at(13) }] }] };
+  assert.notEqual(ui.signature({ subAgents: [task] }), ui.signature({ subAgents: [updated] }));
+  assert.deepEqual(targetIds(ui.agents(chats, [unknown, updated, done])[0]), ["task", "done", "chat", "unknown"]);
+  const [, noneActive] = ui.agents([], [done]);
+  assert.match(noneActive, /Jump to agent/);
+  assert.doesNotMatch(noneActive, /optgroup label="Active/);
+});
 
 it("renders a dense, padded binary STL plate without dropping alternating facets", () => {
   const ui = harness();

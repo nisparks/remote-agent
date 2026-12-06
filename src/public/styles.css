@@ -379,10 +379,28 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+#agentJumpSelect {
+  max-width: 8.5rem;
+  min-height: 32px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  padding: 4px 6px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+}
+.agent-hierarchy-links {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
   overflow-x: auto;
   scrollbar-width: none;
 }
-.agent-hierarchy-bar::-webkit-scrollbar {
+.agent-hierarchy-links::-webkit-scrollbar {
   display: none;
 }
 

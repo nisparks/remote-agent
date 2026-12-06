@@ -102,7 +102,10 @@
         </nav>
 
         <!-- Sub-Agent & Background Job Hierarchy Bar (flex-shrink: 0 outside scroll pane so pills never squish) -->
-        <div id="agentHierarchyBar" class="agent-hierarchy-bar" style="display: none;"></div>
+        <div id="agentHierarchyBar" class="agent-hierarchy-bar" style="display: none;">
+          <select id="agentJumpSelect" aria-label="Jump to an agent" title="Jump to an agent" hidden></select>
+          <div id="agentHierarchyLinks" class="agent-hierarchy-links"></div>
+        </div>
 
         <!-- Tab 1: Live Conversation & Tool Stream -->
         <section id="tab-stream" class="tab-pane active">
