@@ -35,13 +35,14 @@ export const transcriptImageName = /^[a-f0-9]{64}\.(?:png|jpe?g|gif|webp|bmp)$/i
 // restorations can produce several differently named copies of the very same asset.
 export async function indexImageFiles(dir: string, previous: Map<string, CachedImageFile>, signal: AbortSignal) {
   const files = new Map<string, CachedImageFile>();
+  // Linked entries are not regular files, so resolving the folder once rejects every linked path.
+  if (path.relative(dir, await fs.promises.realpath(dir)) !== "") return files;
   const entries = await fs.promises.readdir(dir, { withFileTypes: true });
   for (const entry of entries) {
     signal.throwIfAborted();
     if (!entry.isFile() || !transcriptImageName.test(entry.name)) continue;
     const file = path.join(dir, entry.name);
     try {
-      if (path.relative(file, await fs.promises.realpath(file)) !== "") continue;
       const { size, mtimeMs } = await fs.promises.stat(file);
       let info = previous.get(entry.name);
       if (!info || info.size !== size || info.mtimeMs !== mtimeMs) {

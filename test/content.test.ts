@@ -316,6 +316,21 @@ it("coalesces session-list rebuilds from file events and announces only displaye
     await store.getFreshSessionPermissions(id);
     assert.equal(announced.length, 2, "a new agent changes the displayed counts");
 
+    const statSync = fs.statSync;
+    let logStats = 0;
+    fs.statSync = ((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+      if (path.resolve(String(file)) === eventsPath) logStats++;
+      return statSync(file, options);
+    }) as typeof fs.statSync;
+    try {
+      store.getSessionPermissions(id, true);
+      store.getSessionPermissions(id, true);
+      assert.equal(logStats, 1, "list refreshes must not stat every unchanged session log");
+      store.invalidateSessionCache(id);
+      store.getSessionPermissions(id, true);
+      assert.equal(logStats, 2, "a reported change is checked on the next refresh");
+    } finally { fs.statSync = statSync; }
+
     mock.timers.enable({ apis: ["Date"], now: Date.now() });
     store.invalidateSessionsList();
     const list = store.listSessions();
@@ -328,6 +343,33 @@ it("coalesces session-list rebuilds from file events and announces only displaye
     assert.notEqual(rebuilt, list);
     store.invalidateSessionsList();
     assert.notEqual(store.listSessions(), rebuilt, "explicit changes apply immediately");
+
+    // A late file write is counted after the rescan throttle instead of waiting for the safety TTL.
+    const lateId = "late-counts";
+    const lateDir = path.join(fakeHome, ".copilot", "session-state", lateId);
+    const lateFiles = path.join(lateDir, "files");
+    fs.mkdirSync(lateFiles, { recursive: true });
+    fs.writeFileSync(path.join(lateDir, "workspace.yaml"), "name: Late counts\n");
+    const dataDb = path.join(fakeHome, ".copilot", "data.db");
+    if (fs.existsSync(dataDb)) {
+      const db = new DatabaseSync(dataDb);
+      try {
+        db.prepare("INSERT INTO sessions(id,title,session_type,updated_at) VALUES (?, 'Late counts', 'general_chat', '2027')").run(lateId);
+      } catch { /* No Desktop session table: the list falls back to workspace.yaml. */ } finally { db.close(); }
+    }
+    const artifactsOf = (sessions: Array<{ id: string; counts?: { artifacts: number } }>) =>
+      sessions.find((s) => s.id === lateId)?.counts?.artifacts;
+    store.invalidateSessionsList();
+    assert.equal(artifactsOf(store.listSessions()), 0);
+    fs.writeFileSync(path.join(lateFiles, "late.md"), "done");
+    store.invalidateSessionCache(lateId);
+    retries.length = 0;
+    store.invalidateSessionsList();
+    assert.equal(artifactsOf(store.listSessions()), 0, "counts scanned moments ago are not rescanned yet");
+    assert.equal(retries.length, 1, "a trailing list refresh is requested for the pending count");
+    assert.ok(retries[0] > 0 && retries[0] <= 5_050);
+    mock.timers.tick(10_000);
+    assert.equal(artifactsOf(store.listSessions()), 1);
   } finally {
     mock.timers.reset();
     store.onPermissionsIndexed = null;

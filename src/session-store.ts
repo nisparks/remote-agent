@@ -59,6 +59,10 @@ const ARTIFACT_WALK_MAX_AGE_MS = 30_000;
 const LIST_REBUILD_MIN_INTERVAL_MS = 1000;
 const LIST_REBUILD_MAX_INTERVAL_MS = 10_000;
 const QUICK_COUNTS_MIN_INTERVAL_MS = 5000;
+// File watcher events mark counts and logs as changed; these timed rechecks are a safety net only.
+const QUICK_COUNTS_MAX_AGE_MS = 5 * 60_000;
+const LOG_RECHECK_INTERVAL_MS = 15_000;
+const TRANSCRIPT_IMAGE_PASS_INTERVAL_MS = 10_000;
 
 // Requests and file events share one event loop. Changes from a busy session must not trigger
 // back-to-back synchronous rebuilds: space each rebuild by a multiple of what the last one cost.
@@ -324,8 +328,11 @@ export class SessionStateStore {
   private modelPreferences: { at: number; prefs: DesktopModelPreferences } | null = null;
   private quickCountsCache = new Map<
     string,
-    { counts: QuickFileCounts; cachedAt: number; stale: boolean }
+    { counts: QuickFileCounts; cachedAt: number; maxAge: number; stale: boolean }
   >();
+  private logChecks = new Map<string, number>();
+  // Earliest time a count served stale during the current list build may be rescanned.
+  private staleCountsRetryAt = Infinity;
   private indexSignatures = new Map<string, string>();
   private artifactWalks = new Map<string, {
     items: Array<[string, ArtifactItem]>; cwd?: string; walkedAt: number; walkMs: number; stale: boolean;
@@ -333,6 +340,7 @@ export class SessionStateStore {
   private readonly indexer: EventLogIndexer;
   private readonly imageDirectories = new Map<string, {
     stamp: number; pending: boolean; abort: AbortController; files: Map<string, CachedImageFile>;
+    nextPassAt: number; timer: NodeJS.Timeout | null;
   }>();
   private detailWindows = new Map<string, DetailEventWindow>();
   private sessionDetailCache = new Map<
@@ -383,7 +391,13 @@ export class SessionStateStore {
 
   getSessionPermissions(sessionId: string, indexedOnly = false): PendingPermissionRequest[] {
     const eventsPath = path.join(SESSION_STATE_DIR, sessionId, "events.jsonl");
-    this.indexer.requestScan(sessionId, eventsPath, !indexedOnly);
+    // The session list asks for every session on each refresh. Only logs reported as changed (or not
+    // checked recently) need the stat that decides whether to index them.
+    const now = Date.now();
+    if (!indexedOnly || !(now - (this.logChecks.get(sessionId) ?? -Infinity) < LOG_RECHECK_INTERVAL_MS)) {
+      this.logChecks.set(sessionId, now);
+      this.indexer.requestScan(sessionId, eventsPath, !indexedOnly);
+    }
     const index = this.indexer.get(sessionId);
     if (indexedOnly) return index?.pendingPermissions || [];
     const window = this.loadDetailWindow(sessionId, eventsPath);
@@ -408,7 +422,10 @@ export class SessionStateStore {
 
   stopBackgroundWork(): void {
     this.indexer.stop();
-    for (const dir of this.imageDirectories.values()) dir.abort.abort();
+    for (const dir of this.imageDirectories.values()) {
+      dir.abort.abort();
+      if (dir.timer) clearTimeout(dir.timer);
+    }
     this.imageDirectories.clear();
   }
 
@@ -418,11 +435,13 @@ export class SessionStateStore {
       if (this.sessionsListCache) this.sessionsListCache.stale = true;
       const counts = this.quickCountsCache.get(sessionId);
       if (counts) counts.stale = true;
+      this.logChecks.delete(sessionId);
     } else {
       this.sessionsListCache = null;
       this.quickCountsCache.clear();
       this.sessionDetailCache.clear();
       this.artifactWalks.clear();
+      this.logChecks.clear();
     }
   }
 
@@ -432,14 +451,9 @@ export class SessionStateStore {
     if (detail) detail.stale = true;
     const walk = this.artifactWalks.get(sessionId);
     if (walk) walk.stale = true;
-    if (changedPath) {
-      const key = path.resolve(changedPath).toLowerCase();
-      for (const cached of this.artifactPathCache.keys()) {
-        if (cached === key || cached.startsWith(key + path.sep)) this.artifactPathCache.delete(cached);
-      }
-    } else {
-      this.artifactPathCache.clear();
-    }
+    // Walked files are revalidated by their own stat; this keeps directly referenced files current.
+    if (changedPath) this.artifactPathCache.delete(path.resolve(changedPath).toLowerCase());
+    else this.artifactPathCache.clear();
     const dir = this.imageDirectories.get(sessionId);
     if (dir && transcriptImagesChanged) dir.stamp = NaN;
   }
@@ -454,19 +468,32 @@ export class SessionStateStore {
     if (!stat?.isDirectory()) return;
     let cached = this.imageDirectories.get(sessionId);
     if (!cached) {
-      cached = { stamp: NaN, pending: false, abort: new AbortController(), files: new Map() };
+      cached = { stamp: NaN, pending: false, abort: new AbortController(), files: new Map(), nextPassAt: 0, timer: null };
       this.imageDirectories.set(sessionId, cached);
       if (this.imageDirectories.size > DETAIL_MAX_PARSED_SESSIONS) {
         const oldest = this.imageDirectories.keys().next().value!;
-        this.imageDirectories.get(oldest)!.abort.abort();
+        const evicted = this.imageDirectories.get(oldest)!;
+        evicted.abort.abort();
+        if (evicted.timer) clearTimeout(evicted.timer);
         this.imageDirectories.delete(oldest);
       }
     } else {
       this.imageDirectories.delete(sessionId);
       this.imageDirectories.set(sessionId, cached);
     }
-    if (!cached.pending && cached.stamp !== stat.mtimeMs) {
+    if (!cached.pending && !cached.timer && cached.stamp !== stat.mtimeMs) {
       const current = cached;
+      // A session adding images continuously changes this folder every few seconds. Each pass revisits
+      // every image, so later changes wait for the next pass slot.
+      const wait = current.nextPassAt - Date.now();
+      if (wait > 0) {
+        current.timer = setTimeout(() => {
+          current.timer = null;
+          if (!current.abort.signal.aborted) this.getTranscriptImages(sessionId, dir);
+        }, wait);
+        current.timer.unref();
+        return cached.files;
+      }
       current.stamp = stat.mtimeMs;
       current.pending = true;
       void indexImageFiles(dir, current.files, current.abort.signal).then((files) => {
@@ -480,7 +507,10 @@ export class SessionStateStore {
           current.stamp = NaN;
           console.warn("Could not index transcript image files:", error);
         }
-      }).finally(() => { current.pending = false; });
+      }).finally(() => {
+        current.pending = false;
+        current.nextPassAt = Date.now() + TRANSCRIPT_IMAGE_PASS_INTERVAL_MS;
+      });
     }
     return cached.files;
   }
@@ -1279,6 +1309,7 @@ export class SessionStateStore {
       }
     }
     const buildStarted = performance.now();
+    this.staleCountsRetryAt = Infinity;
 
     const summariesById = new Map<string, RemoteSessionSummary>();
     const accounts = this.getGitHubAccounts();
@@ -1531,7 +1562,12 @@ export class SessionStateStore {
       if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
       return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
     });
-    this.sessionsListCache = { list, cachedAt: Date.now(), stale: false, buildMs: performance.now() - buildStarted };
+    // Counts changed too recently to rescan keep the list stale, so a trailing refresh shows them.
+    const countsPending = Number.isFinite(this.staleCountsRetryAt);
+    this.sessionsListCache = {
+      list, cachedAt: Date.now(), stale: countsPending, buildMs: performance.now() - buildStarted,
+    };
+    if (countsPending) this.onStaleListServed?.(Math.max(0, this.staleCountsRetryAt - Date.now()) + 50);
     return list;
   }
 
@@ -1540,7 +1576,10 @@ export class SessionStateStore {
     const eventsPath = path.join(folder, "events.jsonl");
     const cached = this.quickCountsCache.get(sessionId);
     const age = cached ? Date.now() - cached.cachedAt : Infinity;
-    const files = cached && (cached.stale ? age < QUICK_COUNTS_MIN_INTERVAL_MS : age < 20_000)
+    if (cached?.stale && age < QUICK_COUNTS_MIN_INTERVAL_MS) {
+      this.staleCountsRetryAt = Math.min(this.staleCountsRetryAt, cached.cachedAt + QUICK_COUNTS_MIN_INTERVAL_MS);
+    }
+    const files = cached && (cached.stale ? age < QUICK_COUNTS_MIN_INTERVAL_MS : age < cached.maxAge)
       ? cached.counts
       : this.scanQuickFileCounts(sessionId, folder, eventsPath);
 
@@ -1623,7 +1662,9 @@ export class SessionStateStore {
     }
 
     const counts = { artifacts, images, models3d, todos, todosDone, shellLeases };
-    this.quickCountsCache.set(sessionId, { counts, cachedAt: Date.now(), stale: false });
+    // Spread safety rescans out so sessions counted together do not all expire in the same refresh.
+    const maxAge = QUICK_COUNTS_MAX_AGE_MS * (0.75 + Math.random() * 0.5);
+    this.quickCountsCache.set(sessionId, { counts, cachedAt: Date.now(), maxAge, stale: false });
     return counts;
   }
 

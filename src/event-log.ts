@@ -370,10 +370,11 @@ export class EventLogIndexer {
     if (!this.persist) return;
     this.dirty = true;
     if (this.persistTimer) return;
+    // The index rewrites a multi-MB file synchronously; after a crash, unsaved progress is just rescanned.
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
       this.save();
-    }, 3000);
+    }, 15_000);
     this.persistTimer.unref();
   }
 
