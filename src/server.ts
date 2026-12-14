@@ -245,6 +245,7 @@ export class RemoteAgentServer {
     this.store = new SessionStateStore({ persistEventIndex: !options.customToken });
     this.store.onStaleDetailServed = (sessionId, retryInMs) =>
       this.scheduleSessionFileUpdate(sessionId, "events.jsonl", retryInMs);
+    this.store.onStaleListServed = (retryInMs) => this.scheduleSessionsUpdated(retryInMs);
     this.store.onPermissionsIndexed = (sessionId) => {
       this.scheduleSessionsUpdated();
       this.scheduleSessionFileUpdate(sessionId, "events.jsonl", 100);
@@ -267,11 +268,16 @@ export class RemoteAgentServer {
     const reqHandler = (req: http.IncomingMessage, res: http.ServerResponse) => {
       (req.socket as MarkedSocket)[REQUEST_SEEN] = true;
       noteRequest(req);
+      const started = performance.now();
       this.handleHttpRequest(req, res).catch((err) => {
         logEvent("warn", "request failed", { path: (req.url || "").split("?")[0], ...describeError(err) });
         if (!res.headersSent) {
           this.sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
         }
+      }).finally(() => {
+        // Identifies which request held the event loop when a stall is logged.
+        const ms = Math.round(performance.now() - started);
+        if (ms >= 1000) logEvent("warn", "slow request", { method: req.method, path: (req.url || "").split("?")[0], ms });
       });
     };
 
@@ -701,7 +707,11 @@ export class RemoteAgentServer {
           normalized.includes("/files/")
         ) {
           this.store.invalidateSessionCache(sessionId);
-          if (normalized.includes("/files/")) this.store.invalidateArtifactCache(sessionId, normalized.includes("/files/transcript-images/"));
+          if (normalized.includes("/files/") || normalized === `${sessionId}/plan.md`) {
+            this.store.invalidateArtifactCache(
+              sessionId, normalized.includes("/files/transcript-images/"), path.join(stateDir, filename)
+            );
+          }
           this.scheduleSessionFileUpdate(sessionId, normalized);
         }
       });
@@ -819,12 +829,12 @@ export class RemoteAgentServer {
   }
 
   // Busy flips can come in bursts across sessions; coalesce into one list refresh.
-  private scheduleSessionsUpdated(): void {
+  private scheduleSessionsUpdated(delayMs = 250): void {
     if (this.sessionsUpdatedTimer) return;
     this.sessionsUpdatedTimer = setTimeout(() => {
       this.sessionsUpdatedTimer = null;
       this.broadcast({ type: "sessions_updated", timestamp: new Date().toISOString() });
-    }, 250);
+    }, delayMs);
     this.sessionsUpdatedTimer.unref();
   }
 

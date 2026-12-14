@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { after, before, it } from "node:test";
+import { after, before, it, mock } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import http from "node:http";
 import { once } from "node:events";
@@ -261,6 +261,78 @@ it("preserves multiple published results and the original assistant text in the 
     })),
   ]);
   assert.deepEqual(store.getSessionConversationAndArtifacts(id).turns.map((t) => t.content), ["Original text", "one", "two"]);
+});
+
+it("spaces detail rebuilds while a session keeps writing files and re-resolves only changed files", () => {
+  const id = "busy-library";
+  const directory = path.join(fakeHome, ".copilot", "session-state", id, "files");
+  fs.mkdirSync(directory, { recursive: true });
+  for (let i = 0; i < 20; i++) fs.writeFileSync(path.join(directory, `${i}.png`), "image");
+  writeEvents(id, [{ type: "assistant.message", data: { content: "Rendering", messageId: "m" } }]);
+  const retries: number[] = [];
+  const realpath = fs.realpathSync.native;
+  let resolved = 0;
+  store.onStaleDetailServed = (_id, retryInMs) => retries.push(retryInMs);
+  fs.realpathSync.native = ((file: fs.PathLike) => { resolved++; return realpath(file); }) as typeof realpath;
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    const first = store.getSessionConversationAndArtifacts(id);
+    assert.equal(first.artifacts.length, 20);
+    const fresh = path.join(directory, "fresh.png");
+    fs.writeFileSync(fresh, "new");
+    store.invalidateArtifactCache(id, false, fresh);
+    assert.equal(store.getSessionConversationAndArtifacts(id), first, "a file write must not force an immediate rebuild");
+    assert.equal(retries.length, 1);
+    assert.ok(retries[0] > 0, "a trailing refresh is requested");
+
+    mock.timers.tick(16_000);
+    resolved = 0;
+    const next = store.getSessionConversationAndArtifacts(id);
+    assert.equal(next.artifacts.length, 21);
+    assert.ok(next.artifacts.some((a) => a.fullPath === fresh));
+    assert.equal(resolved, 1, "unchanged files reuse the resolution validated by the walk's stat");
+  } finally {
+    mock.timers.reset();
+    fs.realpathSync.native = realpath;
+    store.onStaleDetailServed = null;
+  }
+});
+
+it("coalesces session-list rebuilds from file events and announces only displayed index changes", async () => {
+  const id = "quiet-index";
+  writeEvents(id, [{ type: "session.start", data: {} }]);
+  const eventsPath = path.join(fakeHome, ".copilot", "session-state", id, "events.jsonl");
+  const announced: string[] = [];
+  const retries: number[] = [];
+  store.onPermissionsIndexed = (indexed) => { if (indexed === id) announced.push(indexed); };
+  store.onStaleListServed = (retryInMs) => retries.push(retryInMs);
+  try {
+    await store.getFreshSessionPermissions(id);
+    assert.equal(announced.length, 1);
+    fs.appendFileSync(eventsPath, JSON.stringify({ type: "assistant.message", data: { content: "progress" } }) + "\n");
+    await store.getFreshSessionPermissions(id);
+    assert.equal(announced.length, 1, "ordinary progress must not trigger a list refresh");
+    fs.appendFileSync(eventsPath, JSON.stringify({ type: "subagent.started", data: { toolCallId: "agent" } }) + "\n");
+    await store.getFreshSessionPermissions(id);
+    assert.equal(announced.length, 2, "a new agent changes the displayed counts");
+
+    mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    store.invalidateSessionsList();
+    const list = store.listSessions();
+    store.invalidateSessionCache(id);
+    assert.equal(store.listSessions(), list, "file events must not force back-to-back list rebuilds");
+    assert.equal(retries.length, 1);
+    assert.ok(retries[0] > 0, "a trailing list refresh is requested");
+    mock.timers.tick(11_000);
+    const rebuilt = store.listSessions();
+    assert.notEqual(rebuilt, list);
+    store.invalidateSessionsList();
+    assert.notEqual(store.listSessions(), rebuilt, "explicit changes apply immediately");
+  } finally {
+    mock.timers.reset();
+    store.onPermissionsIndexed = null;
+    store.onStaleListServed = null;
+  }
 });
 
 it("requires authentication for Desktop viewing and reports a disconnected app without capturing", async () => {
