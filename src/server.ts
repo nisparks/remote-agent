@@ -134,6 +134,12 @@ function sameModelSelection(a: ModelSelection, b: ModelSelection): boolean {
     : (a.reasoningEffort || "") === (b.reasoningEffort || "");
 }
 
+/**
+ * `unset`: the desktop knows the session but hasn't applied a model yet. When account policy supplies
+ * the model, the app leaves a new session's model empty and the runtime picks Auto with the first
+ * message. Until then the session shows Auto, and any choice is sent as is.
+ */
+type AppliedModelSelection = ModelSelection & { model: string; unset?: true };
 /** HTTP status and body for a model switch that was refused or failed. */
 function describeModelSwitchError(
   sessionId: string,
@@ -1221,7 +1227,7 @@ export class RemoteAgentServer {
   }
 
   /** What the session will run next: a held choice, a change the app is holding, or what it runs now. */
-  private currentModelChoice(sessionId: string): ModelSelection | null {
+  private currentModelChoice(sessionId: string): ModelSelection | AppliedModelSelection | null {
     return this.activeModelIntent(sessionId) ?? this.bridge.getQueuedSelection(sessionId) ?? this.appliedModelSelection(sessionId);
   }
 
@@ -1238,16 +1244,17 @@ export class RemoteAgentServer {
   /**
    * The selection the session runs: its persisted selection in data.db, with the runtime's own record
    * filling in sessions that never changed model, and the Auto level (known only to the bridge and the
-   * event log). Null when the session is unknown. data.db already shows changes the app is holding for
-   * the end of a turn, so this is only trustworthy while nothing is queued.
+   * event log). Null when the session is unknown; `unset` before a new session has applied a model.
+   * data.db already shows changes the app is holding for the end of a turn, so this is only trustworthy
+   * while nothing is queued.
    */
-  private appliedModelSelection(sessionId: string, maxStaleMs = 0): ModelSelection | null {
+  private appliedModelSelection(sessionId: string, maxStaleMs = 0): AppliedModelSelection | null {
     const row = this.store.getSessionModelConfig(sessionId);
     const recorded = this.store.getRecordedModelState(sessionId, maxStaleMs);
     const model = row?.model ?? recorded.model;
-    if (!model) return null;
+    if (!model) return row ? { model: "auto", contextTier: "default", unset: true } : null;
     const fromRow = Boolean(row?.model);
-    const selection: ModelSelection = {
+    const selection: AppliedModelSelection = {
       model,
       reasoningEffort: fromRow ? row?.reasoningEffort : recorded.reasoningEffort,
       contextTier: (fromRow ? row?.contextTier : recorded.contextTier) || "default",
@@ -1283,18 +1290,21 @@ export class RemoteAgentServer {
     if (!applied?.model) {
       throw new ModelChangeRefused("The desktop Copilot app has no model recorded for this session.", 404);
     }
+    // Nothing is applied before a new session's first turn (no Auto level, no long context), so the
+    // choice needs no staging and is sent even when it matches the Auto shown until then.
+    const fresh = applied.unset === true;
     // data.db changes when a change is queued and the event log when the runtime applies it; if either
     // says long context (or Auto), treat it as on.
     const runtime = this.store.getRecordedModelState(sessionId);
-    const longContextOn = [applied.contextTier, runtime.contextTier].some((tier) => tier && tier !== "default");
-    const onAuto = applied.model === "auto" || runtime.model === "auto";
+    const longContextOn = !fresh && [applied.contextTier, runtime.contextTier].some((tier) => tier && tier !== "default");
+    const onAuto = !fresh && (applied.model === "auto" || runtime.model === "auto");
     const notes: string[] = [];
     const runtimeAgrees =
       (!runtime.model || runtime.model === applied.model) &&
       (!runtime.contextTier || runtime.contextTier === applied.contextTier);
     // E.g. a held change cancelled by choosing the current model again: nothing to send. (Auto levels are
     // re-sent, since a remembered level can be stale and re-sending one is harmless.)
-    if (sel.model !== "auto" && sameModelSelection(applied, sel) && runtimeAgrees) {
+    if (!fresh && sel.model !== "auto" && sameModelSelection(applied, sel) && runtimeAgrees) {
       return { selection: applied, queued: false, notes };
     }
     let firstStep: (ModelSelection & { model: string }) | null = null;
@@ -2061,7 +2071,7 @@ export class RemoteAgentServer {
           const liveTier = summary.model === "auto" ? this.bridge.getSessionAutoTier(sessionId) : undefined;
           if (summary.modelUnset || (summary.model === "auto" && !liveTier)) {
             const applied = this.appliedModelSelection(sessionId, 15_000);
-            if (summary.modelUnset && applied?.model) {
+            if (summary.modelUnset && applied?.model && !applied.unset) {
               summary.model = applied.model;
               summary.reasoningEffort = applied.reasoningEffort;
               summary.contextTier = applied.contextTier;
@@ -2648,9 +2658,10 @@ export class RemoteAgentServer {
             return;
           }
 
-          // Skip no-ops: they would only add a model change to the session's history.
+          // Skip no-ops: they would only add a model change to the session's history. A session without
+          // an applied model only shows Auto, so choosing Auto there is still sent.
           const sel = resolved.selection;
-          if (sameModelSelection(current, sel)) {
+          if (!("unset" in current && current.unset) && sameModelSelection(current, sel)) {
             this.sendJson(res, 200, {
               ok: true,
               ...sel,

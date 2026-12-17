@@ -147,6 +147,62 @@ it("turns on Copilot Fusion with its levels for a session the desktop hasn't loa
   assert.deepEqual(sent.at(-1), { model: "auto", autoTier: "high" });
 });
 
+it("changes the model of a new session the desktop hasn't applied one to yet, in one step", async (t) => {
+  const account = {
+    models: [
+      { id: "auto", name: "Auto" },
+      { id: "manual", name: "Manual", supportedReasoningEfforts: ["low", "high"], supportedContextTiers: ["default", "long_context"] },
+    ],
+    auto_tiers: { defaultTier: "standard", tiers: [{ id: "standard", displayName: "Standard", type: "auto" }] },
+  };
+  const sent: unknown[] = [];
+  t.mock.method(DesktopAppBridge.prototype, "start", () => {});
+  t.mock.method(DesktopAppBridge.prototype, "isConnected", () => true);
+  t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => false);
+  t.mock.method(DesktopAppBridge.prototype, "getQueuedSelection", () => undefined);
+  t.mock.method(DesktopAppBridge.prototype, "listModels", async () => account);
+  t.mock.method(DesktopAppBridge.prototype, "listSessionModels", async () => ({ ...account, session_id: "fresh-session" }));
+  t.mock.method(DesktopAppBridge.prototype, "setSessionModel", async (_id: string, sel: Record<string, unknown>) => {
+    sent.push(sel);
+    return { ...sel, queued: false };
+  });
+  // Account policy supplies the model: the app leaves it unset until the runtime starts the first turn.
+  let row: Record<string, string | undefined> | null = { model: undefined, reasoningEffort: undefined, contextTier: undefined };
+  t.mock.method(SessionStateStore.prototype, "getSessionModelConfig", () => row);
+  t.mock.method(SessionStateStore.prototype, "getRecordedModelState", () => ({}));
+  const server = new RemoteAgentServer({
+    port: 0, host: "127.0.0.1", customToken: "fresh-model-fixture",
+    allowLocalhostBypass: false, enableWanAutoStart: false,
+  });
+  const { port } = await server.start();
+  t.after(() => server.stop());
+  const base = `http://127.0.0.1:${port}`;
+  const headers = { Authorization: "Bearer fresh-model-fixture", "Content-Type": "application/json" };
+  const change = (body: Record<string, unknown>, id = "fresh-session") =>
+    fetch(`${base}/api/sessions/${id}/config`, { method: "POST", headers, body: JSON.stringify(body) });
+
+  const shown = await (await fetch(`${base}/api/sessions/fresh-session/models`, { headers })).json() as { picker: ModelPickerView };
+  assert.equal(shown.picker.selectedModel, "auto", "the picker shows the Auto the session will start on");
+
+  const manual = await change({ model: "manual", reasoningEffort: "high", contextTier: "long_context" });
+  assert.equal(manual.status, 200, await manual.clone().text());
+  assert.deepEqual(sent, [{ model: "manual", reasoningEffort: "high", contextTier: "long_context" }],
+    "nothing is applied yet, so long context needs no separate step");
+
+  sent.length = 0;
+  const auto = await change({ model: "auto" });
+  assert.equal(auto.status, 200, await auto.clone().text());
+  assert.equal((await auto.json() as { unchanged?: boolean }).unchanged, undefined);
+  assert.equal(sent.length, 1, "Auto is only displayed until the first turn, so choosing it is still sent");
+  assert.equal((sent[0] as { model: string }).model, "auto");
+
+  row = null;
+  sent.length = 0;
+  const unknown = await change({ model: "manual" }, "unknown-session");
+  assert.equal(unknown.status, 404);
+  assert.equal(sent.length, 0);
+});
+
 it("synchronizes changed desktop offerings through HTTP and WebSocket without applying stale choices", async (t) => {
   let bridge!: DesktopAppBridge;
   let connected = true;
