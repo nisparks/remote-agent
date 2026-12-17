@@ -1751,6 +1751,7 @@ export class RemoteAgentServer {
         const body = await this.readJsonBody<{
           pinnedSessionIds?: string[];
           sessionOrderIds?: string[];
+          collapsedParentIds?: string[];
           groupBy?: "project" | "flat" | "status";
           sortBy?: "custom" | "recent" | "title";
         }>(req, 64 * 1024);

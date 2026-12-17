@@ -133,6 +133,7 @@ export interface DetachedShellItem {
 export interface UiPreferences {
   pinnedSessionIds: string[];
   sessionOrderIds: string[];
+  collapsedParentIds: string[];
   groupBy: "project" | "flat" | "status";
   sortBy: "custom" | "recent" | "title";
 }

@@ -356,6 +356,44 @@ html, body {
   color: #58a6ff;
   background: rgba(56, 139, 253, 0.14);
 }
+.collapse-children-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 26px;
+  min-height: 24px;
+  margin: -3px 0 -3px -5px;
+  font-size: 12px;
+  border-color: var(--border);
+}
+.collapse-children-btn[aria-expanded="false"] {
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+}
+.collapse-children-count {
+  font-size: 10px;
+  font-weight: 600;
+}
+.session-tree-controls {
+  display: flex;
+  justify-content: flex-end;
+  padding: 2px 2px 0;
+}
+.session-tree-toggle-all {
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.session-tree-toggle-all:hover {
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+}
 
 .subagent-badge {
   display: inline-flex;
@@ -479,6 +517,10 @@ html, body {
   background: var(--bg-elevated);
   border-color: var(--border-strong);
 }
+.session-card.contains-active {
+  border-color: var(--border-strong);
+  box-shadow: inset 2px 0 0 #58a6ff;
+}
 
 .session-card-top {
   display: flex;
@@ -488,6 +530,8 @@ html, body {
 }
 
 .session-card-title {
+  flex: 1 1 auto;
+  min-width: 0;
   font-weight: 500;
   font-size: 13px;
   color: var(--text-primary);

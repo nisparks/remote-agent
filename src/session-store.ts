@@ -44,6 +44,15 @@ const MCP_CONFIG_PATH = path.join(COPILOT_HOME, "mcp-config.json");
 const REVIEWS_FILE_PATH = path.join(COPILOT_HOME, "remote-agent-reviews.json");
 const PEERS_FILE_PATH = path.join(COPILOT_HOME, "remote-agent-peers.json");
 const UI_PREFS_FILE_PATH = path.join(COPILOT_HOME, "remote-agent-ui-prefs.json");
+// Tests point this elsewhere so they never overwrite the phone's real pins and collapsed groups.
+const uiPrefsFilePath = () => process.env.REMOTE_AGENT_UI_PREFS_FILE || UI_PREFS_FILE_PATH;
+const MAX_COLLAPSED_PARENT_IDS = 500;
+
+// Newest collapses are kept first, so the cap only forgets the oldest choices.
+function collapsedParentIdList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return [...new Set(value.map(String))].slice(0, MAX_COLLAPSED_PARENT_IDS);
+}
 
 // Bounded event-log windows keep request latency predictable even when a session log grows to many GB.
 const DETAIL_REGION_BYTES = 32 * 1024 * 1024;
@@ -1012,15 +1021,17 @@ export class SessionStateStore {
     const defaults: UiPreferences = {
       pinnedSessionIds: [],
       sessionOrderIds: [],
+      collapsedParentIds: [],
       groupBy: "project",
       sortBy: "custom",
     };
     try {
-      if (fs.existsSync(UI_PREFS_FILE_PATH)) {
-        const raw = JSON.parse(fs.readFileSync(UI_PREFS_FILE_PATH, "utf8")) as Partial<UiPreferences>;
+      if (fs.existsSync(uiPrefsFilePath())) {
+        const raw = JSON.parse(fs.readFileSync(uiPrefsFilePath(), "utf8")) as Partial<UiPreferences>;
         return {
           pinnedSessionIds: Array.isArray(raw.pinnedSessionIds) ? raw.pinnedSessionIds.map(String) : [],
           sessionOrderIds: Array.isArray(raw.sessionOrderIds) ? raw.sessionOrderIds.map(String) : [],
+          collapsedParentIds: collapsedParentIdList(raw.collapsedParentIds) ?? [],
           groupBy: raw.groupBy === "flat" || raw.groupBy === "status" ? raw.groupBy : "project",
           sortBy: raw.sortBy === "recent" || raw.sortBy === "title" ? raw.sortBy : "custom",
         };
@@ -1038,6 +1049,7 @@ export class SessionStateStore {
       sessionOrderIds: Array.isArray(patch.sessionOrderIds)
         ? patch.sessionOrderIds.map(String)
         : current.sessionOrderIds,
+      collapsedParentIds: collapsedParentIdList(patch.collapsedParentIds) ?? current.collapsedParentIds,
       groupBy:
         patch.groupBy === "project" || patch.groupBy === "flat" || patch.groupBy === "status"
           ? patch.groupBy
@@ -1048,8 +1060,8 @@ export class SessionStateStore {
           : current.sortBy,
     };
     try {
-      fs.mkdirSync(path.dirname(UI_PREFS_FILE_PATH), { recursive: true });
-      fs.writeFileSync(UI_PREFS_FILE_PATH, JSON.stringify(updated, null, 2), "utf8");
+      fs.mkdirSync(path.dirname(uiPrefsFilePath()), { recursive: true });
+      fs.writeFileSync(uiPrefsFilePath(), JSON.stringify(updated, null, 2), "utf8");
     } catch {}
     return updated;
   }

@@ -48,7 +48,7 @@ function harness() {
       captureRequests++;
       return { ok: false, json: async () => ({ error: "Copilot is minimized" }) };
     },
-    localStorage: { getItem: () => null },
+    localStorage: { getItem: () => null, setItem() {} },
     document: { getElementById: element, addEventListener() {}, createElement: (tag: string) => new Element(tag) },
     window: { location: { href: "https://phone.example/", host: "phone.example" }, addEventListener() {}, history: { pushState() {} } },
     refresh: (delay: number) => refreshes.push(delay),
@@ -77,6 +77,9 @@ function harness() {
       return pixels;
     },
     drawer(sessions) { state.sessions = sessions; renderSessionsList(); return document.getElementById("sessionsList").innerHTML; },
+    toggleGroup(id) { toggleCollapsedParent(id); return document.getElementById("sessionsList").innerHTML; },
+    toggleAllGroups(collapse) { setChildSessionsCollapsed(collapse); return document.getElementById("sessionsList").innerHTML; },
+    collapsedGroups() { return JSON.stringify(state.uiPrefs.collapsedParentIds); },
     desktopActive() { return state.desktopView !== null; },
     artifactOutsideGallery(art) { state.turns = [{ artifacts: [art] }]; return findArtifact(art.id); },
   })`, ctx) as {
@@ -94,6 +97,9 @@ function harness() {
     parseStl(buffer: ArrayBuffer): { positions: Float32Array; dimensions: number[]; radius: number };
     raster(mesh: { positions: Float32Array; radius: number }): Uint32Array;
     drawer(sessions: object[]): string;
+    toggleGroup(id: string): string;
+    toggleAllGroups(collapse: boolean): string;
+    collapsedGroups(): string;
     desktopActive(): boolean;
     artifactOutsideGallery(art: object): object;
   };
@@ -182,6 +188,37 @@ it("keeps grandchildren in the mobile drawer and counts running chat children on
   assert.deepEqual([...html.matchAll(/class="session-card [^"]*"[^>]*data-session-id="([^"]+)"/g)].map((m) => m[1]),
     ["root", "child", "leaf"]);
   assert.match(html, /⚡ 1 agent</);
+});
+
+it("collapses drawer sub-session groups, summarizing waiting and open sessions hidden inside", () => {
+  const ui = harness();
+  const cards = (html: string) => [...html.matchAll(/class="session-card [^"]*"[^>]*data-session-id="([^"]+)"/g)].map((m) => m[1]);
+  const groups = () => JSON.parse(ui.collapsedGroups()) as string[];
+  const html = ui.drawer([
+    { id: "root", title: "Coordinator", sessionType: "general_chat" },
+    { id: "child", title: "Room survey", parentSessionId: "root", sessionType: "general_chat" },
+    { id: "current", title: "Nested job", parentSessionId: "child", sessionType: "general_chat", awaitingUserInput: true },
+    { id: "solo", title: "Solo chat", sessionType: "general_chat" },
+  ]);
+  assert.deepEqual(cards(html), ["root", "child", "current", "solo"]);
+  assert.deepEqual([...html.matchAll(/collapse-children-btn" data-session-id="([^"]+)" aria-expanded="true"/g)].map((m) => m[1]),
+    ["root", "child"]);
+  assert.match(html, /data-collapse="1">▸ Collapse all sub-sessions/);
+
+  const collapsed = ui.toggleGroup("root");
+  assert.deepEqual(groups(), ["root"]);
+  assert.deepEqual(cards(collapsed), ["root", "solo"]);
+  assert.match(collapsed, /aria-expanded="false" title="Show 2 sub-sessions"[^>]*>▸<span class="collapse-children-count">2</);
+  assert.match(collapsed, /title="Hidden sub-sessions waiting for you">⚠ 1</);
+  assert.match(collapsed, /class="session-card[^"]*contains-active"[^>]*data-session-id="root"/);
+  assert.deepEqual(cards(ui.toggleGroup("root")), ["root", "child", "current", "solo"]);
+
+  const all = ui.toggleAllGroups(true);
+  assert.deepEqual(groups().sort(), ["child", "root"]);
+  assert.deepEqual(cards(all), ["root", "solo"]);
+  assert.match(all, /data-collapse="0">▾ Expand all sub-sessions/);
+  assert.deepEqual(cards(ui.toggleAllGroups(false)), ["root", "child", "current", "solo"]);
+  assert.deepEqual(groups(), []);
 });
 
 it("labels publication, recording and filesystem times in local time on gallery and inline cards", () => {

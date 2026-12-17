@@ -30,6 +30,7 @@ const state = {
         return {
           pinnedSessionIds: Array.isArray(saved.pinnedSessionIds) ? saved.pinnedSessionIds : [],
           sessionOrderIds: Array.isArray(saved.sessionOrderIds) ? saved.sessionOrderIds : [],
+          collapsedParentIds: Array.isArray(saved.collapsedParentIds) ? saved.collapsedParentIds : [],
           groupBy: saved.groupBy || "project",
           sortBy: saved.sortBy || "custom",
         };
@@ -38,6 +39,7 @@ const state = {
     return {
       pinnedSessionIds: [],
       sessionOrderIds: [],
+      collapsedParentIds: [],
       groupBy: "project",
       sortBy: "custom",
     };
@@ -1021,6 +1023,7 @@ async function loadHostStatus() {
       if (
         (sp.pinnedSessionIds && sp.pinnedSessionIds.length > 0) ||
         (sp.sessionOrderIds && sp.sessionOrderIds.length > 0) ||
+        (sp.collapsedParentIds && sp.collapsedParentIds.length > 0) ||
         state.uiPrefs.pinnedSessionIds.length === 0
       ) {
         state.uiPrefs = sp;
@@ -2595,6 +2598,23 @@ function togglePinSession(sessionId) {
   saveUiPrefsToServer();
 }
 
+function toggleCollapsedParent(sessionId) {
+  const collapsed = (state.uiPrefs.collapsedParentIds || []).filter((id) => id !== sessionId);
+  if (collapsed.length === (state.uiPrefs.collapsedParentIds || []).length) collapsed.unshift(sessionId);
+  state.uiPrefs.collapsedParentIds = collapsed;
+  renderSessionsList();
+  saveUiPrefsToServer();
+}
+
+function setChildSessionsCollapsed(collapse) {
+  const parentIds = [...new Set(state.sessions.map((s) => s.parentSessionId).filter(Boolean))];
+  const affected = new Set(parentIds);
+  const others = (state.uiPrefs.collapsedParentIds || []).filter((id) => !affected.has(id));
+  state.uiPrefs.collapsedParentIds = collapse ? [...parentIds, ...others] : others;
+  renderSessionsList();
+  saveUiPrefsToServer();
+}
+
 function moveSessionInOrder(sessionId, delta, currentIdsList) {
   const isPinned = (state.uiPrefs.pinnedSessionIds || []).includes(sessionId);
   if (isPinned) {
@@ -2627,7 +2647,7 @@ function moveSessionInOrder(sessionId, delta, currentIdsList) {
   saveUiPrefsToServer();
 }
 
-function renderSessionCardHtml(s, depth = 0) {
+function renderSessionCardHtml(s, depth = 0, tree = null) {
   const isChild = depth > 0;
   const isActive = s.id === state.activeSessionId;
   const isPinned = (state.uiPrefs?.pinnedSessionIds || []).includes(s.id);
@@ -2661,12 +2681,31 @@ function renderSessionCardHtml(s, depth = 0) {
     subAgentBadgeHtml = `<span class="subagent-badge" title="Child / Sub-session">Sub-session</span>`;
   }
 
+  // tree.hidden lists every descendant a collapsed parent is currently hiding.
+  let treeToggleHtml = "";
+  let hiddenSummaryHtml = "";
+  let containsActive = false;
+  if (tree) {
+    const hidden = tree.hidden || [];
+    const label = tree.collapsed
+      ? `Show ${hidden.length} sub-session${hidden.length === 1 ? "" : "s"}`
+      : "Hide sub-sessions";
+    treeToggleHtml = `<button class="session-action-btn collapse-children-btn" data-session-id="${escapeHtml(s.id)}" aria-expanded="${tree.collapsed ? "false" : "true"}" title="${label}" aria-label="${label}">${tree.collapsed ? `▸<span class="collapse-children-count">${hidden.length}</span>` : "▾"}</button>`;
+    const waiting = hidden.filter((d) => sessionPermissions(d).length || d.awaitingUserInput || d.awaitingPlanApproval).length;
+    if (waiting) {
+      hiddenSummaryHtml = `<span class="badge badge-alert" title="Hidden sub-sessions waiting for you">⚠ ${waiting}</span>`;
+    }
+    containsActive = hidden.some((d) => d.id === state.activeSessionId);
+  }
+
   return `
-    <div class="session-card ${isActive ? "active" : ""} ${isChild ? "child-session" : ""}" ${depth > 1 ? `style="margin-left:${14 * Math.min(depth, 4)}px"` : ""} data-session-id="${escapeHtml(s.id)}">
+    <div class="session-card ${isActive ? "active" : ""} ${isChild ? "child-session" : ""} ${containsActive ? "contains-active" : ""}" ${depth > 1 ? `style="margin-left:${14 * Math.min(depth, 4)}px"` : ""} data-session-id="${escapeHtml(s.id)}"${containsActive ? ` title="The open sub-session is inside this collapsed group"` : ""}>
       <div class="session-card-top">
+        ${treeToggleHtml}
         <div class="session-card-title">${isChild ? "↳ " : ""}${escapeHtml(s.title)}</div>
         <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
           ${subAgentBadgeHtml}
+          ${hiddenSummaryHtml}
           ${badgeText ? `<span class="badge ${badgeClass}">${badgeText}</span>` : ""}
         </div>
       </div>
@@ -2782,12 +2821,36 @@ function renderSessionsList() {
       }
 
       const rendered = new Set();
+      const collapsedIds = new Set(state.uiPrefs?.collapsedParentIds || []);
+      const descendantsOf = (id, seen) =>
+        (childrenByParent.get(id) || []).flatMap((k) => {
+          if (seen.has(k.id)) return [];
+          seen.add(k.id);
+          return [k, ...descendantsOf(k.id, seen)];
+        });
       const renderWithChildren = (s, depth = 0) => {
         if (rendered.has(s.id)) return "";
         rendered.add(s.id);
-        const kids = childrenByParent.get(s.id) || [];
-        return renderSessionCardHtml(s, depth) + kids.map((k) => renderWithChildren(k, depth + 1)).join("");
+        const kids = (childrenByParent.get(s.id) || []).filter((k) => !rendered.has(k.id));
+        if (!kids.length) return renderSessionCardHtml(s, depth);
+        if (collapsedIds.has(s.id)) {
+          const hidden = descendantsOf(s.id, new Set(rendered));
+          for (const d of hidden) rendered.add(d.id);
+          return renderSessionCardHtml(s, depth, { collapsed: true, hidden });
+        }
+        return (
+          renderSessionCardHtml(s, depth, { collapsed: false }) +
+          kids.map((k) => renderWithChildren(k, depth + 1)).join("")
+        );
       };
+
+      const nestedParentIds = [...childrenByParent.keys()];
+      if (nestedParentIds.length > 0) {
+        const allCollapsed = nestedParentIds.every((id) => collapsedIds.has(id));
+        sectionsHtml.unshift(
+          `<div class="session-tree-controls"><button class="session-tree-toggle-all" data-collapse="${allCollapsed ? "0" : "1"}">${allCollapsed ? "▾ Expand all sub-sessions" : "▸ Collapse all sub-sessions"}</button></div>`
+        );
+      }
 
       const topLevel = unpinned.filter((s) => !(s.parentSessionId && unpinnedById.has(s.parentSessionId)));
       const projectGroups = new Map();
@@ -2829,6 +2892,18 @@ function renderSessionsList() {
       const id = btn.getAttribute("data-session-id");
       if (id) togglePinSession(id);
     });
+  });
+
+  listEl.querySelectorAll(".collapse-children-btn").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = btn.getAttribute("data-session-id");
+      if (id) toggleCollapsedParent(id);
+    });
+  });
+
+  listEl.querySelectorAll(".session-tree-toggle-all").forEach((btn) => {
+    btn.addEventListener("click", () => setChildSessionsCollapsed(btn.getAttribute("data-collapse") === "1"));
   });
 
   listEl.querySelectorAll(".move-up-btn").forEach((btn) => {

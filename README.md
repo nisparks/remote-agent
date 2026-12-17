@@ -199,6 +199,7 @@ If you run GitHub Copilot across multiple machines (for example, a primary Windo
 ## 📱 Mobile UI & Gesture Reference
 
 - **Portrait-First Header**: Tap the session title at the top of the screen (or `☰`) to open the **Sessions Drawer**, grouped into **Project Folders** (with child/forked sessions indented beneath their parent) and **General Chats**.
+- **Collapsing sub-sessions**: In **Group: Folders**, tap `▾` beside a parent to hide all of its nested sessions. Tap `▸ N` to show them again. A collapsed parent shows `⚠ N` when hidden sessions are waiting for permission, input, or plan approval, and a blue edge when the open session is inside it. **Collapse all sub-sessions** / **Expand all sub-sessions** at the top of the list acts on every group. Collapsed groups are saved with your pins, so they persist across reloads and devices. Search still finds hidden sessions.
 - **Child chats and sub-agents**: In a parent session, the bar above the stream lists child chats and task agents together, most recently updated first. Tap **Active (N)** to jump straight to a running agent without swiping the bar. The same picker lists other agents below; when none are running it reads **Jump to agent**. **Agents** in the status bar jumps to the timestamped list in **Plan & Quota**. Use **Main Lead** to return from a task stream or **Parent** to return from a child chat.
 - **Stream Tab**:
   - Tap any `💭 Thought`, `>_` shell command, `TS`/`JS` file action, or `MCP` row to inspect full reasoning text, JSON arguments, and command output.
