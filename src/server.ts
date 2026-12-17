@@ -1233,12 +1233,15 @@ export class RemoteAgentServer {
 
   /**
    * Whether the session is mid-turn. Its own turn events are exact; before one has been seen (e.g. after
-   * a restart mid-turn), the session list's running state stands in.
+   * a restart mid-turn), the session list's running state stands in. That state also counts recent log
+   * writes, which a new session makes before its first message, so a session without turns is idle.
    */
   private isSessionBusy(sessionId: string): boolean {
     const known = this.bridge.isSessionBusy(sessionId);
     if (known !== undefined) return known;
-    return Boolean(this.store.listSessions(this.bridge.getLiveWorkspaces()).find((s) => s.id === sessionId)?.isRunning);
+    const summary = this.store.listSessions(this.bridge.getLiveWorkspaces()).find((s) => s.id === sessionId);
+    if (!summary?.isRunning) return false;
+    return this.store.getSessionConversationAndArtifacts(sessionId, summary.cwd).turns.length > 0;
   }
 
   /**

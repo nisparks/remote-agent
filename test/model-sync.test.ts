@@ -158,7 +158,11 @@ it("changes the model of a new session the desktop hasn't applied one to yet, in
   const sent: unknown[] = [];
   t.mock.method(DesktopAppBridge.prototype, "start", () => {});
   t.mock.method(DesktopAppBridge.prototype, "isConnected", () => true);
-  t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => false);
+  // No turn events seen yet, and the list counts the new session's first log writes as running.
+  t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => undefined);
+  t.mock.method(SessionStateStore.prototype, "listSessions", () => [{ id: "fresh-session", isRunning: true }]);
+  let turns: unknown[] = [];
+  t.mock.method(SessionStateStore.prototype, "getSessionConversationAndArtifacts", () => ({ turns }));
   t.mock.method(DesktopAppBridge.prototype, "getQueuedSelection", () => undefined);
   t.mock.method(DesktopAppBridge.prototype, "listModels", async () => account);
   t.mock.method(DesktopAppBridge.prototype, "listSessionModels", async () => ({ ...account, session_id: "fresh-session" }));
@@ -186,6 +190,7 @@ it("changes the model of a new session the desktop hasn't applied one to yet, in
 
   const manual = await change({ model: "manual", reasoningEffort: "high", contextTier: "long_context" });
   assert.equal(manual.status, 200, await manual.clone().text());
+  assert.equal((await manual.clone().json() as { queued: boolean }).queued, false, "a session without turns isn't mid-turn");
   assert.deepEqual(sent, [{ model: "manual", reasoningEffort: "high", contextTier: "long_context" }],
     "nothing is applied yet, so long context needs no separate step");
 
@@ -195,6 +200,14 @@ it("changes the model of a new session the desktop hasn't applied one to yet, in
   assert.equal((await auto.json() as { unchanged?: boolean }).unchanged, undefined);
   assert.equal(sent.length, 1, "Auto is only displayed until the first turn, so choosing it is still sent");
   assert.equal((sent[0] as { model: string }).model, "auto");
+
+  // Once its first turn is under way, the running state is trusted and the choice waits for the turn.
+  turns = [{ role: "user", content: "hi" }];
+  sent.length = 0;
+  const held = await change({ model: "manual" });
+  assert.equal(held.status, 200, await held.clone().text());
+  assert.equal((await held.json() as { queued: boolean }).queued, true);
+  assert.equal(sent.length, 0);
 
   row = null;
   sent.length = 0;
