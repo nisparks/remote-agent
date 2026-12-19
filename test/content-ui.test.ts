@@ -25,8 +25,12 @@ function harness() {
     };
     paused = false;
     loads = 0;
+    clicks = 0;
+    hidden = false;
+    download = "";
     constructor(readonly tag = "div") {}
     setAttribute(key: string, value: string) { this.attributes.set(key, value); }
+    getAttribute(key: string) { return this.attributes.get(key) ?? null; }
     removeAttribute(key: string) { if (key === "src") this.src = ""; this.attributes.delete(key); }
     addEventListener(key: string, callback: () => void) { this.events.set(key, callback); }
     append(...elements: Element[]) { this.children.push(...elements); }
@@ -34,23 +38,39 @@ function harness() {
     querySelectorAll(selector: string) { return selector === "video, audio" ? this.children.filter((c) => ["video", "audio"].includes(c.tag)) : []; }
     pause() { this.paused = true; }
     load() { this.loads++; }
+    click() { this.clicks++; }
+    remove() {}
   }
   const elements = new Map<string, Element>();
   const element = (id: string) => {
     if (!elements.has(id)) elements.set(id, new Element());
     return elements.get(id)!;
   };
+  const created: Element[] = [];
   const refreshes: number[] = [];
   let captureRequests = 0;
+  const windowListeners = new Map<string, Array<() => void>>();
+  const historyStack: unknown[] = [];
+  const history = {
+    get state() { return historyStack.at(-1) ?? null; },
+    pushState(entry: unknown) { historyStack.push(entry); },
+    back() { historyStack.pop(); queueMicrotask(() => windowListeners.get("popstate")?.forEach((listener) => listener())); },
+  };
   const ctx = vm.createContext({
-    URL, URLSearchParams, TextDecoder, console, AbortController, setTimeout, clearTimeout,
+    URL, URLSearchParams, TextDecoder, console, AbortController, setTimeout, clearTimeout, Blob, btoa,
     fetch: async () => {
       captureRequests++;
       return { ok: false, json: async () => ({ error: "Copilot is minimized" }) };
     },
     localStorage: { getItem: () => null, setItem() {} },
-    document: { getElementById: element, addEventListener() {}, createElement: (tag: string) => new Element(tag) },
-    window: { location: { href: "https://phone.example/", host: "phone.example" }, addEventListener() {}, history: { pushState() {} } },
+    document: {
+      getElementById: element, addEventListener() {},
+      createElement: (tag: string) => { const el = new Element(tag); created.push(el); return el; },
+    },
+    window: {
+      location: { href: "https://phone.example/", host: "phone.example" }, history,
+      addEventListener(type: string, listener: () => void) { windowListeners.set(type, [...(windowListeners.get(type) || []), listener]); },
+    },
     refresh: (delay: number) => refreshes.push(delay),
   });
   vm.runInContext(source.replace(/\ninit\(\);\s*$/, "") + `
@@ -82,6 +102,19 @@ function harness() {
     collapsedGroups() { return JSON.stringify(state.uiPrefs.collapsedParentIds); },
     desktopActive() { return state.desktopView !== null; },
     artifactOutsideGallery(art) { state.turns = [{ artifacts: [art] }]; return findArtifact(art.id); },
+    press: {
+      start: handleImagePressStart, move: handleImagePressMove, end: handleImagePressEnd,
+      contextmenu: handleImageContextMenu, click: swallowLongPressClick,
+    },
+    imageSource: longPressImageSource,
+    imageAction: runImageAction,
+    closeImageMenu() { closeModalWithHistory("imageActionSheet"); },
+    openOverlay(id) { document.getElementById(id).classList.add("open"); pushOverlayHistory(id); },
+    setImageState(values) { Object.assign(state, values); },
+    setNative(native) { window.AndroidNative = native; },
+    setWindow(values) { Object.assign(window, values); },
+    openImageMenu: openImageActionSheet,
+    stubFetch(fn) { fetch = fn; },
   })`, ctx) as {
     markdown(text: string, artifact?: object): string;
     shared(item: object): string;
@@ -102,8 +135,18 @@ function harness() {
     collapsedGroups(): string;
     desktopActive(): boolean;
     artifactOutsideGallery(art: object): object;
+    press: Record<"start" | "move" | "end" | "contextmenu" | "click", (event: object) => void>;
+    imageSource(el: object): { url: string; name: string } | null;
+    imageAction(action: "copy" | "save" | "share", source: object): Promise<void>;
+    closeImageMenu(): void;
+    openOverlay(id: string): void;
+    setImageState(values: object): void;
+    setNative(native: object | undefined): void;
+    setWindow(values: object): void;
+    openImageMenu(source: object): void;
+    stubFetch(fn: (url: string) => Promise<object>): void;
   };
-  return { ...ui, element, refreshes, captures: () => captureRequests };
+  return { ...ui, element, created, refreshes, captures: () => captureRequests };
 }
 
 const video = { id: "video", name: "Demo.mp4", category: "video", url: "/api/sessions/current/artifact?path=demo.mp4" };
@@ -219,6 +262,104 @@ it("collapses drawer sub-session groups, summarizing waiting and open sessions h
   assert.match(all, /data-collapse="0">▾ Expand all sub-sessions/);
   assert.deepEqual(cards(ui.toggleAllGroups(false)), ["root", "child", "current", "solo"]);
   assert.deepEqual(groups(), []);
+});
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+it("opens the image menu only for a held press, swallows the release click, and keeps the viewer under it open", async () => {
+  const ui = harness();
+  ui.setImageState({ artifacts: [{ id: "shot", name: "Floor plan.png", category: "image", url: "/api/sessions/current/artifact?path=shot.png" }] });
+  const holder = { getAttribute: () => "shot" };
+  const thumb = {
+    src: "https://phone.example/api/sessions/current/artifact?path=shot.png&token=private-token",
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    closest: (selector: string) => (selector === "[data-artifact-id]" ? holder : selector.includes("img.inline-artifact-thumb") ? thumb : null),
+  };
+  const touch = (x: number) => ({ target: thumb, touches: [{ clientX: x, clientY: 0 }] });
+  const lift = { touches: [] };
+  const sheet = ui.element("imageActionSheet");
+  ui.openOverlay("imageModal");
+
+  ui.press.start(touch(0)); ui.press.move(touch(30)); await sleep(600);
+  ui.press.start(touch(0)); ui.press.end(lift); await sleep(600);
+  assert.equal(sheet.classes.has("open"), false, "scrolls and taps are not long presses");
+
+  ui.press.start(touch(0)); ui.press.move(touch(4)); await sleep(600);
+  assert.equal(sheet.classes.has("open"), true);
+  assert.equal(ui.element("imageActionTitle").textContent, "Floor plan.png");
+  const contextMenu = { target: thumb, prevented: false, preventDefault() { this.prevented = true; } };
+  ui.press.contextmenu(contextMenu);
+  assert.equal(contextMenu.prevented, true, "Android's own long-press menu stays hidden while the finger is down");
+  ui.press.end(lift);
+  const click = () => ({ prevented: false, stopped: false, preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; } });
+  const releaseClick = click();
+  ui.press.click(releaseClick);
+  assert.ok(releaseClick.prevented && releaseClick.stopped, "lifting the finger doesn't also open the image behind the menu");
+  const nextClick = click();
+  ui.press.click(nextClick);
+  assert.equal(nextClick.prevented, false, "only the release click is swallowed");
+
+  ui.closeImageMenu();
+  await sleep(0);
+  assert.equal(sheet.classes.has("open"), false);
+  assert.equal(ui.element("imageModal").classes.has("open"), true, "closing the menu leaves the image viewer open");
+
+  ui.press.start(touch(0)); await sleep(600); ui.press.end(lift); await sleep(450);
+  const laterClick = click();
+  ui.press.click(laterClick);
+  assert.equal(laterClick.prevented, false, "a release that sent no click doesn't eat the next tap on the menu");
+
+  ui.setImageState({ currentImageArtifact: { name: "Render.png" }, imageMode: "draw" });
+  ui.element("downloadImageLink").href = "https://phone.example/api/sessions/current/artifact?path=render.png";
+  assert.equal(ui.imageSource({ id: "annotationCanvas" }), null, "holding a finger to draw markup doesn't open the menu");
+  ui.setImageState({ imageMode: "view" });
+  assert.equal(ui.imageSource({ id: "annotationCanvas" })?.name, "Render.png");
+});
+
+it("saves and copies held images through the Android app, and older app versions fall back to the desktop download", async () => {
+  const ui = harness();
+  const bytes = new Uint8Array([137, 80, 78, 71, 0, 255, 7]);
+  ui.stubFetch(async () => ({ ok: true, blob: async () => new Blob([bytes], { type: "image/png" }) }));
+  const calls: string[][] = [];
+  let saveResult = "ok:Pictures/Copilot Remote/Floor plan.png";
+  ui.setNative({
+    saveImage: (...args: string[]) => { calls.push(["save", ...args]); return saveResult; },
+    copyImage: (...args: string[]) => { calls.push(["copy", ...args]); return "ok:system"; },
+  });
+  const source = { url: "https://phone.example/api/sessions/current/artifact?path=shot&token=private-token", name: "Floor plan" };
+  const toast = ui.element("appToast");
+
+  await ui.imageAction("save", source);
+  assert.deepEqual(calls, [["save", Buffer.from(bytes).toString("base64"), "Floor plan.png", "image/png"]]);
+  assert.equal(toast.textContent, "Saved to Pictures/Copilot Remote/Floor plan.png");
+  toast.textContent = "";
+  await ui.imageAction("copy", source);
+  assert.equal(calls[1][0], "copy");
+  assert.equal(toast.textContent, "", "Android 13+ shows its own copy confirmation");
+  saveResult = "error:Storage is full";
+  await ui.imageAction("save", source);
+  assert.equal(toast.textContent, "Couldn't save the image: Storage is full");
+
+  ui.setNative({ openConnectionSettings() {} });
+  await ui.imageAction("save", source);
+  const link = ui.created.at(-1)!;
+  assert.equal(link.tag, "a");
+  assert.equal(link.clicks, 1);
+  assert.equal(link.download, "Floor plan.png");
+  assert.equal(new URL(link.href).searchParams.get("download"), "1");
+  await ui.imageAction("save", { url: "blob:https://phone.example/desktop", name: "copilot-desktop" });
+  assert.match(toast.textContent, /update the Copilot Remote app/);
+
+  let clipboardWrites = 0;
+  ui.setWindow({ navigator: { clipboard: { write: async () => { clipboardWrites++; } } }, ClipboardItem: class {} });
+  ui.openImageMenu(source);
+  assert.equal(ui.element("imageAction-copy").hidden, true, "the WebView clipboard can't hold images, so older apps get no Copy");
+  assert.equal(ui.element("imageAction-save").hidden, false);
+  assert.equal(ui.element("imageActionUpdateNote").hidden, false);
+  await ui.imageAction("copy", source);
+  assert.equal(clipboardWrites, 0);
+  assert.match(toast.textContent, /Update the Copilot Remote app to copy images/);
 });
 
 it("labels publication, recording and filesystem times in local time on gallery and inline cards", () => {

@@ -1423,6 +1423,7 @@ button.composer-icon-btn:focus-visible {
   color: var(--text-primary);
   font-size: 13px;
   line-height: 1.4;
+  overflow-wrap: anywhere;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
   opacity: 0;
   pointer-events: none;
@@ -1694,6 +1695,71 @@ button.composer-icon-btn:focus-visible {
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Press-and-hold opens the in-app image menu instead of the browser's callout or text selection. */
+img.inline-artifact-thumb,
+.artifact-preview img,
+img.document-image,
+img.review-item-thumb,
+img.desktop-window-image {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.image-action-sheet {
+  z-index: 150;
+  justify-content: flex-end;
+  align-items: center;
+  background: rgba(5, 8, 15, 0.55);
+}
+.image-action-panel {
+  width: min(100%, 480px);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 10px calc(12px + var(--safe-bottom));
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-strong);
+  border-bottom: none;
+  border-radius: 14px 14px 0 0;
+  box-shadow: 0 -12px 32px rgba(0, 0, 0, 0.5);
+}
+.image-action-title {
+  padding: 4px 8px 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.image-action-btn {
+  min-height: 48px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.image-action-btn:hover {
+  border-color: var(--border-strong);
+}
+.image-action-cancel {
+  margin-top: 4px;
+  background: transparent;
+}
+.image-action-note {
+  margin: 2px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  text-align: center;
 }
 
 #stlCanvas {

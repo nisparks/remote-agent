@@ -143,17 +143,11 @@ execFileSync(aapt2, [
 
 // 4. javac compile
 const rJava = path.join(BUILD_DIR, "gen", "com", "nisparks", "remoteagent", "R.java");
-const mainJava = path.join(
-  ANDROID_DIR,
-  "src",
-  "main",
-  "java",
-  "com",
-  "nisparks",
-  "remoteagent",
-  "MainActivity.java"
-);
-const relayJava = path.join(path.dirname(mainJava), "TlsRelay.java");
+const javaDir = path.join(ANDROID_DIR, "src", "main", "java", "com", "nisparks", "remoteagent");
+const javaSources = fs
+  .readdirSync(javaDir)
+  .filter((f) => f.endsWith(".java"))
+  .map((f) => path.join(javaDir, f));
 
 execFileSync("javac", [
   "-encoding",
@@ -169,8 +163,7 @@ execFileSync("javac", [
   "-d",
   path.join(BUILD_DIR, "classes"),
   rJava,
-  mainJava,
-  relayJava,
+  ...javaSources,
 ], { stdio: "inherit" });
 
 // 5. d8 dex compilation

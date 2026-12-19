@@ -210,8 +210,11 @@ If you run GitHub Copilot across multiple machines (for example, a primary Windo
 - **Image Lightbox & Markup**:
   - Opens in **🔍 Zoom / Pan Mode** by default (2-finger pinch-zoom, 1-finger drag, double-tap `2.5×`).
   - Tap **`✏️ Annotate`** to draw redline feedback on the image and send it directly to Copilot or add it to your Review Queue.
+- **Copy, Save or Share an Image**: press and hold any image for about half a second. This works on stream thumbnails, the Artifacts gallery, images inside documents, the full-screen viewer (in zoom/pan mode, not while annotating) and **Full Desktop view** snapshots. The menu offers **Copy image**, **Save image** and **Share image…**.
+  - In the Android app (1.3.0 or newer), **Save image** puts the original file in **Pictures › Copilot Remote** (non-gallery formats such as SVG go to **Download › Copilot Remote**). **Copy image** puts it on the clipboard so you can paste it into other apps, and **Share image…** opens Android's share sheet. Nothing opens in the browser, and no storage permission is needed (Android 10 or newer).
+  - Older app versions show **Get the update** in the menu and hide **Copy image**, because the old app's web view can't put images on the clipboard; until you update, **Save image** uses the desktop download link as before. In a browser, the menu uses the browser's clipboard, download and share features where available.
 - **Android Back-Swipe Gesture**:
-  - Swiping back from the edge of your Android screen cleanly closes any open image lightbox, 3D `.stl` viewer, document viewer, QR modal, or session drawer before exiting the app.
+  - Swiping back from the edge of your Android screen cleanly closes any open image menu, image lightbox, 3D `.stl` viewer, document viewer, QR modal, or session drawer before exiting the app.
 - **Model Picker** (below the composer):
   - Uses the desktop's live per-session model catalog, including availability, policy reasons, Fusion levels, reasoning efforts, and context choices. Session-published values override account-wide cached details; only omitted details are inherited. There are no model-specific allowlists or effort overrides.
   - Refreshes on catalog notifications, when an option control receives focus, on reconnect, and periodically while the phone is connected and visible. Older in-flight responses cannot replace newer offerings or another desktop's catalog. Each switch is checked against freshly requested session capabilities, including changes queued during a turn.

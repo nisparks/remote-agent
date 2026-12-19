@@ -889,7 +889,8 @@ function handleLiveWsMessage(msg) {
 }
 
 // --- Back Gesture / History Overlay Management ---
-const OVERLAY_MODALS = ["newSessionModal", "permissionModeModal", "modelRatesModal", "imageModal", "stlModal", "docModal", "mediaModal", "qrModal"];
+// The image action sheet comes first: it opens over the image viewer, so Back and Escape must close it first.
+const OVERLAY_MODALS = ["imageActionSheet", "newSessionModal", "permissionModeModal", "modelRatesModal", "imageModal", "stlModal", "docModal", "mediaModal", "qrModal"];
 // Full-screen dialogs that keep focus and screen readers out of the app behind them.
 const INERT_MODALS = new Set(["newSessionModal", "permissionModeModal", "modelRatesModal"]);
 
@@ -927,6 +928,9 @@ function closeAnyOpenOverlay() {
   return false;
 }
 
+// Set while closeModalWithHistory drops a modal's own history entry, so that popstate closes nothing else.
+let skipOverlayPopstate = false;
+
 function closeModalWithHistory(modalId) {
   const el = document.getElementById(modalId);
   if (el && el.classList.contains("open")) {
@@ -935,12 +939,17 @@ function closeModalWithHistory(modalId) {
     if (INERT_MODALS.has(modalId)) document.querySelector(".app-shell")?.removeAttribute("inert");
     if (state.overlayDepth > 0 && window.history.state?.overlay) {
       state.overlayDepth = Math.max(0, state.overlayDepth - 1);
+      skipOverlayPopstate = true;
       window.history.back();
     }
   }
 }
 
 window.addEventListener("popstate", () => {
+  if (skipOverlayPopstate) {
+    skipOverlayPopstate = false;
+    return;
+  }
   if (state.overlayDepth > 0) {
     state.overlayDepth = Math.max(0, state.overlayDepth - 1);
   }
@@ -4392,6 +4401,293 @@ function openDesktopView() {
   void refresh();
 }
 
+// --- Image press-and-hold: copy, save or share without leaving the app ---
+const IMAGE_LONG_PRESS_MS = 500;
+const IMAGE_PRESS_SLOP_PX = 10;
+// The Android bridge receives base64 text; bigger images are saved through the desktop link instead.
+const MAX_BRIDGE_IMAGE_BYTES = 40 * 1024 * 1024;
+const LONG_PRESS_IMAGE_SELECTOR = [
+  "img.inline-artifact-thumb",
+  ".artifact-preview img",
+  "img.document-image",
+  "img.review-item-thumb",
+  "img.desktop-window-image",
+  "#annotationCanvas",
+].join(", ");
+const IMAGE_EXTENSIONS = {
+  "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp",
+  "image/svg+xml": "svg", "image/bmp": "bmp", "image/avif": "avif",
+};
+const imagePress = { timer: null, target: null, x: 0, y: 0, touching: false, swallowClickUntil: 0 };
+
+function nativeImageBridge(action) {
+  const native = window.AndroidNative;
+  const method = { copy: "copyImage", save: "saveImage", share: "shareImage" }[action];
+  return native && typeof native[method] === "function" ? (...args) => native[method](...args) : null;
+}
+
+function imageNameFromUrl(url) {
+  try {
+    const parsed = new URL(url, window.location.href);
+    if (!["http:", "https:"].includes(parsed.protocol)) return "";
+    const raw = parsed.searchParams.get("relative") || parsed.searchParams.get("path") || decodeURIComponent(parsed.pathname);
+    return raw.split(/[\\/]/).pop() || "";
+  } catch {
+    return "";
+  }
+}
+
+/** What a press on this element would copy or save, or null if it isn't an image the menu handles. */
+function longPressImageSource(el) {
+  if (!el) return null;
+  if (el.id === "annotationCanvas") {
+    // Drawing markup also starts with a held finger, so only the viewer's pan/zoom mode offers the menu.
+    const art = state.currentImageArtifact;
+    const url = document.getElementById("downloadImageLink")?.href;
+    return state.imageMode === "view" && art && url ? { url, name: art.name } : null;
+  }
+  const url = el.currentSrc || el.src;
+  if (!url) return null;
+  if (el.classList.contains("desktop-window-image")) {
+    return { url, name: `copilot-desktop-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}` };
+  }
+  const holder = el.closest("[data-artifact-id]");
+  const art = holder ? findArtifact(holder.getAttribute("data-artifact-id")) : null;
+  return { url, name: art?.name || imageNameFromUrl(url) || el.getAttribute("alt") || "image" };
+}
+
+function imageMimeType(blobType, name) {
+  const type = String(blobType || "").toLowerCase().split(";")[0].trim();
+  if (type.startsWith("image/")) return type;
+  const ext = (String(name).match(/\.([a-z0-9]+)$/i)?.[1] || "").toLowerCase();
+  const fromExt = Object.keys(IMAGE_EXTENSIONS).find((mime) => IMAGE_EXTENSIONS[mime] === (ext === "jpeg" ? "jpg" : ext));
+  return fromExt || "image/png";
+}
+
+function imageFileName(name, mime) {
+  const clean = String(name || "").replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_").trim() || "image";
+  const ext = IMAGE_EXTENSIONS[mime];
+  return !ext || /\.(png|jpe?g|gif|webp|svg|bmp|avif|heic|heif)$/i.test(clean) ? clean : `${clean}.${ext}`;
+}
+
+async function fetchImageBlob(url) {
+  const res = await fetchWithTimeout(url, { cache: "force-cache" }, 30_000);
+  if (!res.ok) throw new Error(`the desktop returned HTTP ${res.status}`);
+  const blob = await res.blob();
+  if (!blob.size) throw new Error("the image is empty");
+  return blob;
+}
+
+async function blobToBase64(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+async function toPngBlob(blob) {
+  if (blob.type === "image/png") return blob;
+  const bitmap = await createImageBitmap(blob);
+  const canvas = document.createElement("canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  canvas.getContext("2d").drawImage(bitmap, 0, 0);
+  bitmap.close?.();
+  return new Promise((resolve, reject) =>
+    canvas.toBlob((png) => (png ? resolve(png) : reject(new Error("the image couldn't be converted"))), "image/png")
+  );
+}
+
+function clickDownloadLink(href, name) {
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = name;
+  link.rel = "noopener";
+  document.body?.append(link);
+  link.click();
+  link.remove?.();
+}
+
+// Older app versions (and Android 9 or earlier) hand desktop file links to Android's downloader.
+function saveImageViaDesktopLink(source) {
+  if (!/^https?:/i.test(source.url)) {
+    throw new Error("update the Copilot Remote app (Android 10 or newer) to save this image");
+  }
+  const url = new URL(source.url, window.location.href);
+  if (/\/artifact$/.test(url.pathname)) url.searchParams.set("download", "1");
+  clickDownloadLink(url.href, imageFileName(source.name, imageMimeType("", source.name)));
+  showToast("Downloading the image…", "info", 2500);
+}
+
+function copyImageWithBrowser(source) {
+  const nav = window.navigator;
+  // The Android WebView clipboard can't hold images, so older app versions must update instead.
+  if (window.AndroidNative || !nav?.clipboard?.write || !window.ClipboardItem) {
+    showToast(window.AndroidNative
+      ? "Update the Copilot Remote app to copy images."
+      : "This browser can't copy images. Use Save image instead.", "warn", 6000);
+    return Promise.resolve();
+  }
+  // Clipboard writes must start during the tap, so the item is created now and filled once the image downloads.
+  const png = fetchImageBlob(source.url).then(toPngBlob);
+  return nav.clipboard.write([new window.ClipboardItem({ "image/png": png })])
+    .then(() => showToast("Image copied", "ok", 2500))
+    .catch((error) => showToast(`Couldn't copy the image: ${error?.message || error}`, "error", 6000));
+}
+
+async function shareImageWithBrowser(blob, name, mime) {
+  const nav = window.navigator;
+  const file = new File([blob], name, { type: mime });
+  if (typeof nav?.share !== "function" || (nav.canShare && !nav.canShare({ files: [file] }))) {
+    throw new Error("sharing images isn't available here");
+  }
+  try {
+    await nav.share({ files: [file], title: name });
+  } catch (error) {
+    if (error?.name !== "AbortError") throw error;
+  }
+}
+
+async function runImageAction(action, source) {
+  if (!source) return;
+  const bridge = nativeImageBridge(action);
+  if (!bridge && action === "copy") return copyImageWithBrowser(source);
+  if (!bridge && action === "save" && window.AndroidNative) {
+    try { return saveImageViaDesktopLink(source); } catch (error) {
+      return showToast(`Couldn't save the image: ${error.message}`, "error", 6000);
+    }
+  }
+  try {
+    const blob = await fetchImageBlob(source.url);
+    const mime = imageMimeType(blob.type, source.name);
+    const name = imageFileName(source.name, mime);
+    if (bridge) {
+      if (blob.size > MAX_BRIDGE_IMAGE_BYTES) {
+        if (action === "save") return saveImageViaDesktopLink(source);
+        throw new Error("it is over 40 MB");
+      }
+      const result = String(bridge(await blobToBase64(blob), name, mime) || "");
+      if (result === "unsupported" && action === "save") return saveImageViaDesktopLink(source);
+      if (!result.startsWith("ok")) throw new Error(result.replace(/^error:\s*/, "") || "the app refused");
+      if (action === "save") showToast(`Saved to ${result.slice(3) || "Pictures"}`, "ok", 4000);
+      // Android 13+ confirms copies itself.
+      if (action === "copy" && result !== "ok:system") showToast("Image copied", "ok", 2500);
+      return;
+    }
+    if (action === "share") return await shareImageWithBrowser(blob, name, mime);
+    const objectUrl = URL.createObjectURL(blob);
+    clickDownloadLink(objectUrl, name);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+  } catch (error) {
+    showToast(`Couldn't ${action} the image: ${error?.message || error}`, "error", 6000);
+  }
+}
+
+function openImageActionSheet(source) {
+  const sheet = document.getElementById("imageActionSheet");
+  if (!sheet) return;
+  state.imageActionSource = source;
+  document.getElementById("imageActionTitle").textContent = source.name;
+  const nav = window.navigator;
+  const available = {
+    copy: Boolean(nativeImageBridge("copy") || (!window.AndroidNative && nav?.clipboard?.write && window.ClipboardItem)),
+    save: true,
+    share: Boolean(nativeImageBridge("share") || typeof nav?.share === "function"),
+  };
+  for (const action of Object.keys(available)) {
+    document.getElementById(`imageAction-${action}`).hidden = !available[action];
+  }
+  const outdatedApp = Boolean(window.AndroidNative && !nativeImageBridge("save"));
+  document.getElementById("imageActionUpdateNote").hidden = !outdatedApp;
+  if (outdatedApp) document.getElementById("imageActionUpdateLink").href = withTokenUrl("/download/RemoteAgent-android.apk");
+  sheet.classList.add("open");
+  pushOverlayHistory("imageActionSheet");
+  try { nav?.vibrate?.(12); } catch {}
+}
+
+function cancelImagePress() {
+  clearTimeout(imagePress.timer);
+  imagePress.timer = null;
+  imagePress.target = null;
+}
+
+function fireImageLongPress() {
+  const target = imagePress.target;
+  cancelImagePress();
+  const source = longPressImageSource(target);
+  if (!source) return;
+  // Lifting the finger may still produce a click on the image; it must not open the viewer behind the menu.
+  // Until the finger lifts any click is that release; handleImagePressEnd then narrows the window.
+  imagePress.swallowClickUntil = Number.POSITIVE_INFINITY;
+  openImageActionSheet(source);
+}
+
+function handleImagePressStart(event) {
+  imagePress.touching = true;
+  imagePress.swallowClickUntil = 0;
+  cancelImagePress();
+  if (event.touches?.length !== 1) return;
+  const target = event.target?.closest?.(LONG_PRESS_IMAGE_SELECTOR);
+  if (!target || !longPressImageSource(target)) return;
+  imagePress.target = target;
+  imagePress.x = event.touches[0].clientX;
+  imagePress.y = event.touches[0].clientY;
+  imagePress.timer = setTimeout(fireImageLongPress, IMAGE_LONG_PRESS_MS);
+}
+
+function handleImagePressMove(event) {
+  if (!imagePress.timer) return;
+  const touch = event.touches?.[0];
+  if (!touch || event.touches.length > 1 ||
+      Math.hypot(touch.clientX - imagePress.x, touch.clientY - imagePress.y) > IMAGE_PRESS_SLOP_PX) {
+    cancelImagePress();
+  }
+}
+
+function handleImagePressEnd(event) {
+  imagePress.touching = (event.touches?.length || 0) > 0;
+  // Android may send no click at all for the release, so later clicks (e.g. on the menu) must go through.
+  if (imagePress.swallowClickUntil === Number.POSITIVE_INFINITY) imagePress.swallowClickUntil = Date.now() + 400;
+  cancelImagePress();
+}
+
+// Android raises contextmenu for a held finger; mouse right-clicks keep the browser's own menu.
+function handleImageContextMenu(event) {
+  if (!imagePress.touching || !event.target?.closest?.(LONG_PRESS_IMAGE_SELECTOR)) return;
+  event.preventDefault();
+  if (imagePress.timer) fireImageLongPress();
+}
+
+function swallowLongPressClick(event) {
+  if (Date.now() > imagePress.swallowClickUntil) return;
+  imagePress.swallowClickUntil = 0;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+function setupImageLongPress() {
+  document.addEventListener("touchstart", handleImagePressStart, { passive: true });
+  document.addEventListener("touchmove", handleImagePressMove, { passive: true });
+  document.addEventListener("touchend", handleImagePressEnd, { passive: true });
+  document.addEventListener("touchcancel", handleImagePressEnd, { passive: true });
+  document.addEventListener("contextmenu", handleImageContextMenu);
+  document.addEventListener("click", swallowLongPressClick, true);
+  const sheet = document.getElementById("imageActionSheet");
+  sheet?.addEventListener("click", (event) => {
+    if (event.target === sheet) closeModalWithHistory("imageActionSheet");
+  });
+  for (const action of ["copy", "save", "share"]) {
+    document.getElementById(`imageAction-${action}`)?.addEventListener("click", () => {
+      const source = state.imageActionSource;
+      closeModalWithHistory("imageActionSheet");
+      void runImageAction(action, source);
+    });
+  }
+  document.getElementById("imageActionCancel")?.addEventListener("click", () => closeModalWithHistory("imageActionSheet"));
+}
+
 // --- Image Lightbox (Pinch-to-Zoom & Pan + Optional Touch Annotation Studio) ---
 function fitImageCanvasToViewport() {
   const canvas = document.getElementById("annotationCanvas");
@@ -6720,6 +7016,7 @@ async function init() {
   setupEventListeners();
   syncArrangeSelects();
   setupAnnotationCanvasEvents();
+  setupImageLongPress();
   setupStlCanvasEvents();
 
   // Frame-1 0ms Hydration from localStorage cache before network completes!

@@ -2,19 +2,27 @@ package com.nisparks.remoteagent;
 
 import android.app.Activity;
 import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.Uri;
 import android.net.http.SslError;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.MediaStore;
+import android.util.Base64;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
@@ -37,7 +45,10 @@ import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -479,7 +490,114 @@ public class MainActivity extends Activity {
         }
     }
 
-    // --- Endpoint selection -------------------------------------------------------------
+    // --- Images from the web app: save, copy and share without a browser ----------------
+
+    private static final int MAX_IMAGE_BYTES = 40 * 1024 * 1024;
+    private static final String IMAGE_FOLDER = "Copilot Remote";
+
+    private static byte[] decodeImage(String base64) throws IOException {
+        if (base64 == null || base64.isEmpty()) throw new IOException("No image data");
+        if (base64.length() > (MAX_IMAGE_BYTES / 3 + 1) * 4) throw new IOException("The image is over 40 MB");
+        try {
+            return Base64.decode(base64, Base64.DEFAULT);
+        } catch (IllegalArgumentException e) {
+            throw new IOException("The image data was damaged");
+        }
+    }
+
+    private static String imageMimeType(String mime) {
+        String clean = mime == null ? "" : mime.trim().toLowerCase(java.util.Locale.ROOT);
+        return clean.matches("^image/[a-z0-9.+-]+$") ? clean : "image/png";
+    }
+
+    // Formats the gallery indexes; anything else (e.g. SVG) goes to Downloads, which accepts any type.
+    private static boolean isGalleryImageType(String mime) {
+        return mime.matches("^image/(png|jpeg|gif|webp|bmp|x-ms-bmp|heic|heif|avif)$");
+    }
+
+    private static String describe(Throwable e) {
+        String message = e.getMessage();
+        return message != null && !message.isEmpty() ? message : e.getClass().getSimpleName();
+    }
+
+    /**
+     * Saves to Pictures/Copilot Remote with MediaStore, which needs no storage permission, and returns
+     * the saved path. Returns null before Android 10, where writing there would need that permission.
+     */
+    private String saveImageToGallery(byte[] bytes, String name, String mime) throws IOException {
+        if (Build.VERSION.SDK_INT < 29) return null;
+        boolean gallery = isGalleryImageType(mime);
+        String folder = (gallery ? Environment.DIRECTORY_PICTURES : Environment.DIRECTORY_DOWNLOADS) + "/" + IMAGE_FOLDER;
+        Uri collection = gallery
+                ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                : MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+        ContentResolver resolver = getContentResolver();
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+        values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH, folder);
+        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        Uri item = resolver.insert(collection, values);
+        if (item == null) throw new IOException("Android refused to create the file");
+        try {
+            OutputStream out = resolver.openOutputStream(item);
+            if (out == null) throw new IOException("Android refused to open the file");
+            try {
+                out.write(bytes);
+            } finally {
+                out.close();
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(item, done, null, null);
+        } catch (IOException | RuntimeException e) {
+            resolver.delete(item, null, null);
+            throw e;
+        }
+        return folder + "/" + savedDisplayName(resolver, item, name);
+    }
+
+    // MediaStore renames duplicates (e.g. "plot (1).png"), so report the name it actually used.
+    private static String savedDisplayName(ContentResolver resolver, Uri item, String fallback) {
+        Cursor cursor = null;
+        try {
+            cursor = resolver.query(item, new String[]{MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null);
+            if (cursor != null && cursor.moveToFirst() && cursor.getString(0) != null) return cursor.getString(0);
+        } catch (RuntimeException ignored) {
+            // The file is saved; only its final name is unknown.
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+        return fallback;
+    }
+
+    /** Returns true when Android shows its own copy confirmation (Android 13 and newer). */
+    private boolean copyImageToClipboard(byte[] bytes, String name, String mime) throws IOException {
+        Uri uri = SharedImageProvider.uriFor(SharedImageProvider.store(this, bytes, name));
+        ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard == null) throw new IOException("The clipboard is unavailable");
+        clipboard.setPrimaryClip(new ClipData(name, new String[]{mime}, new ClipData.Item(uri)));
+        return Build.VERSION.SDK_INT >= 33;
+    }
+
+    private void shareImageFile(byte[] bytes, String name, String mime) throws IOException {
+        Uri uri = SharedImageProvider.uriFor(SharedImageProvider.store(this, bytes, name));
+        final Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType(mime);
+        send.putExtra(Intent.EXTRA_STREAM, uri);
+        send.setClipData(new ClipData(name, new String[]{mime}, new ClipData.Item(uri)));
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        postUi(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    startActivity(Intent.createChooser(send, "Share image"));
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "No app can receive this image", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+    }
 
     /** Remote HTTPS first: it works on cellular and (via hairpin NAT) at home, so the page origin stays stable. */
     private List<String> candidateEndpoints() {
@@ -1407,6 +1525,51 @@ public class MainActivity extends Activity {
                     showConnectionManagerHtml();
                 }
             });
+        }
+
+        // The image methods take base64 bytes the page already downloaded, so they work for every
+        // connection (LAN, WAN, relay, peer desktops) and for in-page snapshots. Results are
+        // "ok[:detail]", "unsupported" (use the download link instead) or "error:<reason>".
+
+        @JavascriptInterface
+        public String saveImage(String base64, String fileName, String mimeType) {
+            if (!trusted()) return "error:Not allowed";
+            try {
+                String saved = saveImageToGallery(decodeImage(base64),
+                        SharedImageProvider.cleanFileName(fileName), imageMimeType(mimeType));
+                return saved == null ? "unsupported" : "ok:" + saved;
+            } catch (OutOfMemoryError e) {
+                return "error:The image is too large for this phone";
+            } catch (Exception e) {
+                return "error:" + describe(e);
+            }
+        }
+
+        @JavascriptInterface
+        public String copyImage(String base64, String fileName, String mimeType) {
+            if (!trusted()) return "error:Not allowed";
+            try {
+                boolean systemConfirms = copyImageToClipboard(decodeImage(base64),
+                        SharedImageProvider.cleanFileName(fileName), imageMimeType(mimeType));
+                return systemConfirms ? "ok:system" : "ok";
+            } catch (OutOfMemoryError e) {
+                return "error:The image is too large for this phone";
+            } catch (Exception e) {
+                return "error:" + describe(e);
+            }
+        }
+
+        @JavascriptInterface
+        public String shareImage(String base64, String fileName, String mimeType) {
+            if (!trusted()) return "error:Not allowed";
+            try {
+                shareImageFile(decodeImage(base64), SharedImageProvider.cleanFileName(fileName), imageMimeType(mimeType));
+                return "ok";
+            } catch (OutOfMemoryError e) {
+                return "error:The image is too large for this phone";
+            } catch (Exception e) {
+                return "error:" + describe(e);
+            }
         }
     }
 }

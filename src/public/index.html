@@ -531,6 +531,21 @@
     </div>
   </div>
 
+  <!-- Press-and-hold menu for images: copy, save or share without leaving the app -->
+  <div id="imageActionSheet" class="modal-backdrop image-action-sheet" role="dialog" aria-modal="true" aria-labelledby="imageActionTitle">
+    <div class="image-action-panel">
+      <div id="imageActionTitle" class="image-action-title">Image</div>
+      <button id="imageAction-copy" type="button" class="image-action-btn">Copy image</button>
+      <button id="imageAction-save" type="button" class="image-action-btn">Save image</button>
+      <button id="imageAction-share" type="button" class="image-action-btn">Share image…</button>
+      <p id="imageActionUpdateNote" class="image-action-note" hidden>
+        Update the Copilot Remote app to copy images and save them to your gallery.
+        <a id="imageActionUpdateLink" href="/download/RemoteAgent-android.apk">Get the update</a>
+      </p>
+      <button id="imageActionCancel" type="button" class="image-action-btn image-action-cancel">Cancel</button>
+    </div>
+  </div>
+
   <script src="/app.js" type="module"></script>
 </body>
 </html>
