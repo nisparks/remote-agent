@@ -291,6 +291,9 @@ it("opens the image menu only for a held press, swallows the release click, and 
   const contextMenu = { target: thumb, prevented: false, preventDefault() { this.prevented = true; } };
   ui.press.contextmenu(contextMenu);
   assert.equal(contextMenu.prevented, true, "Android's own long-press menu stays hidden while the finger is down");
+  const menuUnderFinger = { target: { closest: () => null }, prevented: false, preventDefault() { this.prevented = true; } };
+  ui.press.contextmenu(menuUnderFinger);
+  assert.equal(menuUnderFinger.prevented, true, "Android's long press landing on the just-opened menu doesn't select its text");
   ui.press.end(lift);
   const click = () => ({ prevented: false, stopped: false, preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; } });
   const releaseClick = click();

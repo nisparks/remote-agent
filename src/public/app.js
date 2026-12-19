@@ -4655,7 +4655,10 @@ function handleImagePressEnd(event) {
 
 // Android raises contextmenu for a held finger; mouse right-clicks keep the browser's own menu.
 function handleImageContextMenu(event) {
-  if (!imagePress.touching || !event.target?.closest?.(LONG_PRESS_IMAGE_SELECTOR)) return;
+  if (!imagePress.touching) return;
+  // The menu opens under the finger, so Android's own long press can land on the menu instead of the image.
+  const heldOpenMenu = imagePress.swallowClickUntil === Number.POSITIVE_INFINITY;
+  if (!heldOpenMenu && !event.target?.closest?.(LONG_PRESS_IMAGE_SELECTOR)) return;
   event.preventDefault();
   if (imagePress.timer) fireImageLongPress();
 }
