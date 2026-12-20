@@ -340,6 +340,29 @@ function splitProviderModel(id: string): { providerId: string; modelId: string }
   return providerId ? { providerId, modelId: id.slice(slash + 1) } : undefined;
 }
 
+/** The catalog's provider for a model: its `providerId`, null for a listed Copilot model, undefined if unlisted. */
+export function catalogProviderId(catalog: Pick<ModelCatalog, "models"> | null | undefined, id: string): string | null | undefined {
+  const model = catalog?.models.find((m) => m.id === id);
+  return model ? model.providerId ?? null : undefined;
+}
+
+/**
+ * How the desktop picker sends a model in `set_session_model`: a custom provider's model goes as the
+ * provider's own model id plus `provider_id`, which makes the app move the session onto that provider.
+ * The combined `provider/model` id alone skips that move, and the runtime rejects it as not registered.
+ */
+export function desktopModelRef(id: string, providerId: string | null | undefined): { model: string; providerId?: string } {
+  const split = splitProviderModel(id);
+  if (providerId === undefined) return split ? { model: split.modelId, providerId: split.providerId } : { model: id };
+  if (!providerId) return { model: id };
+  return split?.providerId === providerId ? { model: split.modelId, providerId } : { model: id, providerId };
+}
+
+/** The catalog id of a model the desktop reports as a provider's own model id plus `provider_id`. */
+export function catalogModelId(model: string, providerId?: string): string {
+  return !providerId || splitProviderModel(model)?.providerId === providerId ? model : `${providerId}/${model}`;
+}
+
 /** The model's maker, inferred from its id the way the desktop groups its picker. */
 export function modelProvider(id: string): string | undefined {
   if (id === AUTO_MODEL_ID) return "github";

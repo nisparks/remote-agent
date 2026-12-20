@@ -216,6 +216,74 @@ it("changes the model of a new session the desktop hasn't applied one to yet, in
   assert.equal(sent.length, 0);
 });
 
+it("moves a session onto and off a custom provider's model the way the desktop picker does", async (t) => {
+  const catalog = {
+    models: [
+      { id: "auto", name: "Auto" },
+      { id: "copilot-big", name: "Big", supportedReasoningEfforts: ["low", "max"], supportedContextTiers: ["default", "long_context"] },
+      { id: "copilot-other", name: "Other" },
+      { id: "local-llm/nano-q4", name: "Nano Q4", providerId: "local-llm", supportedReasoningEfforts: ["low", "high", "max"] },
+    ],
+  };
+  let bridge!: DesktopAppBridge;
+  const wire: Array<{ payload: Record<string, unknown>; timeoutMs: number }> = [];
+  t.mock.method(DesktopAppBridge.prototype, "start", function(this: DesktopAppBridge) { bridge = this; });
+  t.mock.method(DesktopAppBridge.prototype, "isConnected", () => true);
+  t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => false);
+  t.mock.method(DesktopAppBridge.prototype, "listModels", async () => catalog);
+  t.mock.method(DesktopAppBridge.prototype, "listSessionModels", async () => ({ ...catalog, session_id: "s" }));
+  t.mock.method(DesktopAppBridge.prototype, "request", async (payload: Record<string, unknown>, timeoutMs: number) => {
+    wire.push({ payload, timeoutMs });
+    // The app reports a provider's model by its own id plus provider_id.
+    const { type: _type, ...fields } = payload;
+    return { ...fields, type: "session_model_result" };
+  });
+  let row = { model: "copilot-big", reasoningEffort: "max", contextTier: "long_context" };
+  t.mock.method(SessionStateStore.prototype, "getSessionModelConfig", () => row);
+  t.mock.method(SessionStateStore.prototype, "getRecordedModelState", () => row);
+  const server = new RemoteAgentServer({
+    port: 0, host: "127.0.0.1", customToken: "provider-model-fixture",
+    allowLocalhostBypass: false, enableWanAutoStart: false,
+  });
+  const { port } = await server.start();
+  t.after(() => server.stop());
+  const change = async (model: string) => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/sessions/s/config`, {
+      method: "POST",
+      headers: { Authorization: "Bearer provider-model-fixture", "Content-Type": "application/json" },
+      body: JSON.stringify({ model }),
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json() as Promise<{ model: string }>;
+  };
+
+  assert.equal((await change("local-llm/nano-q4")).model, "local-llm/nano-q4");
+  assert.deepEqual(wire[0].payload, {
+    type: "set_session_model", session_id: "s", model: "nano-q4", provider_id: "local-llm",
+    reasoning_effort: "max", context_tier: "default",
+  });
+  assert.equal(wire[0].timeoutMs, 65_000, "moving the session to another provider reloads it");
+  const external: unknown[] = [];
+  bridge.on("external_model_change", (change) => external.push(change));
+  const push = (message: Record<string, unknown>) => Reflect.get(bridge, "handleServerMessage").call(bridge, message);
+  push({ type: "session_model_result", session_id: "s", model: "nano-q4", provider_id: "local-llm" });
+  assert.deepEqual(external, [], "the app's echo of the switch isn't a change made in the desktop");
+
+  row = { model: "local-llm/nano-q4", reasoningEffort: "max", contextTier: "default" };
+  await change("copilot-big");
+  assert.equal(wire[1].payload.model, "copilot-big");
+  assert.equal("provider_id" in wire[1].payload, false, "no provider_id moves the session back to Copilot");
+  assert.equal(wire[1].timeoutMs, 65_000);
+
+  row = { model: "copilot-big", reasoningEffort: "max", contextTier: "default" };
+  await change("copilot-other");
+  assert.equal(wire[2].timeoutMs, 15_000, "switches within one provider keep the usual wait");
+
+  push({ type: "session_model_queued", session_id: "other", model: "nano-q4", provider_id: "local-llm" });
+  assert.equal(bridge.getQueuedSelection("other")?.model, "local-llm/nano-q4");
+  assert.equal(external.length, 1);
+});
+
 it("synchronizes changed desktop offerings through HTTP and WebSocket without applying stale choices", async (t) => {
   let bridge!: DesktopAppBridge;
   let connected = true;

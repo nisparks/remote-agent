@@ -22,6 +22,8 @@ import { describeError, enableFileLogging, getLogFilePath, logEvent } from "./lo
 import {
   applySessionModels,
   buildModelPicker,
+  catalogProviderId,
+  desktopModelRef,
   normalizeDesktopCatalog,
   resolveModelSelection,
   type ModelCatalog,
@@ -53,6 +55,9 @@ const RELEASES_DIR = path.join(PROJECT_ROOT, "releases");
 const MODEL_CATALOG_TTL_MS = 30 * 1000;
 const SESSION_MODEL_CATALOG_TTL_MS = 30 * 1000;
 const MODEL_INTENT_TTL_MS = 2 * 60 * 60 * 1000;
+// Moving a session to or from a custom model provider reloads it; the app allows a reload 60 s, and the
+// phone waits 90 s for the whole change.
+const PROVIDER_SWITCH_TIMEOUT_MS = 65_000;
 const MODEL_CATALOG_CACHE_PATH = path.join(os.homedir(), ".copilot", "remote-agent-cache", "model-catalog.json");
 // Set on a client socket once it carries an HTTP request or WebSocket upgrade.
 const REQUEST_SEEN = Symbol("remoteAgent.requestSeen");
@@ -1330,11 +1335,22 @@ export class RemoteAgentServer {
     } else if (sel.model !== "auto" && onAuto && sel.contextTier && sel.contextTier !== "default") {
       firstStep = { ...sel, contextTier: "default" };
     }
+    // Models are sent as the desktop picker sends them, naming a custom provider's model by provider.
+    const providerOf = (model: string) => desktopModelRef(model, catalogProviderId(catalog, model)).providerId ?? null;
+    let fromModel = applied.model;
+    const send = (step: ModelSelection & { model: string }) => {
+      const switchesProvider = providerOf(step.model) !== providerOf(fromModel);
+      fromModel = step.model;
+      return this.bridge.setSessionModel(sessionId, step, {
+        providerId: catalogProviderId(catalog, step.model),
+        timeoutMs: switchesProvider ? PROVIDER_SWITCH_TIMEOUT_MS : undefined,
+      });
+    };
     if (firstStep) {
-      const first = await this.bridge.setSessionModel(sessionId, firstStep);
+      const first = await send(firstStep);
       if (first.queued) return hold();
     }
-    const result = await this.bridge.setSessionModel(sessionId, sel);
+    const result = await send(sel);
     if (result.notice) notes.push(result.notice);
     return {
       selection: {

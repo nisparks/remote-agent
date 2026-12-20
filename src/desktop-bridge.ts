@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
+import { catalogModelId, desktopModelRef } from "./model-catalog.js";
 import {
   isPermissionMode,
   isSessionMode,
@@ -63,6 +64,12 @@ function repositoryList(message: Record<string, unknown>): unknown[] | undefined
   return undefined;
 }
 
+/** The catalog id of the model in a pushed model message, which names a provider's model by `provider_id`. */
+function reportedModelId(message: Record<string, unknown>): string {
+  if (typeof message.model !== "string" || !message.model) return "";
+  return catalogModelId(message.model, typeof message.provider_id === "string" ? message.provider_id : undefined);
+}
+
 export class DesktopAppBridge extends EventEmitter {
   private ws: WebSocket | null = null;
   private connected = false;
@@ -96,7 +103,7 @@ export class DesktopAppBridge extends EventEmitter {
   /** Whether each session is mid-turn, from its own root turn events (absent until one is seen). */
   private busySessions = new Map<string, boolean>();
   /** The last model this bridge asked each session to switch to, to tell the app's echoes apart. */
-  private lastSentModels = new Map<string, { model: string; at: number }>();
+  private lastSentModels = new Map<string, { model: string; wireModel: string; at: number }>();
 
   start(): void {
     this.stopping = false;
@@ -397,7 +404,7 @@ export class DesktopAppBridge extends EventEmitter {
     } else if (type === "session_model_result" && !isOwnReply && typeof msg.session_id === "string") {
       // Pushed when a session's selection is restored (on resume, with a history_request_id) or changed
       // by another client.
-      const model = typeof msg.model === "string" ? msg.model : "";
+      const model = reportedModelId(msg);
       const tier = typeof msg.auto_tier === "string" ? msg.auto_tier : "";
       if (model === "auto" && tier) this.sessionAutoTiers.set(msg.session_id, tier);
       else if (model && model !== "auto") this.sessionAutoTiers.delete(msg.session_id);
@@ -407,17 +414,18 @@ export class DesktopAppBridge extends EventEmitter {
     } else if (type === "session_model_queued" && !isOwnReply && typeof msg.session_id === "string") {
       // Another client (e.g. the desktop picker) queued a change for the end of the current turn. The app
       // may also echo our own queued changes this way, so keep fields the echo leaves out.
-      if (typeof msg.model === "string" && msg.model) {
+      const model = reportedModelId(msg);
+      if (model) {
         const text = (v: unknown) => (typeof v === "string" && v ? v : undefined);
         const known = this.queuedSelections.get(msg.session_id);
-        const same = known?.model === msg.model ? known : undefined;
+        const same = known?.model === model ? known : undefined;
         this.queuedSelections.set(msg.session_id, {
-          model: msg.model,
+          model,
           reasoningEffort: text(msg.reasoning_effort) ?? same?.reasoningEffort,
           contextTier: text(msg.context_tier) ?? same?.contextTier,
           autoTier: text(msg.auto_tier) ?? same?.autoTier,
         });
-        if (!this.isEchoOfOwnSwitch(msg.session_id, msg.model)) {
+        if (!this.isEchoOfOwnSwitch(msg.session_id, model)) {
           this.emit("external_model_change", { sessionId: msg.session_id });
         }
       }
@@ -952,17 +960,21 @@ export class DesktopAppBridge extends EventEmitter {
   /** True when a pushed model change is the app echoing a switch this bridge just sent. */
   private isEchoOfOwnSwitch(sessionId: string, model: string): boolean {
     const sent = this.lastSentModels.get(sessionId);
-    return Boolean(sent && sent.model === model && Date.now() - sent.at < 15_000);
+    return Boolean(sent && (sent.model === model || sent.wireModel === model) && Date.now() - sent.at < 15_000);
   }
 
   /**
    * Switches a session's model through the desktop app and waits for its verdict. Resolves with the
    * selection the app applied, or with `queued` when the session is mid-turn and the app will apply it
    * once the turn ends. Rejects with the app's reason when it refuses the change.
+   * `providerId` is the catalog's provider for the model (null for a Copilot model). A custom provider's
+   * model is sent as the desktop picker sends it, so the app moves the session onto that provider; that
+   * move reloads the session, which is why callers allow a longer `timeoutMs` for it.
    */
   async setSessionModel(
     sessionId: string,
-    selection: { model: string; reasoningEffort?: string; contextTier?: string; autoTier?: string }
+    selection: { model: string; reasoningEffort?: string; contextTier?: string; autoTier?: string },
+    options: { providerId?: string | null; timeoutMs?: number } = {}
   ): Promise<{
     model: string;
     reasoningEffort?: string;
@@ -971,23 +983,27 @@ export class DesktopAppBridge extends EventEmitter {
     queued: boolean;
     notice?: string;
   }> {
+    const wire = desktopModelRef(selection.model, options.providerId);
     const payload: Record<string, unknown> = {
       type: "set_session_model",
       session_id: sessionId,
-      model: selection.model,
+      model: wire.model,
     };
+    if (wire.providerId) payload.provider_id = wire.providerId;
     if (selection.reasoningEffort) payload.reasoning_effort = selection.reasoningEffort;
     if (selection.contextTier) payload.context_tier = selection.contextTier;
     if (selection.autoTier) payload.auto_tier = selection.autoTier;
     const finalTypes = ["session_model_result", "session_model_queued", "session_model_change_rejected", "session_auto_tier_dropped"];
-    this.lastSentModels.set(sessionId, { model: selection.model, at: Date.now() });
-    const reply = await this.request(payload, 15_000, (m) => finalTypes.includes(String(m.type)));
+    this.lastSentModels.set(sessionId, { model: selection.model, wireModel: wire.model, at: Date.now() });
+    const reply = await this.request(payload, options.timeoutMs ?? 15_000, (m) => finalTypes.includes(String(m.type)));
     const text = (v: unknown) => (typeof v === "string" && v ? v : undefined);
     if (reply.type === "session_model_change_rejected") {
       throw new Error(text(reply.warning) ?? text(reply.message) ?? "The desktop app rejected the model change.");
     }
+    const replyModel = text(reply.model);
+    const replyProvider = text(reply.provider_id) ?? (replyModel === wire.model ? wire.providerId : undefined);
     const applied = {
-      model: text(reply.model) ?? selection.model,
+      model: replyModel ? catalogModelId(replyModel, replyProvider) : selection.model,
       reasoningEffort: text(reply.reasoning_effort) ?? text(reply.reasoningEffort),
       contextTier: text(reply.context_tier) ?? text(reply.contextTier),
       autoTier: text(reply.auto_tier) ?? text(reply.autoTier) ?? selection.autoTier,
