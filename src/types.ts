@@ -221,6 +221,8 @@ export interface RemoteSessionSummary {
     contextTier?: string;
     autoTier?: string;
     compactsConversation?: boolean;
+    /** The app is compacting the conversation for this change now; held messages run once it applies. */
+    compacting?: boolean;
   };
   projectId?: string;
   projectName?: string;

@@ -15,7 +15,12 @@ import { AuthManager } from "./auth.js";
 import { serveArtifact } from "./artifact-response.js";
 import { pathInside } from "./desktop-content.js";
 import { DesktopPreview } from "./desktop-preview.js";
-import { DesktopAppBridge, DesktopConflictError, ModelChangeNeedsCompaction } from "./desktop-bridge.js";
+import {
+  DesktopAppBridge,
+  DesktopConflictError,
+  ModelChangeNeedsCompaction,
+  type SessionCommandInfo,
+} from "./desktop-bridge.js";
 import { LiveActivityTracker } from "./live-activity.js";
 import { canApproveWritesForSession, PERMISSION_EVENT_TYPES, withPermissionOptions } from "./permissions.js";
 import { describeError, enableFileLogging, getLogFilePath, logEvent } from "./logger.js";
@@ -62,6 +67,25 @@ const PROVIDER_SWITCH_TIMEOUT_MS = 65_000;
 // Compacting a large conversation before a model change (and reloading it on another provider) can take
 // minutes. Waiting that long for the app's answer only decides what is logged or reported.
 const COMPACTING_SWITCH_TIMEOUT_MS = 10 * 60 * 1000;
+const SESSION_COMMANDS_TTL_MS = 60 * 1000;
+// How long a model change whose answer timed out still blocks others, unless the session reports a change.
+const UNANSWERED_MODEL_CHANGE_MS = 10 * 60 * 1000;
+const isDesktopTimeout = (err: unknown) =>
+  err instanceof Error && /^Timed out waiting for Desktop response/i.test(err.message);
+/**
+ * The runtime's own slash commands the phone offers (alongside the session's skills): those the desktop
+ * composer runs through the runtime, plus read-only reports. The others change what the desktop app tracks
+ * itself (model, mode, permissions, name, directories), which both apps change through their own controls.
+ */
+const PHONE_SESSION_COMMANDS = new Set([
+  "compact", "init", "chronicle", "review", "security-review", "blame", "rubber-duck",
+  "context", "usage", "env", "list-dirs",
+]);
+
+/** Terminal colour codes the runtime puts in command replies. */
+function stripAnsi(text: string): string {
+  return text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "");
+}
 const MODEL_CATALOG_CACHE_PATH = path.join(os.homedir(), ".copilot", "remote-agent-cache", "model-catalog.json");
 // Set on a client socket once it carries an HTTP request or WebSocket upgrade.
 const REQUEST_SEEN = Symbol("remoteAgent.requestSeen");
@@ -99,6 +123,8 @@ const FORWARDED_EVENT_TYPES = new Set([
   "subagent.failed",
   "session.title_changed",
   "session.model_change",
+  "session.compaction_start",
+  "session.compaction_complete",
   "session.canvas.opened",
   "session.canvas.recorded",
   "session.canvas.closed",
@@ -205,6 +231,8 @@ export class RemoteAgentServer {
       createdAt: string;
       /** The desktop app didn't confirm taking the message in time; it may still arrive. */
       unconfirmed?: boolean;
+      /** The app holds the message while it compacts the conversation for a model change. */
+      waitsForCompaction?: boolean;
     }>
   >();
   private resolvedRequestIds = new Set<string>();
@@ -252,6 +280,17 @@ export class RemoteAgentServer {
     string,
     { selection: ModelSelection & { model: string }; fromModel: string; catalog: ModelCatalog; expiresAt: number }
   >();
+  /**
+   * Model changes sent to the desktop app that it hasn't answered yet (compacting a large conversation for
+   * one takes minutes). The app runs changes sent meanwhile back to back after it, and one that reloads the
+   * session then drops the message the first change released, so nothing else is sent until it answers.
+   * After its answer times out it counts until the session reports a model change, or for a while.
+   */
+  private modelChangesInFlight = new Map<
+    string,
+    { selection: ModelSelection & { model: string }; compacting: boolean; expiresAt?: number }
+  >();
+  private sessionCommands = new Map<string, { commands: SessionCommandInfo[]; expiresAt: number }>();
 
   constructor(options: RemoteAgentServerOptions = {}) {
     this.port = options.port ?? Number(process.env.PORT || 4321);
@@ -655,6 +694,15 @@ export class RemoteAgentServer {
       if (event?.type === "session.idle" && !event.agentId && sessionId) {
         this.runModelIntent(sessionId);
       }
+      // A smaller conversation may now fit the model that was waiting for it.
+      if (event?.type === "session.compaction_complete" && !event.agentId && sessionId && event.data?.success === true) {
+        this.retryCompactingModelChoice(sessionId);
+      }
+      // A change whose answer timed out has evidently been applied.
+      if (event?.type === "session.model_change" && !event.agentId && sessionId) {
+        const change = this.modelChangesInFlight.get(sessionId);
+        if (change?.expiresAt) this.endModelChange(sessionId, change, false);
+      }
       if (event && event.type === "user.message" && sessionId) {
         const content = String((event.data as Record<string, unknown>)?.content || "");
         const list = this.pendingSteering.get(sessionId) || [];
@@ -674,6 +722,13 @@ export class RemoteAgentServer {
         notification: msg,
       });
     });
+
+    this.bridge.on(
+      "session_command",
+      (command: { sessionId: string; commandName: string; phase: "started" | "complete"; outcome?: string }) => {
+        this.broadcast({ type: "session_command", ...command });
+      }
+    );
   }
 
   /** Forgets a message the desktop app refused and tells phones to take it off the pending list. */
@@ -1260,48 +1315,137 @@ export class RemoteAgentServer {
   }
 
   /**
-   * What the session will run next: a held choice, one waiting to compact the conversation, a change the
-   * app is holding, or what it runs now.
+   * What the session will run next: a held choice, one waiting to compact the conversation, one the app is
+   * still working on, a change the app is holding, or what it runs now.
    */
   private currentModelChoice(sessionId: string): ModelSelection | AppliedModelSelection | null {
     return (
       this.activeModelIntent(sessionId) ??
       this.compactingModelChoice(sessionId)?.selection ??
+      this.modelChangeInFlight(sessionId)?.selection ??
       this.bridge.getQueuedSelection(sessionId) ??
       this.appliedModelSelection(sessionId)
     );
+  }
+
+  /** A change the desktop app is still working on (e.g. compacting the conversation for it), if any. */
+  private modelChangeInFlight(sessionId: string) {
+    const change = this.modelChangesInFlight.get(sessionId);
+    if (change?.expiresAt && Date.now() > change.expiresAt) this.modelChangesInFlight.delete(sessionId);
+    return this.modelChangesInFlight.get(sessionId);
+  }
+
+  private beginModelChange(sessionId: string, selection: ModelSelection & { model: string }, compacting = false) {
+    const change: { selection: ModelSelection & { model: string }; compacting: boolean; expiresAt?: number } = {
+      selection,
+      compacting,
+    };
+    this.modelChangesInFlight.set(sessionId, change);
+    return change;
+  }
+
+  /**
+   * Ends a change once the app has answered. An answer that timed out leaves the app possibly still at
+   * work, so it keeps counting until the session reports a model change. A choice held meanwhile runs next.
+   */
+  private endModelChange(sessionId: string, change: { expiresAt?: number }, timedOut: boolean): void {
+    if (this.modelChangesInFlight.get(sessionId) !== change) return;
+    if (timedOut) {
+      change.expiresAt = Date.now() + UNANSWERED_MODEL_CHANGE_MS;
+      return;
+    }
+    this.modelChangesInFlight.delete(sessionId);
+    if (this.modelIntents.has(sessionId)) setImmediate(() => this.runModelIntent(sessionId));
   }
 
   /**
    * Sends a change waiting for compaction just before the session's next message, as the desktop picker
    * does: the app compacts the conversation, changes the model, then runs the message. Sent at once, so it
    * reaches the app ahead of the message; its answer can take minutes and is reported when it comes.
+   * Returns whether it was sent.
    */
-  private startCompactingModelChange(sessionId: string): void {
+  private startCompactingModelChange(sessionId: string): boolean {
     const choice = this.compactingModelChoice(sessionId);
-    if (!choice) return;
+    if (!choice || this.modelChangeInFlight(sessionId)) return false;
     this.compactingModelChoices.delete(sessionId);
     const { selection, catalog } = choice;
     logEvent("info", "compacting conversation for model change", { sessionId, model: selection.model });
+    const change = this.beginModelChange(sessionId, selection, true);
+    let timedOut = false;
+    let notice: { message: string; applied: boolean } | null = null;
     this.bridge
       .setSessionModel(sessionId, selection, {
         providerId: catalogProviderId(catalog, selection.model),
         compactConversation: true,
         timeoutMs: COMPACTING_SWITCH_TIMEOUT_MS,
       })
-      .then((outcome) =>
-        logEvent("info", "model changed after compaction", { sessionId, model: outcome.model, queued: outcome.queued })
-      )
+      .then((outcome) => {
+        logEvent("info", "model changed after compaction", { sessionId, model: outcome.model, queued: outcome.queued });
+        const name = catalog.models.find((m) => m.id === selection.model)?.name || selection.model;
+        notice = outcome.queued
+          ? { message: `The conversation was compacted. ${name} takes over when the current turn ends.`, applied: false }
+          : { message: `The conversation was compacted, and ${name} now runs this session.`, applied: true };
+      })
       .catch((err) => {
-        const message = err instanceof Error ? err.message : String(err);
-        if (/^Timed out waiting for Desktop response/i.test(message)) {
+        if (isDesktopTimeout(err)) {
+          timedOut = true;
           logEvent("warn", "compacting model change unconfirmed", { sessionId, model: selection.model });
           return;
         }
         const [, body] = describeModelSwitchError(sessionId, selection.model, err);
         this.broadcast({ type: "model_switch_failed", sessionId, error: nameModelsIn(body.error, catalog) });
       })
+      .finally(() => {
+        this.endModelChange(sessionId, change, timedOut);
+        if (notice) this.broadcast({ type: "model_switch_notice", sessionId, ...notice });
+        this.afterModelChange();
+      });
+    return true;
+  }
+
+  /**
+   * After the conversation was compacted (e.g. with /compact), tries a change that was waiting for that
+   * again: it applies now if the conversation fits, and keeps waiting if it still doesn't.
+   */
+  private retryCompactingModelChoice(sessionId: string): void {
+    const choice = this.compactingModelChoice(sessionId);
+    if (!choice) return;
+    this.compactingModelChoices.delete(sessionId);
+    const { selection } = choice;
+    let catalog = choice.catalog;
+    void (async () => {
+      catalog = await this.getSessionModelCatalog(sessionId, true).catch(() => choice.catalog);
+      return this.applyModelSelection(sessionId, selection, catalog);
+    })()
+      .then((outcome) => {
+        const name = catalog.models.find((m) => m.id === selection.model)?.name || selection.model;
+        logEvent("info", "model change retried after compaction", {
+          sessionId, model: selection.model, queued: outcome.queued, stillTooLarge: Boolean(outcome.compactsConversation),
+        });
+        const message = outcome.compactsConversation
+          ? `The conversation is still too large for ${name}. ${outcome.notes.join(" ")}`
+          : outcome.queued
+            ? `The conversation was compacted. ${name} takes over when the current turn ends.`
+            : `The conversation was compacted, and ${name} now runs this session.`;
+        this.broadcast({ type: "model_switch_notice", sessionId, message, applied: !outcome.queued });
+      })
+      .catch((err) => {
+        const [, body] = describeModelSwitchError(sessionId, selection.model, err);
+        this.broadcast({ type: "model_switch_failed", sessionId, error: nameModelsIn(body.error, catalog) });
+      })
       .finally(() => this.afterModelChange());
+  }
+
+  /** The session's slash commands the phone offers, cached briefly since the menu asks often. */
+  private async getSessionCommands(sessionId: string, refresh = false): Promise<SessionCommandInfo[]> {
+    const cached = this.sessionCommands.get(sessionId);
+    if (!refresh && cached && cached.expiresAt > Date.now()) return cached.commands;
+    const commands = (await this.bridge.listSessionCommands(sessionId)).filter(
+      (command) => command.kind === "skill" || PHONE_SESSION_COMMANDS.has(command.name)
+    );
+    this.sessionCommands.set(sessionId, { commands, expiresAt: Date.now() + SESSION_COMMANDS_TTL_MS });
+    if (this.sessionCommands.size > 200) this.sessionCommands.delete(this.sessionCommands.keys().next().value!);
+    return commands;
   }
 
   /**
@@ -1359,7 +1503,12 @@ export class RemoteAgentServer {
       this.watchModelIntents();
       return { selection: sel, queued: true, notes: [] as string[] };
     };
-    if (this.activeModelIntent(sessionId) || this.bridge.getQueuedSelection(sessionId) || this.isSessionBusy(sessionId)) {
+    if (
+      this.activeModelIntent(sessionId) ||
+      this.modelChangeInFlight(sessionId) ||
+      this.bridge.getQueuedSelection(sessionId) ||
+      this.isSessionBusy(sessionId)
+    ) {
       return hold();
     }
     const applied = this.appliedModelSelection(sessionId);
@@ -1417,6 +1566,8 @@ export class RemoteAgentServer {
       });
     };
     let result: Awaited<ReturnType<DesktopAppBridge["setSessionModel"]>>;
+    const change = this.beginModelChange(sessionId, sel);
+    let timedOut = false;
     try {
       if (firstStep) {
         const first = await send(firstStep);
@@ -1424,6 +1575,7 @@ export class RemoteAgentServer {
       }
       result = await send(sel);
     } catch (err) {
+      timedOut = isDesktopTimeout(err);
       if (err instanceof ModelChangeNeedsCompaction) {
         // As in the desktop picker: the change waits for the next message, which compacts first.
         const { step } = sending;
@@ -1436,11 +1588,13 @@ export class RemoteAgentServer {
         logEvent("info", "model change waits for compaction", { sessionId, model: step.model, reason: err.message });
         const name = catalog.models.find((m) => m.id === step.model)?.name || step.model;
         const why = nameModelsIn(err.message, catalog).replace(/\s*Use \/compact\b[\s\S]*$/i, "").trim();
-        notes.push(...(why ? [why] : []), `Your next message compacts the conversation first, then ${name} takes over.`);
+        notes.push(...(why ? [why] : []), `Send /compact (or your next message compacts it first), then ${name} takes over.`);
         return { selection: step, queued: true, notes, compactsConversation: true };
       }
       if (err instanceof Error && !(err instanceof ModelChangeRefused)) err.message = nameModelsIn(err.message, catalog);
       throw err;
+    } finally {
+      this.endModelChange(sessionId, change, timedOut);
     }
     if (result.notice) notes.push(result.notice);
     return {
@@ -1459,7 +1613,7 @@ export class RemoteAgentServer {
   private runModelIntent(sessionId: string): void {
     const intent = this.activeModelIntent(sessionId);
     if (!intent || !this.bridge.isConnected()) return;
-    if (this.bridge.getQueuedSelection(sessionId) || this.isSessionBusy(sessionId)) return;
+    if (this.modelChangeInFlight(sessionId) || this.bridge.getQueuedSelection(sessionId) || this.isSessionBusy(sessionId)) return;
     this.modelIntents.delete(sessionId);
     void (async () => {
       const catalog = intent.model === "auto"
@@ -2196,11 +2350,14 @@ export class RemoteAgentServer {
           } else if (liveTier) {
             summary.autoTier = liveTier;
           }
-          // The newest choice still waiting for the session's turn to end (or its next message) is what it runs next.
+          // The newest choice still waiting for the session's turn to end (or its next message) is what it runs
+          // next, as is one the app is compacting the conversation for.
           const compacting = this.compactingModelChoice(sessionId);
+          const inFlight = this.modelChangeInFlight(sessionId);
           const pendingModel =
             this.activeModelIntent(sessionId) ??
             (compacting ? { ...compacting.selection, compactsConversation: true } : undefined) ??
+            (inFlight?.compacting ? { ...inFlight.selection, compacting: true } : undefined) ??
             this.bridge.getQueuedSelection(sessionId);
           if (pendingModel) summary.pendingModel = pendingModel;
           if (details.sessionCwd && !summary.cwd) {
@@ -2306,6 +2463,7 @@ export class RemoteAgentServer {
             attachments?: Array<{ name: string; url: string }>;
             createdAt: string;
             unconfirmed?: boolean;
+            waitsForCompaction?: boolean;
           } = {
             id: `steer-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             prompt,
@@ -2341,7 +2499,12 @@ export class RemoteAgentServer {
               this.sendJson(res, 502, { error: `The desktop app didn't take the message: ${error}` });
               return;
             }
-            if (!result.confirmed) {
+            if (!result.confirmed && this.modelChangeInFlight(sessionId)?.compacting) {
+              // The app holds messages while it compacts the conversation, and runs them once the model changes.
+              logEvent("info", "message held until the conversation is compacted", { sessionId });
+              steeringItem.waitsForCompaction = true;
+              this.broadcast({ type: "steering_held", sessionId, steeringItemId: steeringItem.id });
+            } else if (!result.confirmed) {
               logEvent("warn", "message delivery unconfirmed", { sessionId });
               steeringItem.unconfirmed = true;
               this.broadcast({ type: "steering_unconfirmed", sessionId, steeringItemId: steeringItem.id });
@@ -2350,6 +2513,7 @@ export class RemoteAgentServer {
               ok: true,
               method: result.method,
               confirmed: result.confirmed,
+              compacting: steeringItem.waitsForCompaction,
               messageId: result.messageId,
               attachmentPaths,
               steeringItem,
@@ -2551,6 +2715,58 @@ export class RemoteAgentServer {
         if (subRoute === "models" && method === "GET") {
           const catalog = await this.getSessionModelCatalog(sessionId, parsedUrl.searchParams.get("refresh") === "1");
           this.sendJson(res, 200, this.withPicker(catalog, this.currentModelChoice(sessionId)));
+          return;
+        }
+
+        if (subRoute === "commands" && (method === "GET" || method === "POST")) {
+          if (!this.bridge.isConnected()) {
+            this.sendJson(res, 503, { error: "Reconnect the desktop app to use slash commands." });
+            return;
+          }
+          if (method === "GET") {
+            try {
+              const commands = await this.getSessionCommands(sessionId, parsedUrl.searchParams.get("refresh") === "1");
+              this.sendJson(res, 200, { commands });
+            } catch (err) {
+              this.sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+            }
+            return;
+          }
+          const body = await this.readJsonBody<{ name?: unknown; args?: unknown }>(req, 64 * 1024);
+          const name = typeof body?.name === "string" ? body.name.trim().replace(/^\//, "") : "";
+          if (!name || /\s/.test(name) || (body.args !== undefined && typeof body.args !== "string")) {
+            this.sendJson(res, 400, { error: "Send the command's name and, optionally, its args as text." });
+            return;
+          }
+          let command: SessionCommandInfo | undefined;
+          try {
+            command = (await this.getSessionCommands(sessionId)).find((c) => c.name === name) ??
+              (await this.getSessionCommands(sessionId, true)).find((c) => c.name === name);
+          } catch (err) {
+            this.sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+            return;
+          }
+          if (!command) {
+            this.sendJson(res, 404, { error: `/${name} isn't a command this session offers here.` });
+            return;
+          }
+          const args = typeof body.args === "string" ? body.args : "";
+          try {
+            // Like the desktop composer: mid-turn, a command waits for the turn to end.
+            const result = await this.bridge.executeSessionCommand(sessionId, {
+              name,
+              args,
+              skill: command.kind === "skill",
+              deliveryMode: this.isSessionBusy(sessionId) ? "enqueue" : "immediate",
+            });
+            logEvent("info", "session command run", { sessionId, command: name, outcome: result.outcome });
+            this.scheduleSessionFileUpdate(sessionId, "events.jsonl", 300);
+            this.sendJson(res, 200, { ok: true, command: name, outcome: result.outcome, output: stripAnsi(result.output) });
+          } catch (err) {
+            const message = stripAnsi(err instanceof Error ? err.message : String(err));
+            logEvent("warn", "session command failed", { sessionId, command: name, error: message });
+            this.sendJson(res, 502, { error: message });
+          }
           return;
         }
 
@@ -2782,14 +2998,18 @@ export class RemoteAgentServer {
           // an applied model only shows Auto, so choosing Auto there is still sent.
           const sel = resolved.selection;
           const compacting = this.activeModelIntent(sessionId) ? undefined : this.compactingModelChoice(sessionId);
+          const inFlight = this.modelChangeInFlight(sessionId);
           if (!("unset" in current && current.unset) && sameModelSelection(current, sel)) {
             this.sendJson(res, 200, {
               ok: true,
               ...sel,
               adjustments: resolved.adjustments,
               unchanged: true,
-              queued: Boolean(this.activeModelIntent(sessionId) || compacting || this.bridge.getQueuedSelection(sessionId)),
+              queued: Boolean(
+                this.activeModelIntent(sessionId) || compacting || inFlight || this.bridge.getQueuedSelection(sessionId)
+              ),
               compactsConversation: compacting ? true : undefined,
+              compacting: !this.activeModelIntent(sessionId) && inFlight?.compacting ? true : undefined,
               mode: body.mode,
             });
             return;

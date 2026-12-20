@@ -263,6 +263,25 @@ it("preserves multiple published results and the original assistant text in the 
   assert.deepEqual(store.getSessionConversationAndArtifacts(id).turns.map((t) => t.content), ["Original text", "one", "two"]);
 });
 
+it("marks where the conversation was compacted in the transcript", () => {
+  const id = "compacted-session";
+  writeEvents(id, [
+    { type: "user.message", data: { content: "Before" } },
+    { type: "session.compaction_complete", data: { success: false, error: "Model refused" } },
+    { type: "session.compaction_complete", data: {
+      success: true, outcome: "applied", preCompactionTokens: 619_840, postCompactionTokens: 80_210, summaryContent: "Summary",
+    }, timestamp: "2026-11-27T10:05:00.000Z" },
+    { type: "user.message", data: { content: "After" } },
+  ]);
+  const { turns } = store.getSessionConversationAndArtifacts(id);
+  assert.deepEqual(turns.map((t) => [t.role, t.content]), [
+    ["user", "Before"],
+    ["system", "Conversation compacted · 620K → 80K tokens"],
+    ["user", "After"],
+  ]);
+  assert.equal(turns[1].timestamp, "2026-11-27T10:05:00.000Z");
+});
+
 it("spaces detail rebuilds while a session keeps writing files and re-resolves only changed files", () => {
   const id = "busy-library";
   const directory = path.join(fakeHome, ".copilot", "session-state", id, "files");

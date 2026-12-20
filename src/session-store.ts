@@ -2041,6 +2041,18 @@ export class SessionStateStore {
           } else if (type === "session.canvas.recorded") {
             const item = canvasContent(data, contentContext());
             if (item) canvases.set(item.instanceId, item);
+          } else if (type === "session.compaction_complete" && !evAgentId && data.success === true) {
+            const tokens = (n: unknown) => (typeof n === "number" && n > 0 ? `${Math.round(n / 1000)}K` : "");
+            const before = tokens(data.preCompactionTokens);
+            const after = tokens(data.postCompactionTokens);
+            turns.push({
+              id: String(ev.id || data.compactionAttemptId || crypto.randomUUID()),
+              role: "system",
+              content: `Conversation compacted${before && after ? ` · ${before} → ${after} tokens` : ""}`,
+              timestamp,
+              toolCalls: [],
+              artifacts: [],
+            });
           } else if (type === "assistant.turn_start") {
             const pCallId =
               (typeof data.parentToolCallId === "string" && data.parentToolCallId) ||

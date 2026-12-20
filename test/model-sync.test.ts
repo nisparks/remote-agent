@@ -315,9 +315,11 @@ it("compacts a conversation too large for the chosen model with the next message
     const { type: _type, ...fields } = payload;
     return { ...fields, type: "session_model_result" };
   });
+  // While the app compacts, it holds the session's messages until the model has changed.
+  let held = false;
   t.mock.method(DesktopAppBridge.prototype, "sendMessage", async () => {
     order.push("send_message");
-    return { ok: true, method: "desktop-ws" as const, confirmed: true };
+    return { ok: true, method: "desktop-ws" as const, confirmed: !held };
   });
   const row = { model: "copilot-big", reasoningEffort: "max", contextTier: "default" };
   t.mock.method(SessionStateStore.prototype, "getSessionModelConfig", () => row);
@@ -329,16 +331,22 @@ it("compacts a conversation too large for the chosen model with the next message
   });
   const { port } = await server.start();
   t.after(() => server.stop());
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=compaction-fixture`);
+  t.after(() => ws.terminate());
+  await once(ws, "open");
   const base = `http://127.0.0.1:${port}`;
   const headers = { Authorization: "Bearer compaction-fixture", "Content-Type": "application/json" };
   const change = async (model: string) => {
     const response = await fetch(`${base}/api/sessions/s/config`, { method: "POST", headers, body: JSON.stringify({ model }) });
     assert.equal(response.status, 200, await response.clone().text());
-    return response.json() as Promise<{ model: string; queued: boolean; compactsConversation?: boolean; adjustments: string[] }>;
+    return response.json() as Promise<{
+      model: string; queued: boolean; unchanged?: boolean; compacting?: boolean; compactsConversation?: boolean; adjustments: string[];
+    }>;
   };
   const message = async () => {
     const response = await fetch(`${base}/api/sessions/s/message`, { method: "POST", headers, body: JSON.stringify({ prompt: "go on" }) });
     assert.equal(response.status, 200, await response.clone().text());
+    return response.json() as Promise<{ compacting?: boolean; steeringItem: { waitsForCompaction?: boolean; unconfirmed?: boolean } }>;
   };
 
   const waiting = await change("local-llm/nano-q4");
@@ -347,7 +355,7 @@ it("compacts a conversation too large for the chosen model with the next message
   assert.equal(waiting.compactsConversation, true, "the app's offer to compact isn't reported as a failure");
   assert.deepEqual(waiting.adjustments, [
     "This conversation has 620K tokens. Nano Q4 can use 229K tokens.",
-    "Your next message compacts the conversation first, then Nano Q4 takes over.",
+    "Send /compact (or your next message compacts it first), then Nano Q4 takes over.",
   ]);
   const again = await change("local-llm/nano-q4");
   assert.equal(again.compactsConversation, true, "choosing it again keeps it waiting");
@@ -357,17 +365,42 @@ it("compacts a conversation too large for the chosen model with the next message
   const push = (msg: Record<string, unknown>) => Reflect.get(bridge, "handleServerMessage").call(bridge, msg);
   push({ type: "session_model_result", session_id: "s", model: "copilot-big", reasoning_effort: "max" });
 
-  await message();
+  held = true;
+  const sent = await message();
   assert.deepEqual(order, ["set_session_model", "set_session_model", "send_message"], "the change goes ahead of the message");
   assert.deepEqual(wire[1].payload, {
     type: "set_session_model", session_id: "s", model: "nano-q4", provider_id: "local-llm",
     context_tier: "default", compact_conversation: true,
   });
   assert.ok(wire[1].timeoutMs >= 5 * 60_000, "compacting a large conversation can take minutes");
-  compacted.resolve({ type: "session_model_result", session_id: "s", model: "nano-q4", provider_id: "local-llm" });
+  assert.equal(sent.compacting, true, "a message the app holds while it compacts isn't reported as lost");
+  assert.equal(sent.steeringItem.waitsForCompaction, true);
+  assert.equal(sent.steeringItem.unconfirmed, undefined);
 
+  // Choosing the model again meanwhile sends nothing: the app would run that change after the compaction,
+  // reload the session, and drop the message it had just released. Another model waits for the answer.
+  const repeated = await change("local-llm/nano-q4");
+  assert.equal(repeated.unchanged, true);
+  assert.equal(repeated.queued, true);
+  assert.equal(repeated.compacting, true);
+  const next = await change("copilot-other");
+  assert.equal(next.queued, true);
+  assert.equal(wire.length, 2);
+
+  const notice = notification(ws, "model_switch_notice");
+  compacted.resolve({ type: "session_model_result", session_id: "s", model: "nano-q4", provider_id: "local-llm" });
+  assert.deepEqual(await notice, {
+    type: "model_switch_notice", sessionId: "s", applied: true,
+    message: "The conversation was compacted, and Nano Q4 now runs this session.",
+  });
+  for (let i = 0; i < 100 && wire.length < 3; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(wire[2]?.payload.model, "copilot-other", "the choice made meanwhile follows the app's answer");
+  assert.equal(wire[2].payload.compact_conversation, undefined);
+
+  held = false;
+  order.length = 0;
   await message();
-  assert.equal(wire.length, 2, "only the message that starts the compaction carries the change");
+  assert.deepEqual(order, ["send_message"], "only the message that starts the compaction carries the change");
 
   // Another choice replaces one waiting to compact.
   await change("local-llm/nano-q4");
@@ -376,6 +409,255 @@ it("compacts a conversation too large for the chosen model with the next message
   order.length = 0;
   await message();
   assert.deepEqual(order, ["send_message"]);
+});
+
+it("sends no other model change while one the app didn't answer in time may still be compacting", async (t) => {
+  const catalog = {
+    models: [
+      { id: "copilot-big", name: "Big" },
+      { id: "copilot-other", name: "Other" },
+      { id: "local-llm/nano-q4", name: "Nano Q4", providerId: "local-llm" },
+    ],
+  };
+  let bridge!: DesktopAppBridge;
+  const wire: Array<Record<string, unknown>> = [];
+  t.mock.method(DesktopAppBridge.prototype, "start", function(this: DesktopAppBridge) { bridge = this; });
+  t.mock.method(DesktopAppBridge.prototype, "isConnected", () => true);
+  t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => false);
+  t.mock.method(DesktopAppBridge.prototype, "listModels", async () => catalog);
+  t.mock.method(DesktopAppBridge.prototype, "listSessionModels", async () => ({ ...catalog, session_id: "s" }));
+  t.mock.method(DesktopAppBridge.prototype, "request", async (payload: Record<string, unknown>) => {
+    wire.push(payload);
+    if (payload.compact_conversation) throw new Error("Timed out waiting for Desktop response to set_session_model");
+    if (payload.model === "nano-q4") {
+      return {
+        type: "session_model_change_rejected", session_id: "s", request_id: payload.request_id, compaction: true,
+        warning: "This conversation has 620K tokens. local-llm/nano-q4 can use 229K tokens. Use /compact to make the conversation smaller, then change the model again.",
+      };
+    }
+    const { type: _type, ...fields } = payload;
+    return { ...fields, type: "session_model_result" };
+  });
+  t.mock.method(DesktopAppBridge.prototype, "sendMessage", async () => ({ ok: true, method: "desktop-ws" as const, confirmed: false }));
+  const row = { model: "copilot-big", contextTier: "default" };
+  t.mock.method(SessionStateStore.prototype, "getSessionModelConfig", () => row);
+  t.mock.method(SessionStateStore.prototype, "getRecordedModelState", () => row);
+  t.mock.method(SessionStateStore.prototype, "listSessions", () => [{ id: "s" }]);
+  const server = new RemoteAgentServer({
+    port: 0, host: "127.0.0.1", customToken: "unanswered-fixture",
+    allowLocalhostBypass: false, enableWanAutoStart: false,
+  });
+  const { port } = await server.start();
+  t.after(() => server.stop());
+  const base = `http://127.0.0.1:${port}/api/sessions/s`;
+  const headers = { Authorization: "Bearer unanswered-fixture", "Content-Type": "application/json" };
+  const post = async (route: string, body: Record<string, unknown>) => {
+    const response = await fetch(`${base}/${route}`, { method: "POST", headers, body: JSON.stringify(body) });
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json() as Promise<Record<string, unknown>>;
+  };
+
+  await post("config", { model: "local-llm/nano-q4" });
+  const sent = await post("message", { prompt: "go on" });
+  assert.equal(wire.length, 2);
+  assert.equal(sent.compacting, true, "the app may still be compacting after its answer timed out");
+  assert.equal((await post("config", { model: "local-llm/nano-q4" })).unchanged, true);
+  assert.equal((await post("config", { model: "copilot-other" })).queued, true);
+  assert.equal(wire.length, 2);
+
+  // The session reporting a model change shows the app has answered; the choice made meanwhile follows.
+  Reflect.get(bridge, "handleServerMessage").call(bridge, {
+    type: "session_event", session_id: "s",
+    event: { type: "session.model_change", data: { source: "sdk", newModel: "local-llm/nano-q4" } },
+  });
+  for (let i = 0; i < 100 && wire.length < 3; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(wire[2]?.model, "copilot-other");
+});
+
+it("runs the session's slash commands the way the desktop composer does", async (t) => {
+  let bridge!: DesktopAppBridge;
+  let busy = false;
+  const sent: Array<Record<string, unknown>> = [];
+  t.mock.method(DesktopAppBridge.prototype, "start", function(this: DesktopAppBridge) { bridge = this; });
+  t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => busy);
+  t.mock.method(DesktopAppBridge.prototype, "listModels", async () => ({ models: [] }));
+  t.mock.method(DesktopAppBridge.prototype, "listSessionModels", async () => ({ models: [], session_id: "s" }));
+  t.mock.method(SessionStateStore.prototype, "listSessions", () => [{ id: "s" }]);
+  const server = new RemoteAgentServer({
+    port: 0, host: "127.0.0.1", customToken: "commands-fixture",
+    allowLocalhostBypass: false, enableWanAutoStart: false,
+  });
+  const { port } = await server.start();
+  t.after(() => server.stop());
+
+  // The desktop app's socket, answering as the app answered these commands live.
+  const reply = (msg: Record<string, unknown>) =>
+    setImmediate(() => Reflect.get(bridge, "handleServerMessage").call(bridge, msg));
+  const commandEvent = (requestId: unknown, content: string) => ({
+    type: "session_event", session_id: "s",
+    event: { type: "assistant.message", ephemeral: true, data: { content, commandRequestId: requestId, syntheticCommandResponse: true } },
+  });
+  Reflect.set(bridge, "ws", {
+    send(data: string) {
+      const msg = JSON.parse(data) as Record<string, unknown>;
+      sent.push(msg);
+      const id = msg.request_id;
+      const done = (outcome: string) =>
+        reply({ type: "session_command_complete", session_id: "s", request_id: id, command_name: msg.command_name, outcome });
+      if (msg.type === "list_session_commands") {
+        reply({ type: "session_extensibility_result", session_id: "other", method: "session.commands.list", result: { commands: [] } });
+        reply({
+          type: "session_extensibility_result", session_id: msg.session_id, method: "session.commands.list",
+          result: { commands: [
+            { name: "compact", kind: "builtin", description: "Summarize the conversation", input: { hint: "focus" }, allowDuringAgentExecution: true },
+            { name: "model", kind: "builtin", description: "Change the model" },
+            { name: "context", kind: "builtin", description: "Show context usage" },
+            { name: "usage", kind: "builtin", description: "Show usage" },
+            { name: "pdf-tools", kind: "skill", description: "Work with PDFs" },
+            { name: "bad name", kind: "skill" },
+          ] },
+        });
+      } else if (msg.type === "execute_session_command" && msg.command_name === "context") {
+        reply(commandEvent(id, "\u001b[1mContext\u001b[0m 12% used"));
+        done("completed");
+      } else if (msg.type === "execute_session_command" && msg.command_name === "usage") {
+        reply(commandEvent(id, "Unknown slash command: /usage"));
+        reply({ type: "error", request_id: id, message: "Failed to invoke /usage: \u001b[31mnot available\u001b[0m" });
+        done("failed");
+      } else if (msg.type === "execute_session_command" && msg.command_name === "pdf-tools") {
+        reply({ type: "session_message_sent", session_id: "s", request_id: id });
+        done("continued_as_turn");
+      } else if (msg.type === "execute_session_command") {
+        done("queued");
+      } else if (id) {
+        reply({ type: "error", request_id: id, message: "Not part of this fixture" });
+      }
+    },
+    close() {},
+  });
+  Reflect.set(bridge, "connected", true);
+
+  const base = `http://127.0.0.1:${port}/api/sessions/s/commands`;
+  const headers = { Authorization: "Bearer commands-fixture", "Content-Type": "application/json" };
+  const run = (body: Record<string, unknown>) => fetch(base, { method: "POST", headers, body: JSON.stringify(body) });
+  const runs = () => sent.filter((m) => m.type === "execute_session_command");
+
+  const listed = await fetch(base, { headers });
+  assert.equal(listed.status, 200);
+  const { commands } = await listed.json() as { commands: Array<{ name: string; hint?: string }> };
+  assert.deepEqual(commands.map((c) => c.name), ["compact", "context", "usage", "pdf-tools"],
+    "the phone offers the composer's runtime commands, reports and skills, not the app's own settings");
+  assert.equal(commands[0].hint, "focus");
+
+  const context = await run({ name: "/context" });
+  assert.equal(context.status, 200);
+  assert.deepEqual(await context.json(), { ok: true, command: "context", outcome: "completed", output: "Context 12% used" });
+  assert.deepEqual(runs()[0], {
+    type: "execute_session_command", session_id: "s", request_id: runs()[0].request_id,
+    command_name: "context", args: "", delivery_mode: "immediate",
+  });
+
+  busy = true;
+  const compact = await run({ name: "compact", args: " keep the plan " });
+  assert.deepEqual(await compact.json(), { ok: true, command: "compact", outcome: "queued", output: "" });
+  assert.equal(runs()[1].args, "keep the plan");
+  assert.equal(runs()[1].delivery_mode, "enqueue", "mid-turn, a command waits for the turn to end");
+  busy = false;
+
+  const skill = await run({ name: "pdf-tools", args: "merge them" });
+  assert.deepEqual(await skill.json(), { ok: true, command: "pdf-tools", outcome: "continued_as_turn", output: "" });
+  assert.equal(runs()[2].requested_skill_name, "pdf-tools");
+  assert.equal(runs()[2].display_text, "/pdf-tools merge them");
+
+  const failed = await run({ name: "usage" });
+  assert.equal(failed.status, 502);
+  assert.deepEqual(await failed.json(), { error: "Failed to invoke /usage: not available" });
+
+  const refused = await run({ name: "model", args: "gpt" });
+  assert.equal(refused.status, 404);
+  assert.equal((await run({ name: "two words" })).status, 400);
+  assert.equal(runs().length, 4, "commands the phone doesn't offer never reach the session");
+});
+
+it("changes a model waiting for compaction once /compact has made the conversation fit", async (t) => {
+  const catalog = {
+    models: [
+      { id: "auto", name: "Auto" },
+      { id: "copilot-big", name: "Big" },
+      { id: "local-llm/nano-q4", name: "Nano Q4", providerId: "local-llm" },
+    ],
+  };
+  let bridge!: DesktopAppBridge;
+  let tokens = "620K";
+  const wire: Array<Record<string, unknown>> = [];
+  t.mock.method(DesktopAppBridge.prototype, "start", function(this: DesktopAppBridge) { bridge = this; });
+  t.mock.method(DesktopAppBridge.prototype, "isConnected", () => true);
+  t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => false);
+  t.mock.method(DesktopAppBridge.prototype, "listModels", async () => catalog);
+  t.mock.method(DesktopAppBridge.prototype, "listSessionModels", async () => ({ ...catalog, session_id: "s" }));
+  t.mock.method(DesktopAppBridge.prototype, "request", async (payload: Record<string, unknown>) => {
+    wire.push(payload);
+    if (tokens) {
+      return {
+        type: "session_model_change_rejected", session_id: "s", request_id: payload.request_id, compaction: true,
+        warning: `This conversation has ${tokens} tokens. local-llm/nano-q4 can use 229K tokens. Use /compact to make the conversation smaller, then change the model again.`,
+      };
+    }
+    const { type: _type, ...fields } = payload;
+    return { ...fields, type: "session_model_result" };
+  });
+  const row = { model: "copilot-big", contextTier: "default" };
+  t.mock.method(SessionStateStore.prototype, "getSessionModelConfig", () => row);
+  t.mock.method(SessionStateStore.prototype, "getRecordedModelState", () => row);
+  t.mock.method(SessionStateStore.prototype, "listSessions", () => [{ id: "s" }]);
+  const server = new RemoteAgentServer({
+    port: 0, host: "127.0.0.1", customToken: "compacted-fixture",
+    allowLocalhostBypass: false, enableWanAutoStart: false,
+  });
+  const { port } = await server.start();
+  t.after(() => server.stop());
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=compacted-fixture`);
+  t.after(() => ws.terminate());
+  await once(ws, "open");
+  const response = await fetch(`http://127.0.0.1:${port}/api/sessions/s/config`, {
+    method: "POST",
+    headers: { Authorization: "Bearer compacted-fixture", "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "local-llm/nano-q4" }),
+  });
+  assert.equal((await response.json() as { compactsConversation?: boolean }).compactsConversation, true);
+  const compacted = (success: boolean) => Reflect.get(bridge, "handleServerMessage").call(bridge, {
+    type: "session_event", session_id: "s",
+    event: { type: "session.compaction_complete", data: { success, preCompactionTokens: 620_000, postCompactionTokens: 300_000 } },
+  });
+
+  compacted(false);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(wire.length, 1, "a failed compaction changes nothing");
+
+  tokens = "300K";
+  let notice = notification(ws, "model_switch_notice");
+  compacted(true);
+  assert.deepEqual(await notice, {
+    type: "model_switch_notice", sessionId: "s", applied: false,
+    message: "The conversation is still too large for Nano Q4. This conversation has 300K tokens. Nano Q4 can use 229K tokens. Send /compact (or your next message compacts it first), then Nano Q4 takes over.",
+  });
+  assert.equal(wire.length, 2);
+  assert.equal(wire[1].compact_conversation, undefined, "the retry doesn't compact again by itself");
+
+  tokens = "";
+  notice = notification(ws, "model_switch_notice");
+  compacted(true);
+  assert.deepEqual(await notice, {
+    type: "model_switch_notice", sessionId: "s", applied: true,
+    message: "The conversation was compacted, and Nano Q4 now runs this session.",
+  });
+  assert.deepEqual(wire[2], {
+    type: "set_session_model", session_id: "s", model: "nano-q4", provider_id: "local-llm", context_tier: "default",
+  });
+
+  compacted(true);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(wire.length, 3, "once applied, later compactions change nothing");
 });
 
 it("synchronizes changed desktop offerings through HTTP and WebSocket without applying stale choices", async (t) => {

@@ -110,6 +110,13 @@ export class DesktopAppBridge extends EventEmitter {
   private busySessions = new Map<string, boolean>();
   /** The last model this bridge asked each session to switch to, to tell the app's echoes apart. */
   private lastSentModels = new Map<string, { model: string; wireModel: string; at: number }>();
+  /** Replies a slash command printed (ephemeral assistant messages), by the command's request id. */
+  private commandOutputs = new Map<string, string[]>();
+  /** Requests answered by a message that doesn't echo the request id. */
+  private messageWaiters = new Set<{
+    match: (msg: Record<string, unknown>) => boolean;
+    resolve: (msg: Record<string, unknown>) => void;
+  }>();
 
   start(): void {
     this.stopping = false;
@@ -320,6 +327,10 @@ export class DesktopAppBridge extends EventEmitter {
       : typeof msg.client_request_id === "string" ? msg.client_request_id : undefined;
     const isOwnReply = reqId !== undefined && this.pendingRequests.has(reqId);
 
+    for (const waiter of this.messageWaiters) {
+      if (waiter.match(msg)) waiter.resolve(msg);
+    }
+
     if (reqId && this.pendingRequests.has(reqId)) {
       const pending = this.pendingRequests.get(reqId)!;
       if (type === "error" || !pending.isFinal || pending.isFinal(msg)) {
@@ -353,6 +364,12 @@ export class DesktopAppBridge extends EventEmitter {
       const ev = (msg.event as Record<string, unknown>) || {};
       const evType = String(ev.type || "");
       const evData = (ev.data as Record<string, unknown>) || {};
+
+      // A command's printed reply (e.g. /context) is an ephemeral message tagged with its request id.
+      const commandOutput = typeof evData.commandRequestId === "string" ? this.commandOutputs.get(evData.commandRequestId) : undefined;
+      if (commandOutput && evType === "assistant.message" && typeof evData.content === "string" && evData.content) {
+        commandOutput.push(evData.content);
+      }
 
       if (sessionId) {
         if (!ev.agentId) {
@@ -435,6 +452,19 @@ export class DesktopAppBridge extends EventEmitter {
           this.emit("external_model_change", { sessionId: msg.session_id, model });
         }
       }
+    } else if (
+      (type === "session_command_started" || type === "session_command_complete") &&
+      !isOwnReply &&
+      typeof msg.session_id === "string" &&
+      typeof msg.command_name === "string"
+    ) {
+      // A command running in the session (e.g. a compaction the app queued, from here or the desktop).
+      this.emit("session_command", {
+        sessionId: msg.session_id,
+        commandName: msg.command_name,
+        phase: type === "session_command_started" ? "started" : "complete",
+        outcome: typeof msg.outcome === "string" ? msg.outcome : undefined,
+      });
     } else if (type === "session_mode_changed" || type === "session_mode_result" || type === "session_state_result") {
       const mode = type === "session_mode_changed" ? msg.new_mode : msg.mode;
       if (typeof msg.session_id === "string" && isSessionMode(mode)) {
@@ -1084,4 +1114,124 @@ export class DesktopAppBridge extends EventEmitter {
       },
     });
   }
+
+  /** Waits for a message `match` accepts, for replies that don't carry the request's id. */
+  private waitForMessage(
+    send: () => boolean,
+    match: (msg: Record<string, unknown>) => boolean,
+    timeoutMs: number,
+    what: string
+  ): Promise<Record<string, unknown>> {
+    if (!this.connected) return Promise.reject(new Error("Desktop GitHub Copilot app WebSocket is not connected"));
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        match,
+        resolve: (msg: Record<string, unknown>) => {
+          clearTimeout(timer);
+          this.messageWaiters.delete(waiter);
+          resolve(msg);
+        },
+      };
+      const timer = setTimeout(() => {
+        this.messageWaiters.delete(waiter);
+        reject(new Error(`Timed out waiting for Desktop response to ${what}`));
+      }, timeoutMs);
+      this.messageWaiters.add(waiter);
+      if (!send()) {
+        clearTimeout(timer);
+        this.messageWaiters.delete(waiter);
+        reject(new Error("Failed to send message over Desktop WebSocket"));
+      }
+    });
+  }
+
+  /** The slash commands the session's runtime offers (built-in commands and skills), as the app lists them. */
+  async listSessionCommands(sessionId: string, timeoutMs = 20_000): Promise<SessionCommandInfo[]> {
+    const method = "session.commands.list";
+    const reply = await this.waitForMessage(
+      () => this.sendRaw({ type: "list_session_commands", session_id: sessionId }),
+      (m) =>
+        (m.type === "session_extensibility_result" || m.type === "session_extensibility_error") &&
+        m.session_id === sessionId &&
+        m.method === method,
+      timeoutMs,
+      "list_session_commands"
+    );
+    if (reply.type === "session_extensibility_error") {
+      throw new Error(typeof reply.message === "string" && reply.message ? reply.message : "The desktop app couldn't list the session's commands.");
+    }
+    const result = isRecord(reply.result) ? reply.result : {};
+    return (Array.isArray(result.commands) ? result.commands : []).flatMap((raw) => {
+      if (!isRecord(raw) || typeof raw.name !== "string" || !raw.name || /\s|^\//.test(raw.name)) return [];
+      const input = isRecord(raw.input) ? raw.input : undefined;
+      const choices = Array.isArray(input?.choices)
+        ? input.choices.flatMap((c) =>
+            isRecord(c) && typeof c.name === "string"
+              ? [{ name: c.name, description: typeof c.description === "string" ? c.description : undefined }]
+              : []
+          )
+        : [];
+      return [{
+        name: raw.name,
+        kind: typeof raw.kind === "string" ? raw.kind : "builtin",
+        description: typeof raw.description === "string" ? raw.description : "",
+        hint: typeof input?.hint === "string" ? input.hint : undefined,
+        required: input?.required === true || undefined,
+        choices: choices.length ? choices : undefined,
+        allowDuringAgentExecution: raw.allowDuringAgentExecution === true,
+      }];
+    });
+  }
+
+  /**
+   * Runs a slash command in the session as the desktop composer does. The app answers at once: `completed`
+   * (with what the command printed, e.g. /context), `queued` (e.g. /compact, which then runs and reports
+   * through `session_command` events), or `continued_as_turn` (a skill, which runs as a turn). A command the
+   * runtime doesn't know or can't run rejects with its reason.
+   */
+  async executeSessionCommand(
+    sessionId: string,
+    command: { name: string; args?: string; skill?: boolean; deliveryMode?: DeliveryMode },
+    timeoutMs = 60_000
+  ): Promise<{ outcome: string; output: string }> {
+    const requestId = crypto.randomUUID();
+    const args = (command.args || "").trim();
+    const payload: Record<string, unknown> = {
+      type: "execute_session_command",
+      session_id: sessionId,
+      request_id: requestId,
+      command_name: command.name,
+      args,
+      delivery_mode: command.deliveryMode || "immediate",
+    };
+    if (command.skill) {
+      payload.requested_skill_name = command.name;
+      payload.display_text = args ? `/${command.name} ${args}` : `/${command.name}`;
+    }
+    this.commandOutputs.set(requestId, []);
+    try {
+      const reply = await this.request(payload, timeoutMs, (m) => m.type === "session_command_complete");
+      const outcome = typeof reply.outcome === "string" ? reply.outcome : "completed";
+      const output = (this.commandOutputs.get(requestId) ?? []).join("\n\n");
+      if (outcome === "failed" || outcome === "canceled") {
+        throw new Error(output || `/${command.name} ${outcome === "failed" ? "failed" : "was cancelled"}.`);
+      }
+      return { outcome, output };
+    } finally {
+      this.commandOutputs.delete(requestId);
+    }
+  }
+}
+
+/** A slash command a session offers, from the app's `session.commands.list`. */
+export interface SessionCommandInfo {
+  name: string;
+  /** `builtin` (the runtime's own commands), `skill`, or `client`. */
+  kind: string;
+  description: string;
+  /** What the argument is, e.g. "focus instructions". */
+  hint?: string;
+  required?: true;
+  choices?: Array<{ name: string; description?: string }>;
+  allowDuringAgentExecution: boolean;
 }

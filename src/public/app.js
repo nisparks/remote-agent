@@ -796,7 +796,19 @@ function handleLiveWsMessage(msg) {
     }
   } else if (msg.type === "model_switch_notice") {
     if (msg.sessionId === state.activeSessionId) {
-      showToast(msg.message, "warn", 10000);
+      showToast(msg.message, msg.applied ? "ok" : "warn", 10000);
+      if (msg.applied) void loadSessionModelCatalog(state.activeSessionId, true);
+      scheduleActiveSessionRefresh(300);
+    }
+  } else if (msg.type === "session_command") {
+    // A command running in the session; /compact is the one with visible progress.
+    if (msg.sessionId === state.activeSessionId && msg.commandName === "compact") {
+      if (msg.phase === "started") compactingSessions.add(modelControlKey());
+      else compactingSessions.delete(modelControlKey());
+      renderModelCatalogStatus();
+      if (msg.phase === "complete" && (msg.outcome === "failed" || msg.outcome === "canceled")) {
+        showToast(msg.outcome === "failed" ? "Compacting the conversation failed." : "Compaction was cancelled.", "warn", 8000);
+      }
       scheduleActiveSessionRefresh(300);
     }
   } else if (msg.type === "models_updated") {
@@ -838,13 +850,18 @@ function handleLiveWsMessage(msg) {
         renderTurns(true);
       }
     }
-  } else if (msg.type === "steering_failed" || msg.type === "steering_unconfirmed") {
+  } else if (msg.type === "steering_failed" || msg.type === "steering_unconfirmed" || msg.type === "steering_held") {
     if (msg.sessionId === state.activeSessionId) {
       if (msg.type === "steering_failed") {
         state.pendingSteering = state.pendingSteering.filter((x) => x.id !== msg.steeringItemId);
       } else {
         const item = state.pendingSteering.find((x) => x.id === msg.steeringItemId);
-        if (item) item.unconfirmed = true;
+        if (item && msg.type === "steering_held") item.waitsForCompaction = true;
+        else if (item) item.unconfirmed = true;
+        if (msg.type === "steering_held") {
+          compactingSessions.add(modelControlKey());
+          renderModelCatalogStatus();
+        }
       }
       renderTurns(false);
     }
@@ -867,6 +884,24 @@ function handleLiveWsMessage(msg) {
     const evType = event.type || "";
     if (evType.startsWith("session.canvas.") || evType.startsWith("session.widget.")) {
       scheduleActiveSessionRefresh(200);
+      return;
+    }
+    if (!event.agentId && (evType === "session.compaction_start" || evType === "session.compaction_complete")) {
+      if (evType === "session.compaction_start") compactingSessions.add(modelControlKey());
+      else compactingSessions.delete(modelControlKey());
+      renderModelCatalogStatus();
+      if (evType === "session.compaction_complete" && event.data?.success === false) {
+        const reason = typeof event.data.error === "string" ? event.data.error : "";
+        showToast(`Compacting the conversation failed${reason ? `: ${reason}` : "."}`, "warn", 8000);
+      }
+      scheduleActiveSessionRefresh(300);
+      return;
+    }
+    if (!event.agentId && evType === "session.idle" && compactingSessions.delete(modelControlKey())) {
+      renderModelCatalogStatus();
+    }
+    if (!event.agentId && evType === "session.model_change") {
+      scheduleActiveSessionRefresh(800);
       return;
     }
     if (event.agentId) {
@@ -895,9 +930,9 @@ function handleLiveWsMessage(msg) {
 
 // --- Back Gesture / History Overlay Management ---
 // The image action sheet comes first: it opens over the image viewer, so Back and Escape must close it first.
-const OVERLAY_MODALS = ["imageActionSheet", "newSessionModal", "permissionModeModal", "modelRatesModal", "imageModal", "stlModal", "docModal", "mediaModal", "qrModal"];
+const OVERLAY_MODALS = ["imageActionSheet", "newSessionModal", "permissionModeModal", "modelRatesModal", "commandOutputModal", "imageModal", "stlModal", "docModal", "mediaModal", "qrModal"];
 // Full-screen dialogs that keep focus and screen readers out of the app behind them.
-const INERT_MODALS = new Set(["newSessionModal", "permissionModeModal", "modelRatesModal"]);
+const INERT_MODALS = new Set(["newSessionModal", "permissionModeModal", "modelRatesModal", "commandOutputModal"]);
 
 function pushOverlayHistory(name) {
   state.overlayDepth += 1;
@@ -1539,7 +1574,7 @@ function detailSignature(d) {
     (d?.artifacts || []).map((a) => `${a.id}:${a.publishedAt || ""}:${a.recordedAt || ""}:${a.updatedAt || ""}`).join(","),
     subs,
     (d?.detachedShells || []).map((s) => `${s.state || ""}${(s.logPreview || "").length}`).join(","),
-    (d?.pendingSteering || []).map((p) => `${p.id}${p.unconfirmed ? 1 : 0}`).join(","),
+    (d?.pendingSteering || []).map((p) => `${p.id}${p.unconfirmed ? 1 : 0}${p.waitsForCompaction ? 1 : 0}`).join(","),
     (d?.todos || []).map((t) => t.status).join(""),
     (d?.reviews || []).length,
   ].join("#");
@@ -1659,6 +1694,138 @@ const rememberedModelSelections = new Map();
 const modelConfigRequests = new Set();
 const modelControlKey = () => JSON.stringify([state.activePeerId || "", state.activeSessionId]);
 const sessionModeRequests = new Map();
+
+// --- Slash commands: the session's runtime commands and skills, run the way the desktop composer runs them ---
+const sessionCommandLists = new Map();
+const SESSION_COMMANDS_REFRESH_MS = 60_000;
+// Sessions compacting their conversation right now, by session key.
+const compactingSessions = new Set();
+let slashMenuIndex = 0;
+
+/** The open session's commands; loads them when missing or stale. Resolves to [] when unavailable. */
+async function loadSessionCommands(sessionId = state.activeSessionId, force = false) {
+  if (!sessionId) return [];
+  const key = JSON.stringify([state.activePeerId || "", sessionId]);
+  const cached = sessionCommandLists.get(key);
+  if (cached?.request) return cached.request;
+  if (!force && cached?.commands && Date.now() - cached.loadedAt < SESSION_COMMANDS_REFRESH_MS) return cached.commands;
+  const request = apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/commands${force ? "?refresh=1" : ""}`, { timeoutMs: 30_000 })
+    .then((result) => {
+      const commands = Array.isArray(result.commands) ? result.commands : [];
+      sessionCommandLists.set(key, { commands, loadedAt: Date.now() });
+      return commands;
+    })
+    .catch((err) => {
+      sessionCommandLists.set(key, { commands: cached?.commands || null, loadedAt: cached?.loadedAt || 0, error: err.message });
+      return cached?.commands || [];
+    })
+    .finally(() => renderSlashMenu());
+  sessionCommandLists.set(key, { ...(cached || {}), request });
+  return request;
+}
+
+function cachedSessionCommands() {
+  return sessionCommandLists.get(modelControlKey()) || null;
+}
+
+/** "/name args" in the composer, or null for anything else (including paths like "/home/x is broken"). */
+function parseSlashCommand(text) {
+  const match = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+  return match ? { name: match[1], args: (match[2] || "").trim() } : null;
+}
+
+/** Offers the matching commands while the composer holds only "/" and part of a command's name. */
+function renderSlashMenu() {
+  const menu = document.getElementById("slashCommandMenu");
+  const input = document.getElementById("promptInput");
+  if (!menu || !input) return;
+  const match = /^\/(\S*)$/.exec(input.value);
+  if (!match || !state.activeSessionId || document.activeElement !== input) {
+    menu.hidden = true;
+    return;
+  }
+  const typed = match[1].toLowerCase();
+  const list = cachedSessionCommands();
+  if (!list?.commands && !list?.request) void loadSessionCommands();
+  const commands = (list?.commands || [])
+    .filter((c) => c.name.toLowerCase().includes(typed))
+    .sort((a, b) => Number(!a.name.toLowerCase().startsWith(typed)) - Number(!b.name.toLowerCase().startsWith(typed)) ||
+      Number(a.kind === "skill") - Number(b.kind === "skill") || a.name.localeCompare(b.name));
+  slashMenuIndex = Math.min(slashMenuIndex, Math.max(0, commands.length - 1));
+  if (commands.length === 0) {
+    const note = list?.request || (!list?.commands && !list?.error) ? "Loading commands…"
+      : list?.error ? `Commands unavailable: ${list.error}` : `No command matches /${typed}.`;
+    menu.innerHTML = `<div class="slash-menu-note">${escapeHtml(note)}</div>`;
+    menu.hidden = false;
+    return;
+  }
+  menu.innerHTML = commands.map((c, i) => {
+    const hint = c.hint ? `<span class="slash-item-hint">${escapeHtml(c.hint)}</span>` : "";
+    const desc = c.kind === "skill" ? `Skill · ${c.description || ""}` : c.description || "";
+    return `<button type="button" class="slash-item${i === slashMenuIndex ? " active" : ""}" role="option" aria-selected="${i === slashMenuIndex}" data-command="${escapeHtml(c.name)}">
+      <span class="slash-item-name">/${escapeHtml(c.name)}${hint}</span>
+      <span class="slash-item-desc">${escapeHtml(desc)}</span>
+    </button>`;
+  }).join("");
+  menu.hidden = false;
+}
+
+function chooseSlashCommand(name) {
+  const input = document.getElementById("promptInput");
+  if (!input) return;
+  input.value = `/${name} `;
+  slashMenuIndex = 0;
+  resizeComposer(input);
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+  renderSlashMenu();
+}
+
+/**
+ * Runs a slash command in the session through the desktop app. Its reply (e.g. /context) opens in a sheet;
+ * /compact reports its progress through the session's compaction events. Throws when it couldn't run.
+ */
+async function runSessionCommand(sessionId, name, args = "") {
+  const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/commands`, {
+    method: "POST",
+    body: { name, args },
+    timeoutMs: 75_000,
+  });
+  if (state.activeSessionId !== sessionId) return result;
+  const output = (result.output || "").trim();
+  if (output) {
+    openCommandOutput(`/${name}`, output);
+  } else if (result.outcome === "continued_as_turn") {
+    showToast(`/${name} started.`, "ok");
+  } else if (name === "compact") {
+    compactingSessions.add(modelControlKey());
+    renderModelCatalogStatus();
+    showToast(
+      state.activeSession?.isRunning ? "The conversation compacts when the current turn ends." : "Compacting the conversation…",
+      "info",
+      6000
+    );
+  } else if (result.outcome === "queued") {
+    showToast(`/${name} runs when the current turn ends.`, "ok");
+  } else {
+    showToast(`/${name} done.`, "ok");
+  }
+  scheduleActiveSessionRefresh(500);
+  return result;
+}
+
+function openCommandOutput(title, text) {
+  const modal = document.getElementById("commandOutputModal");
+  if (!modal) return;
+  document.getElementById("commandOutputTitle").textContent = title;
+  document.getElementById("commandOutputText").textContent = text;
+  if (!modal.classList.contains("open")) {
+    modal.classList.add("open");
+    pushOverlayHistory("commandOutputModal");
+  }
+  document.querySelector(".app-shell")?.setAttribute("inert", "");
+  document.getElementById("closeCommandOutputBtn")?.focus();
+}
 
 function applySessionModeConfirmation(sessionId, mode) {
   sessionModeRevision++;
@@ -2178,14 +2345,20 @@ function renderModelCatalogStatus() {
     (sessionModelCatalogLoading?.sessionId === state.activeSessionId && sessionModelCatalogLoading?.host === host);
   const stale = catalog?.stale || sessionError || (modelCatalogHost === host && modelCatalogError);
   const pending = state.activeSession?.pendingModel;
+  const compacting = compactingSessions.has(modelControlKey()) || Boolean(pending?.compacting);
   el.textContent = loading ? "Refreshing options..." : !catalog ? "Options unavailable" : stale ? "Cached options"
+    : compacting ? "Compacting conversation…"
     : pending?.compactsConversation ? "Next message compacts first" : pending ? "Applies after this turn" : "";
   el.title = sessionError || (modelCatalogHost === host && modelCatalogError) ||
     (stale ? "The desktop hasn't confirmed these options. They'll refresh on reconnect."
+      : compacting
+        ? "Desktop is compacting the conversation. This can take several minutes; the new model and any held messages follow."
       : pending?.compactsConversation
-        ? "The conversation is too large for this model. Your next message compacts it first, then the model changes."
+        ? "The conversation is too large for this model. Compact now, or your next message compacts it first; then the model changes."
       : pending ? "Steering joins the current turn; the new model and level take effect once the turn ends." : "");
   el.style.display = el.textContent ? "" : "none";
+  const compactNow = document.getElementById("compactNowBtn");
+  if (compactNow) compactNow.hidden = !pending?.compactsConversation || compacting;
   renderModelRates();
 }
 
@@ -3672,6 +3845,16 @@ function renderTurns(scrollBottom = false) {
       return;
     }
 
+    if (t.role === "system") {
+      flushStepRows();
+      outBlocks.push(`
+        <div class="turn-divider" role="note" title="${escapeHtml(formatFullMessageTimestamp(t.timestamp))}">
+          <span>${escapeHtml(t.content || "")}</span>
+        </div>
+      `);
+      return;
+    }
+
     const visibleTools = (t.toolCalls || []).filter(
       (tc) => !(tc.toolName === "task_complete" && t.content)
     );
@@ -3717,11 +3900,13 @@ function renderTurns(scrollBottom = false) {
 
   const pendingHtml = (state.pendingSteering || [])
     .map((item) => {
-      const modeLabel = item.unconfirmed
-        ? "Desktop hasn't confirmed this yet"
-        : item.deliveryMode === "enqueue"
-          ? "Queued for next turn"
-          : "Steering · admits at next step";
+      const modeLabel = item.waitsForCompaction
+        ? "Runs once the conversation is compacted"
+        : item.unconfirmed
+          ? "Desktop hasn't confirmed this yet"
+          : item.deliveryMode === "enqueue"
+            ? "Queued for next turn"
+            : "Steering · admits at next step";
       const attThumbs = Array.isArray(item.attachments) && item.attachments.length > 0
         ? `<div class="inline-artifacts">${item.attachments
             .map((a) => {
@@ -6581,7 +6766,17 @@ function setupEventListeners() {
         };
         const adjustments = Array.isArray(result.adjustments) ? result.adjustments : [];
         rememberModelSelection(selection);
-        if (result.queued && result.compactsConversation) {
+        if (result.queued && result.compacting) {
+          // The app is already compacting the conversation for this model; it takes over once that's done.
+          Object.assign(state.activeSession, before ? { ...before, mode: state.activeSession.mode } : {});
+          state.activeSession.pendingModel = { ...selection, compacting: true };
+          renderSessionHeader();
+          showToast(
+            `Desktop is still compacting the conversation for ${describeModelSelection(selection)}. It takes over once that's done.`,
+            "info",
+            8000
+          );
+        } else if (result.queued && result.compactsConversation) {
           // As in the desktop app: the conversation is too large for the model, so the next message
           // compacts it first and the model changes after that.
           Object.assign(state.activeSession, before ? { ...before, mode: state.activeSession.mode } : {});
@@ -6589,7 +6784,7 @@ function setupEventListeners() {
           renderSessionHeader();
           showToast(
             adjustments.length ? adjustments.join(" ")
-              : `Your next message compacts the conversation first, then ${describeModelSelection(selection)} takes over.`,
+              : `Send /compact (or your next message compacts it first), then ${describeModelSelection(selection)} takes over.`,
             "warn",
             10000
           );
@@ -6704,6 +6899,30 @@ function setupEventListeners() {
       showToast("Wait for the desktop to confirm the mode before sending.", "warn");
       return;
     }
+    document.getElementById("slashCommandMenu")?.setAttribute("hidden", "");
+
+    // "/name args" runs the session's command of that name, as in the desktop composer. Anything else
+    // starting with "/" (a path, or a command this session doesn't offer) is sent as a message.
+    const slash = state.stagedAttachments.length === 0 ? parseSlashCommand(rawPrompt) : null;
+    if (slash) {
+      const sessionId = state.activeSessionId;
+      const commands = await loadSessionCommands(sessionId);
+      if (commands.some((c) => c.name === slash.name)) {
+        input.value = "";
+        resizeComposer(input);
+        try {
+          await runSessionCommand(sessionId, slash.name, slash.args);
+        } catch (err) {
+          if (state.activeSessionId === sessionId && input && !input.value.trim()) {
+            input.value = rawPrompt;
+            resizeComposer(input);
+          }
+          showToast(`/${slash.name} didn't run: ${err.message}`, "error", 8000);
+        }
+        return;
+      }
+    }
+
     const prompt = rawPrompt || "Attached file";
 
     const deliveryMode = document.getElementById("deliveryModeSelect")?.value || "immediate";
@@ -6732,7 +6951,14 @@ function setupEventListeners() {
         body: { prompt, deliveryMode, attachments },
         timeoutMs: attachments.length > 0 ? 180_000 : 45_000,
       });
-      if (result && result.confirmed === false) {
+      if (result && result.compacting) {
+        const item = state.pendingSteering.find((x) => x.id === optimisticItem.id);
+        if (item) item.waitsForCompaction = true;
+        compactingSessions.add(JSON.stringify([state.activePeerId || "", sessionId]));
+        renderModelCatalogStatus();
+        renderTurns(false);
+        showToast("Compacting the conversation for the new model first. This can take several minutes; your message runs once it's done.", "info", 10000);
+      } else if (result && result.confirmed === false) {
         const item = state.pendingSteering.find((x) => x.id === optimisticItem.id);
         if (item) {
           item.unconfirmed = true;
@@ -6761,12 +6987,63 @@ function setupEventListeners() {
   document.getElementById("sendPromptBtn")?.addEventListener("click", sendPrompt);
   const promptInput = document.getElementById("promptInput");
   promptInput?.addEventListener("keydown", (e) => {
+    const menu = document.getElementById("slashCommandMenu");
+    const items = menu && !menu.hidden ? [...menu.querySelectorAll(".slash-item")] : [];
+    if (items.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      slashMenuIndex = (slashMenuIndex + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length;
+      renderSlashMenu();
+      return;
+    }
+    if (items.length && e.key === "Tab") {
+      e.preventDefault();
+      chooseSlashCommand(items[slashMenuIndex]?.getAttribute("data-command") || "");
+      return;
+    }
+    if (menu && !menu.hidden && e.key === "Escape") {
+      e.preventDefault();
+      menu.hidden = true;
+      return;
+    }
     if (isComposerSendShortcut(e)) {
       e.preventDefault();
       sendPrompt();
     }
   });
-  promptInput?.addEventListener("input", () => resizeComposer(promptInput));
+  promptInput?.addEventListener("input", () => {
+    resizeComposer(promptInput);
+    slashMenuIndex = 0;
+    renderSlashMenu();
+  });
+  promptInput?.addEventListener("focus", () => renderSlashMenu());
+  promptInput?.addEventListener("blur", () => {
+    // Let a tap on the menu land first.
+    setTimeout(() => renderSlashMenu(), 150);
+  });
+  const slashMenu = document.getElementById("slashCommandMenu");
+  // pointerdown keeps the keyboard up: the composer doesn't lose focus when a command is tapped.
+  slashMenu?.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".slash-item")) e.preventDefault();
+  });
+  slashMenu?.addEventListener("click", (e) => {
+    const item = e.target.closest(".slash-item");
+    if (item) chooseSlashCommand(item.getAttribute("data-command") || "");
+  });
+  document.getElementById("closeCommandOutputBtn")?.addEventListener("click", () => closeModalWithHistory("commandOutputModal"));
+  const compactNowBtn = document.getElementById("compactNowBtn");
+  compactNowBtn?.addEventListener("click", async () => {
+    const sessionId = state.activeSessionId;
+    if (!sessionId || compactNowBtn.disabled) return;
+    compactNowBtn.disabled = true;
+    try {
+      await runSessionCommand(sessionId, "compact");
+    } catch (err) {
+      showToast(`Couldn't compact the conversation: ${err.message}`, "error", 8000);
+    } finally {
+      compactNowBtn.disabled = false;
+      renderModelCatalogStatus();
+    }
+  });
 
   // Image Lightbox & Annotation Modal actions
   document.getElementById("closeImageModalBtn")?.addEventListener("click", () => {

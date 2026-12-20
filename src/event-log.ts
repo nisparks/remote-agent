@@ -21,6 +21,7 @@ export const DETAIL_EVENT_TYPES = new Set([
   "tool.execution_start",
   "tool.execution_complete",
   "session.canvas.recorded",
+  "session.compaction_complete",
   ...PERMISSION_EVENT_TYPES,
 ]);
 

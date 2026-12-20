@@ -46,6 +46,7 @@ class Element {
   textContent = "";
   value = "";
   disabled = false;
+  hidden = false;
   title = "";
   focused = false;
   style: Record<string, string> = {};
@@ -625,5 +626,89 @@ describe("mobile AI credit rates", () => {
 
     await ui.el("closeModelRatesBtn").dispatch("click");
     assert.ok(!ui.el("modelRatesModal").classes.has("open"));
+  });
+});
+
+describe("slash commands", () => {
+  const commands = [
+    { name: "compact", kind: "builtin", description: "Summarize the conversation", hint: "focus" },
+    { name: "context", kind: "builtin", description: "Show context usage" },
+  ];
+  function commandHarness(session: Session = manual) {
+    const ui = harness(session);
+    const fetchCatalog = ui.control.fetch;
+    const respond = ui.control.respond;
+    ui.control.fetch = async (url) => url.startsWith("/api/sessions/session-one/commands") ? { commands } : fetchCatalog(url);
+    ui.control.respond = async (patch) =>
+      "name" in patch ? { ok: true, command: "compact", outcome: "queued", output: "" } : respond(patch);
+    return ui;
+  }
+  const send = async (ui: ReturnType<typeof harness>, text: string) => {
+    ui.el("promptInput").value = text;
+    await ui.el("sendPromptBtn").dispatch("click");
+  };
+
+  it("runs the session's commands from the composer and shows what they print", async () => {
+    const ui = commandHarness();
+    ui.control.respond = async () => ({ ok: true, command: "context", outcome: "completed", output: "Context 12% used" });
+    await send(ui, "/context");
+    assert.deepEqual(ui.requests, [{ url: "/api/sessions/session-one/commands", body: { name: "context", args: "" } }]);
+    assert.ok(ui.el("commandOutputModal").classes.has("open"));
+    assert.equal(ui.el("commandOutputTitle").textContent, "/context");
+    assert.equal(ui.el("commandOutputText").textContent, "Context 12% used");
+    assert.equal(ui.el("promptInput").value, "");
+    await ui.el("closeCommandOutputBtn").dispatch("click");
+    assert.ok(!ui.el("commandOutputModal").classes.has("open"));
+  });
+
+  it("sends paths and commands the session doesn't offer as ordinary messages", async () => {
+    const ui = commandHarness();
+    await send(ui, "/home/me/notes.txt is empty");
+    await send(ui, "/unknown do it");
+    assert.deepEqual(ui.requests.map((r) => [r.url, r.body.prompt]), [
+      ["/api/sessions/session-one/message", "/home/me/notes.txt is empty"],
+      ["/api/sessions/session-one/message", "/unknown do it"],
+    ]);
+  });
+
+  it("keeps a command that couldn't run in the composer", async () => {
+    const ui = commandHarness();
+    ui.control.respond = async () => { throw new Error("Failed to invoke /compact: busy"); };
+    await send(ui, "/compact keep the plan");
+    assert.deepEqual(ui.requests[0].body, { name: "compact", args: "keep the plan" });
+    assert.equal(ui.el("promptInput").value, "/compact keep the plan");
+    assert.equal(ui.toasts.at(-1), "/compact didn't run: Failed to invoke /compact: busy");
+  });
+
+  it("offers Compact now while a model change waits for compaction, and shows the compaction", async () => {
+    const waiting = { model: "older-model", contextTier: "default", compactsConversation: true } as ModelSelection;
+    const ui = commandHarness({ ...manual, pendingModel: waiting });
+    assert.equal(ui.el("compactNowBtn").hidden, false);
+    assert.equal(ui.el("sessionModelCatalogStatus").textContent, "Next message compacts first");
+    await ui.el("compactNowBtn").dispatch("click");
+    assert.deepEqual(ui.requests, [{ url: "/api/sessions/session-one/commands", body: { name: "compact", args: "" } }]);
+    assert.equal(ui.el("sessionModelCatalogStatus").textContent, "Compacting conversation…");
+    assert.equal(ui.el("compactNowBtn").hidden, true);
+    ui.event({ type: "session_event", sessionId: "session-one", event: { type: "session.compaction_complete", data: { success: true } } });
+    assert.equal(ui.el("sessionModelCatalogStatus").textContent, "Next message compacts first");
+  });
+
+  it("shows the desktop compacting the conversation for a model change instead of a lost message or a failure", async () => {
+    const waiting = { model: "older-model", contextTier: "default", compactsConversation: true } as ModelSelection;
+    const ui = commandHarness({ ...manual, pendingModel: waiting });
+    ui.control.respond = async () => ({ ok: true, confirmed: false, compacting: true });
+    await send(ui, "go on");
+    assert.equal(ui.el("sessionModelCatalogStatus").textContent, "Compacting conversation…");
+    assert.match(ui.toasts.at(-1)!, /^Compacting the conversation for the new model first\. .*your message runs once it's done\.$/);
+
+    const reloaded = commandHarness({ ...manual, pendingModel: { model: "older-model", compacting: true } as ModelSelection });
+    assert.equal(reloaded.el("sessionModelCatalogStatus").textContent, "Compacting conversation…");
+    assert.equal(reloaded.el("compactNowBtn").hidden, true);
+    reloaded.control.respond = async () => ({
+      ok: true, model: "older-model", contextTier: "default", unchanged: true, queued: true, compacting: true, adjustments: [],
+    });
+    await reloaded.el("sessionModelSelect").dispatch("change", "older-model");
+    assert.equal(reloaded.toasts.at(-1), "Desktop is still compacting the conversation for Older Model. It takes over once that's done.");
+    assert.equal(reloaded.el("sessionModelCatalogStatus").textContent, "Compacting conversation…");
   });
 });

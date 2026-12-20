@@ -175,6 +175,7 @@
         <div class="composer-bar">
           <div id="workspaceStatusBar" class="workspace-status-pills"></div>
           <div id="stagedAttachments" class="attachment-staging" style="display: none;"></div>
+          <div id="slashCommandMenu" class="slash-menu" role="listbox" aria-label="Slash commands" hidden></div>
           <div class="composer-box">
             <textarea
               id="promptInput"
@@ -182,7 +183,8 @@
               rows="1"
               enterkeyhint="enter"
               aria-describedby="composerSendHint"
-              placeholder="Delegate a task or steer this session..."
+              aria-controls="slashCommandMenu"
+              placeholder="Delegate a task or steer this session... (/ for commands)"
             ></textarea>
             <div class="composer-toolbar">
               <div class="composer-toolbar-left" style="flex-wrap: wrap; gap: 6px;">
@@ -212,6 +214,7 @@
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
                 </button>
                 <span id="sessionModelCatalogStatus" class="composer-context-text" role="status" style="display: none;"></span>
+                <button id="compactNowBtn" type="button" class="composer-chip-btn" title="Compact the conversation now, then change the model" hidden>Compact now</button>
                 <select id="deliveryModeSelect" class="composer-meta-select" title="Message delivery mode">
                   <option value="immediate">Steer now</option>
                   <option value="enqueue">Queue next</option>
@@ -318,6 +321,16 @@
         <div id="permissionModeStatus" class="new-session-status" role="status" aria-live="polite"></div>
         <button id="applyPermissionModeBtn" class="btn btn-primary" type="submit">Apply</button>
       </form>
+    </div>
+  </div>
+
+  <div id="commandOutputModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="commandOutputTitle">
+    <div class="modal-header">
+      <strong id="commandOutputTitle">Command</strong>
+      <button id="closeCommandOutputBtn" class="btn btn-sm" type="button">Close</button>
+    </div>
+    <div class="modal-body command-output-body">
+      <pre id="commandOutputText" class="command-output"></pre>
     </div>
   </div>
 
