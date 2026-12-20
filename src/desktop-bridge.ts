@@ -1161,6 +1161,11 @@ export class DesktopAppBridge extends EventEmitter {
       throw new Error(typeof reply.message === "string" && reply.message ? reply.message : "The desktop app couldn't list the session's commands.");
     }
     const result = isRecord(reply.result) ? reply.result : {};
+    // The app lists commands only for a session whose runtime is loaded.
+    if (typeof result.appSkipped === "string") {
+      if (result.appSkipped === "session_not_live") throw new SessionNotLive("The session isn't loaded in the desktop app.");
+      throw new Error(`The desktop app didn't list the session's commands (${result.appSkipped}).`);
+    }
     return (Array.isArray(result.commands) ? result.commands : []).flatMap((raw) => {
       if (!isRecord(raw) || typeof raw.name !== "string" || !raw.name || /\s|^\//.test(raw.name)) return [];
       const input = isRecord(raw.input) ? raw.input : undefined;
@@ -1222,6 +1227,9 @@ export class DesktopAppBridge extends EventEmitter {
     }
   }
 }
+
+/** The app answered for a session whose runtime isn't loaded; loading it (as opening it does) helps. */
+export class SessionNotLive extends Error {}
 
 /** A slash command a session offers, from the app's `session.commands.list`. */
 export interface SessionCommandInfo {

@@ -19,6 +19,7 @@ import {
   DesktopAppBridge,
   DesktopConflictError,
   ModelChangeNeedsCompaction,
+  SessionNotLive,
   type SessionCommandInfo,
 } from "./desktop-bridge.js";
 import { LiveActivityTracker } from "./live-activity.js";
@@ -291,6 +292,7 @@ export class RemoteAgentServer {
     { selection: ModelSelection & { model: string }; compacting: boolean; expiresAt?: number }
   >();
   private sessionCommands = new Map<string, { commands: SessionCommandInfo[]; expiresAt: number }>();
+  private sessionCommandRequests = new Map<string, Promise<SessionCommandInfo[]>>();
 
   constructor(options: RemoteAgentServerOptions = {}) {
     this.port = options.port ?? Number(process.env.PORT || 4321);
@@ -1440,12 +1442,40 @@ export class RemoteAgentServer {
   private async getSessionCommands(sessionId: string, refresh = false): Promise<SessionCommandInfo[]> {
     const cached = this.sessionCommands.get(sessionId);
     if (!refresh && cached && cached.expiresAt > Date.now()) return cached.commands;
-    const commands = (await this.bridge.listSessionCommands(sessionId)).filter(
-      (command) => command.kind === "skill" || PHONE_SESSION_COMMANDS.has(command.name)
-    );
-    this.sessionCommands.set(sessionId, { commands, expiresAt: Date.now() + SESSION_COMMANDS_TTL_MS });
-    if (this.sessionCommands.size > 200) this.sessionCommands.delete(this.sessionCommands.keys().next().value!);
-    return commands;
+    const running = this.sessionCommandRequests.get(sessionId);
+    if (running) return running;
+    const request = this.listLiveSessionCommands(sessionId)
+      .then((listed) => {
+        const commands = listed.filter((command) => command.kind === "skill" || PHONE_SESSION_COMMANDS.has(command.name));
+        this.sessionCommands.set(sessionId, { commands, expiresAt: Date.now() + SESSION_COMMANDS_TTL_MS });
+        if (this.sessionCommands.size > 200) this.sessionCommands.delete(this.sessionCommands.keys().next().value!);
+        return commands;
+      })
+      .finally(() => this.sessionCommandRequests.delete(sessionId));
+    this.sessionCommandRequests.set(sessionId, request);
+    return request;
+  }
+
+  /**
+   * The app lists commands only for a loaded session, so an unloaded one is loaded first, as opening it in
+   * the desktop app would, and asked again until its runtime answers.
+   */
+  private async listLiveSessionCommands(sessionId: string): Promise<SessionCommandInfo[]> {
+    try {
+      return await this.bridge.listSessionCommands(sessionId);
+    } catch (err) {
+      if (!(err instanceof SessionNotLive)) throw err;
+    }
+    await this.bridge.resumeSession(sessionId);
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      try {
+        return await this.bridge.listSessionCommands(sessionId);
+      } catch (err) {
+        if (!(err instanceof SessionNotLive) || Date.now() > deadline) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 750));
+      }
+    }
   }
 
   /**

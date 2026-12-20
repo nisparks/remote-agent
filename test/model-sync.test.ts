@@ -477,6 +477,7 @@ it("sends no other model change while one the app didn't answer in time may stil
 it("runs the session's slash commands the way the desktop composer does", async (t) => {
   let bridge!: DesktopAppBridge;
   let busy = false;
+  let live = false;
   const sent: Array<Record<string, unknown>> = [];
   t.mock.method(DesktopAppBridge.prototype, "start", function(this: DesktopAppBridge) { bridge = this; });
   t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => busy);
@@ -504,7 +505,15 @@ it("runs the session's slash commands the way the desktop composer does", async 
       const id = msg.request_id;
       const done = (outcome: string) =>
         reply({ type: "session_command_complete", session_id: "s", request_id: id, command_name: msg.command_name, outcome });
-      if (msg.type === "list_session_commands") {
+      if (msg.type === "resume_session") {
+        live = true;
+        reply({ type: "session_resumed", session_id: msg.session_id, request_id: id });
+      } else if (msg.type === "list_session_commands" && !live) {
+        reply({
+          type: "session_extensibility_result", session_id: msg.session_id, method: "session.commands.list",
+          result: { appSkipped: "session_not_live" },
+        });
+      } else if (msg.type === "list_session_commands") {
         reply({ type: "session_extensibility_result", session_id: "other", method: "session.commands.list", result: { commands: [] } });
         reply({
           type: "session_extensibility_result", session_id: msg.session_id, method: "session.commands.list",
@@ -542,8 +551,14 @@ it("runs the session's slash commands the way the desktop composer does", async 
   const run = (body: Record<string, unknown>) => fetch(base, { method: "POST", headers, body: JSON.stringify(body) });
   const runs = () => sent.filter((m) => m.type === "execute_session_command");
 
-  const listed = await fetch(base, { headers });
+  // The app lists commands only for a loaded session: an unloaded one is loaded once, then asked again.
+  const [listed, alsoListed] = await Promise.all([fetch(base, { headers }), fetch(base, { headers })]);
   assert.equal(listed.status, 200);
+  assert.equal(alsoListed.status, 200);
+  assert.deepEqual(
+    sent.filter((m) => m.type !== "execute_session_command").map((m) => m.type),
+    ["list_session_commands", "resume_session", "list_session_commands"]
+  );
   const { commands } = await listed.json() as { commands: Array<{ name: string; hint?: string }> };
   assert.deepEqual(commands.map((c) => c.name), ["compact", "context", "usage", "pdf-tools"],
     "the phone offers the composer's runtime commands, reports and skills, not the app's own settings");
