@@ -64,9 +64,9 @@ class Element {
     this.listeners.set(name, [...(this.listeners.get(name) || []), fn]);
   }
   focus() { this.focused = true; }
-  async dispatch(name: string, value?: string) {
+  async dispatch(name: string, value?: string, target: Element = this) {
     if (value !== undefined) this.value = value;
-    for (const fn of this.listeners.get(name) || []) await fn({ target: this });
+    for (const fn of this.listeners.get(name) || []) await fn({ target });
   }
 }
 
@@ -95,6 +95,7 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
     window: { addEventListener() {}, history: { state: null, pushState() {}, back() {} } },
     console: { warn() {}, error() {} },
     document: {
+      get activeElement() { return [...elements.values()].find((element) => element.focused) || null; },
       getElementById: (id: string) => elements.get(id) || null,
       querySelector: () => null,
       querySelectorAll: () => [],
@@ -659,6 +660,64 @@ describe("slash commands", () => {
     assert.equal(ui.el("promptInput").value, "");
     await ui.el("closeCommandOutputBtn").dispatch("click");
     assert.ok(!ui.el("commandOutputModal").classes.has("open"));
+  });
+
+  it("keeps a failed command list visible without retrying until the user taps Retry", async () => {
+    const ui = commandHarness();
+    const input = ui.el("promptInput");
+    const menu = ui.el("slashCommandMenu");
+    const lookups: string[] = [];
+    ui.control.fetch = async (url) => {
+      lookups.push(url);
+      if (lookups.length === 1) throw new Error("Answer the permission request first.");
+      return { commands };
+    };
+    input.focus();
+    await input.dispatch("input", "/");
+    await new Promise((resolve) => setImmediate(resolve));
+    await input.dispatch("input", "/comp");
+    assert.equal(lookups.length, 1);
+    assert.equal(menu.hidden, false);
+    assert.match(menu.innerHTML, /Answer the permission request first\./);
+    assert.match(menu.innerHTML, /data-retry-commands[^>]*>Retry</);
+
+    const retry = Object.assign(new Element(), { closest: (selector: string) => selector === "[data-retry-commands]" });
+    await menu.dispatch("click", undefined, retry);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(lookups, ["/api/sessions/session-one/commands", "/api/sessions/session-one/commands?refresh=1"]);
+    assert.match(menu.innerHTML, /data-command="compact"/);
+    assert.doesNotMatch(menu.innerHTML, /data-command="context"|Commands unavailable/);
+    assert.equal(input.value, "/comp");
+    assert.deepEqual(ui.requests, []);
+  });
+
+  it("keeps /compact as a draft if discovery fails instead of sending it as chat", async () => {
+    const ui = commandHarness();
+    const fetchCommands = ui.control.fetch;
+    ui.control.fetch = async () => { throw new Error("Reconnect the desktop app."); };
+    await send(ui, "/compact keep the plan");
+    assert.deepEqual(ui.requests, []);
+    assert.equal(ui.el("promptInput").value, "/compact keep the plan");
+    assert.match(ui.toasts.at(-1)!, /Reconnect the desktop app/);
+    ui.control.fetch = fetchCommands;
+    await ui.el("sendPromptBtn").dispatch("click");
+    assert.deepEqual(ui.requests, [{ url: "/api/sessions/session-one/commands", body: { name: "compact", args: "keep the plan" } }]);
+  });
+
+  it("ignores a slow command lookup if the session, host, or draft changed", async () => {
+    for (const change of ["session", "host", "draft"]) {
+      const ui = commandHarness();
+      let finish!: (value: unknown) => void;
+      ui.control.fetch = () => new Promise((resolve) => { finish = resolve; });
+      const sending = send(ui, "/compact");
+      if (change === "session") ui.select(manual, "session-two");
+      if (change === "host") ui.select(manual, "session-one", "other-host");
+      if (change === "draft") ui.el("promptInput").value = "new draft";
+      finish({ commands });
+      await sending;
+      assert.deepEqual(ui.requests, [], change);
+      assert.equal(ui.el("promptInput").value, change === "draft" ? "new draft" : "/compact", change);
+    }
   });
 
   it("sends paths and commands the session doesn't offer as ordinary messages", async () => {

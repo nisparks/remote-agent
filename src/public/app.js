@@ -1702,26 +1702,24 @@ const SESSION_COMMANDS_REFRESH_MS = 60_000;
 const compactingSessions = new Set();
 let slashMenuIndex = 0;
 
-/** The open session's commands; loads them when missing or stale. Resolves to [] when unavailable. */
+/** A failed lookup isn't an empty command list: the composer can't safely send the draft as chat. */
 async function loadSessionCommands(sessionId = state.activeSessionId, force = false) {
-  if (!sessionId) return [];
+  if (!sessionId) return { error: "Choose a session first." };
   const key = JSON.stringify([state.activePeerId || "", sessionId]);
   const cached = sessionCommandLists.get(key);
   if (cached?.request) return cached.request;
-  if (!force && cached?.commands && Date.now() - cached.loadedAt < SESSION_COMMANDS_REFRESH_MS) return cached.commands;
+  if (!force && cached?.commands && Date.now() - cached.loadedAt < SESSION_COMMANDS_REFRESH_MS) return cached;
   const request = apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/commands${force ? "?refresh=1" : ""}`, { timeoutMs: 80_000 })
     .then((result) => {
-      const commands = Array.isArray(result.commands) ? result.commands : [];
-      sessionCommandLists.set(key, { commands, loadedAt: Date.now() });
-      return commands;
+      if (!Array.isArray(result?.commands)) throw new Error("Desktop didn't return a command list.");
+      return { commands: result.commands, loadedAt: Date.now() };
     })
-    .catch((err) => {
-      sessionCommandLists.set(key, { commands: cached?.commands || null, loadedAt: cached?.loadedAt || 0, error: err.message });
-      return cached?.commands || [];
-    })
-    .finally(() => renderSlashMenu());
-  sessionCommandLists.set(key, { ...(cached || {}), request });
-  return request;
+    .catch((err) => ({ error: err.message || "Couldn't load commands." }));
+  sessionCommandLists.set(key, { request });
+  const list = await request;
+  sessionCommandLists.set(key, list);
+  if (key === modelControlKey() && !document.getElementById("slashCommandMenu")?.hidden) renderSlashMenu();
+  return list;
 }
 
 function cachedSessionCommands() {
@@ -1746,16 +1744,18 @@ function renderSlashMenu() {
   }
   const typed = match[1].toLowerCase();
   const list = cachedSessionCommands();
-  if (!list?.commands && !list?.request) void loadSessionCommands();
+  // Keep failures visible until Retry or Send; rendering the error must not start another lookup.
+  if (!list) void loadSessionCommands();
   const commands = (list?.commands || [])
     .filter((c) => c.name.toLowerCase().includes(typed))
     .sort((a, b) => Number(!a.name.toLowerCase().startsWith(typed)) - Number(!b.name.toLowerCase().startsWith(typed)) ||
       Number(a.kind === "skill") - Number(b.kind === "skill") || a.name.localeCompare(b.name));
   slashMenuIndex = Math.min(slashMenuIndex, Math.max(0, commands.length - 1));
   if (commands.length === 0) {
-    const note = list?.request || (!list?.commands && !list?.error) ? "Loading commands…"
-      : list?.error ? `Commands unavailable: ${list.error}` : `No command matches /${typed}.`;
-    menu.innerHTML = `<div class="slash-menu-note">${escapeHtml(note)}</div>`;
+    const note = list?.error ? `Commands unavailable: ${list.error}`
+      : list?.commands ? `No command matches /${typed}.` : "Loading commands…";
+    menu.innerHTML = `<div class="slash-menu-note" role="status">${escapeHtml(note)}</div>` +
+      (list?.error ? '<button type="button" class="btn" data-retry-commands>Retry</button>' : "");
     menu.hidden = false;
     return;
   }
@@ -1786,12 +1786,13 @@ function chooseSlashCommand(name) {
  * /compact reports its progress through the session's compaction events. Throws when it couldn't run.
  */
 async function runSessionCommand(sessionId, name, args = "") {
+  const key = modelControlKey();
   const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/commands`, {
     method: "POST",
     body: { name, args },
     timeoutMs: 150_000,
   });
-  if (state.activeSessionId !== sessionId) return result;
+  if (modelControlKey() !== key) return result;
   const output = (result.output || "").trim();
   if (output) {
     openCommandOutput(`/${name}`, output);
@@ -6906,14 +6907,21 @@ function setupEventListeners() {
     const slash = state.stagedAttachments.length === 0 ? parseSlashCommand(rawPrompt) : null;
     if (slash) {
       const sessionId = state.activeSessionId;
-      const commands = await loadSessionCommands(sessionId);
-      if (commands.some((c) => c.name === slash.name)) {
+      const key = modelControlKey();
+      const list = await loadSessionCommands(sessionId);
+      if (modelControlKey() !== key || input.value.trim() !== rawPrompt || state.stagedAttachments.length) return;
+      if (list.error) {
+        renderSlashMenu();
+        showToast(`/${slash.name} didn't run: ${list.error}`, "error", 8000);
+        return;
+      }
+      if (list.commands.some((c) => c.name === slash.name)) {
         input.value = "";
         resizeComposer(input);
         try {
           await runSessionCommand(sessionId, slash.name, slash.args);
         } catch (err) {
-          if (state.activeSessionId === sessionId && input && !input.value.trim()) {
+          if (modelControlKey() === key && !input.value.trim()) {
             input.value = rawPrompt;
             resizeComposer(input);
           }
@@ -7023,9 +7031,14 @@ function setupEventListeners() {
   const slashMenu = document.getElementById("slashCommandMenu");
   // pointerdown keeps the keyboard up: the composer doesn't lose focus when a command is tapped.
   slashMenu?.addEventListener("pointerdown", (e) => {
-    if (e.target.closest(".slash-item")) e.preventDefault();
+    if (e.target.closest("button")) e.preventDefault();
   });
   slashMenu?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-retry-commands]")) {
+      void loadSessionCommands(state.activeSessionId, true);
+      renderSlashMenu();
+      return;
+    }
     const item = e.target.closest(".slash-item");
     if (item) chooseSlashCommand(item.getAttribute("data-command") || "");
   });

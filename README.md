@@ -208,7 +208,8 @@ If you run GitHub Copilot across multiple machines (for example, a primary Windo
 - **Composer**: **Enter/Return** adds a new line. Send with the send button, or **Ctrl+Enter** (**⌘+Enter** on Mac).
 - **Slash commands**: type **/** in the composer to list the session's commands, then tap one or keep typing (arrow keys and Tab also work). Sending `/name args` runs it through the desktop app the way its own composer does, waiting for the current turn to end if Copilot is busy.
   - The phone offers the runtime commands the desktop composer runs (`/compact`, `/init`, `/chronicle`, `/review`, `/security-review`, `/blame`, `/rubber-duck`), read-only reports (`/context`, `/usage`, `/env`, `/list-dirs`) and the session's skills. A report's output opens in a sheet. Commands that change what the desktop app manages (model, mode, permissions, name, directories) use the phone's own controls instead.
-  - Text starting with `/` that isn't one of these commands, such as a file path, is sent as an ordinary message.
+  - If the command list fails to load, the phone keeps your draft instead of sending a command as chat. Resolve any pending permission request or reconnect Desktop, then tap **Retry** to reload the list or **Send** to try the draft again.
+  - File paths and names that aren't in the session's command list are sent as ordinary messages.
   - A finished compaction appears in the transcript as **Conversation compacted · 620K → 107K tokens**.
 - **Artifacts**: Times are local to your device. **Published** is when Copilot shared a captured file; **Recorded** is when an image first appeared as a transcript asset. Restoring a session doesn't make those artifacts new. If the original event time is unavailable, the card omits the date rather than showing the cache's write time. Other files show **Modified**, their last write time on disk.
 - **Image Lightbox & Markup**:
