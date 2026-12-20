@@ -1479,6 +1479,19 @@ export class RemoteAgentServer {
   }
 
   /**
+   * Why the session's commands couldn't be listed. A session waiting for a permission answer (such as the
+   * one an extension asks for as the session loads) doesn't list its commands until it gets one.
+   */
+  private sessionCommandsError(sessionId: string, err: unknown): [number, { error: string }] {
+    const waiting = this.store.getSessionPermissions(sessionId, true)
+      .some((request) => !this.completedPermissions.has(`${sessionId}:${request.requestId}`));
+    if (waiting) {
+      return [409, { error: "This session is waiting for you to answer a permission request. Answer it, then try again." }];
+    }
+    return [502, { error: err instanceof Error ? err.message : String(err) }];
+  }
+
+  /**
    * Whether the session is mid-turn. Its own turn events are exact; before one has been seen (e.g. after
    * a restart mid-turn), the session list's running state stands in. That state also counts recent log
    * writes, which a new session makes before its first message, so a session without turns is idle.
@@ -2758,7 +2771,7 @@ export class RemoteAgentServer {
               const commands = await this.getSessionCommands(sessionId, parsedUrl.searchParams.get("refresh") === "1");
               this.sendJson(res, 200, { commands });
             } catch (err) {
-              this.sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+              this.sendJson(res, ...this.sessionCommandsError(sessionId, err));
             }
             return;
           }
@@ -2773,7 +2786,7 @@ export class RemoteAgentServer {
             command = (await this.getSessionCommands(sessionId)).find((c) => c.name === name) ??
               (await this.getSessionCommands(sessionId, true)).find((c) => c.name === name);
           } catch (err) {
-            this.sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+            this.sendJson(res, ...this.sessionCommandsError(sessionId, err));
             return;
           }
           if (!command) {

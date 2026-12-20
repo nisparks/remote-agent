@@ -1709,7 +1709,7 @@ async function loadSessionCommands(sessionId = state.activeSessionId, force = fa
   const cached = sessionCommandLists.get(key);
   if (cached?.request) return cached.request;
   if (!force && cached?.commands && Date.now() - cached.loadedAt < SESSION_COMMANDS_REFRESH_MS) return cached.commands;
-  const request = apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/commands${force ? "?refresh=1" : ""}`, { timeoutMs: 30_000 })
+  const request = apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/commands${force ? "?refresh=1" : ""}`, { timeoutMs: 80_000 })
     .then((result) => {
       const commands = Array.isArray(result.commands) ? result.commands : [];
       sessionCommandLists.set(key, { commands, loadedAt: Date.now() });
@@ -1789,7 +1789,7 @@ async function runSessionCommand(sessionId, name, args = "") {
   const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/commands`, {
     method: "POST",
     body: { name, args },
-    timeoutMs: 75_000,
+    timeoutMs: 150_000,
   });
   if (state.activeSessionId !== sessionId) return result;
   const output = (result.output || "").trim();

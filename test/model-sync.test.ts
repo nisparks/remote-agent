@@ -478,6 +478,7 @@ it("runs the session's slash commands the way the desktop composer does", async 
   let bridge!: DesktopAppBridge;
   let busy = false;
   let live = false;
+  let waitingForPermission = false;
   const sent: Array<Record<string, unknown>> = [];
   t.mock.method(DesktopAppBridge.prototype, "start", function(this: DesktopAppBridge) { bridge = this; });
   t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => busy);
@@ -512,6 +513,11 @@ it("runs the session's slash commands the way the desktop composer does", async 
         reply({
           type: "session_extensibility_result", session_id: msg.session_id, method: "session.commands.list",
           result: { appSkipped: "session_not_live" },
+        });
+      } else if (msg.type === "list_session_commands" && waitingForPermission) {
+        reply({
+          type: "session_extensibility_error", session_id: msg.session_id, method: "session.commands.list",
+          message: "session.commands.list failed: operation timed out: session.commands.list exceeded 30s",
         });
       } else if (msg.type === "list_session_commands") {
         reply({ type: "session_extensibility_result", session_id: "other", method: "session.commands.list", result: { commands: [] } });
@@ -592,6 +598,19 @@ it("runs the session's slash commands the way the desktop composer does", async 
   assert.equal(refused.status, 404);
   assert.equal((await run({ name: "two words" })).status, 400);
   assert.equal(runs().length, 4, "commands the phone doesn't offer never reach the session");
+
+  // A session waiting for a permission answer (e.g. an extension's, as it loads) lists no commands until
+  // it gets one; the phone is told what to do rather than shown the app's timeout.
+  waitingForPermission = true;
+  const unavailable = await fetch(`${base}?refresh=1`, { headers });
+  assert.equal(unavailable.status, 502);
+  assert.match((await unavailable.json() as { error: string }).error, /exceeded 30s/);
+  t.mock.method(SessionStateStore.prototype, "getSessionPermissions", () => [{ requestId: "extension-access" }]);
+  const blocked = await fetch(`${base}?refresh=1`, { headers });
+  assert.equal(blocked.status, 409);
+  assert.deepEqual(await blocked.json(), {
+    error: "This session is waiting for you to answer a permission request. Answer it, then try again.",
+  });
 });
 
 it("changes a model waiting for compaction once /compact has made the conversation fit", async (t) => {

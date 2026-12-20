@@ -1146,7 +1146,7 @@ export class DesktopAppBridge extends EventEmitter {
   }
 
   /** The slash commands the session's runtime offers (built-in commands and skills), as the app lists them. */
-  async listSessionCommands(sessionId: string, timeoutMs = 20_000): Promise<SessionCommandInfo[]> {
+  async listSessionCommands(sessionId: string, timeoutMs = 35_000): Promise<SessionCommandInfo[]> {
     const method = "session.commands.list";
     const reply = await this.waitForMessage(
       () => this.sendRaw({ type: "list_session_commands", session_id: sessionId }),
