@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { applyPermissionEvent, PERMISSION_EVENT_TYPES } from "./permissions.js";
+import { applyPermissionEvent, PERMISSION_EVENT_TYPES, RUNTIME_LIFECYCLE_EVENT_TYPES } from "./permissions.js";
 import { chatUpdate } from "./desktop-content.js";
 import { readImageRecord } from "./transcript-images.js";
 import type { PendingPermissionRequest } from "./types.js";
@@ -23,6 +23,7 @@ export const DETAIL_EVENT_TYPES = new Set([
   "session.canvas.recorded",
   "session.compaction_complete",
   ...PERMISSION_EVENT_TYPES,
+  ...RUNTIME_LIFECYCLE_EVENT_TYPES,
 ]);
 
 /** Small, rare events that must survive even when they are older than the bounded detail window. */
@@ -308,18 +309,18 @@ export class EventLogIndexer {
     const pending = new Map(idx.pendingPermissions.map((request) => [request.requestId, request]));
     const scanner = new JsonlLineScanner(
       working.scannedOffset,
-      (type) => META_EVENT_TYPES.has(type) || PERMISSION_EVENT_TYPES.has(type),
+      (type) => META_EVENT_TYPES.has(type) || PERMISSION_EVENT_TYPES.has(type) || RUNTIME_LIFECYCLE_EVENT_TYPES.has(type),
       (line, offset, type) => {
         if (type === "tool.execution_complete") {
           let event: { data?: { success?: boolean; result?: unknown } };
           try { event = JSON.parse(line); } catch { return; }
           if (event.data?.success === false || !chatUpdate(event.data?.result)) return;
         }
-        if (PERMISSION_EVENT_TYPES.has(type) || type === "session.start") {
+        if (PERMISSION_EVENT_TYPES.has(type) || RUNTIME_LIFECYCLE_EVENT_TYPES.has(type)) {
           let event: Record<string, unknown>;
           try { event = JSON.parse(line); } catch { return; }
           applyPermissionEvent(pending, event);
-          if (PERMISSION_EVENT_TYPES.has(type)) return;
+          if (!META_EVENT_TYPES.has(type)) return;
         }
         if (type === "system.notification" && !line.includes('"agent_completed"')) return;
         if (type === "subagent.started") working.subAgentsStarted++;
@@ -390,9 +391,11 @@ export class EventLogIndexer {
         version?: number;
         sessions?: Record<string, SessionEventIndex>;
       };
-      if ((raw.version !== 4 && raw.version !== 3) || !raw.sessions) return;
+      if ((raw.version !== 5 && raw.version !== 4 && raw.version !== 3) || !raw.sessions) return;
       for (const [id, idx] of Object.entries(raw.sessions)) {
         if (idx && typeof idx.fileId === "string" && Array.isArray(idx.metaLines) && Array.isArray(idx.pendingPermissions)) {
+          // Older indexes kept prompts whose runtime had since shut down; rescan just those sessions.
+          if (raw.version !== 5 && idx.pendingPermissions.length) continue;
           this.indexes.set(id, idx);
         }
       }
@@ -409,7 +412,7 @@ export class EventLogIndexer {
       const tmp = `${this.indexFile}.tmp`;
       fs.writeFileSync(
         tmp,
-        JSON.stringify({ version: 4, sessions: Object.fromEntries(this.indexes) }),
+        JSON.stringify({ version: 5, sessions: Object.fromEntries(this.indexes) }),
         "utf8"
       );
       fs.renameSync(tmp, this.indexFile);

@@ -1,6 +1,8 @@
 import type { PendingPermissionRequest } from "./types.js";
 
 export const PERMISSION_EVENT_TYPES = new Set(["permission.requested", "permission.completed"]);
+/** A prompt lives only as long as the runtime that raised it, so a session's (re)start or shutdown ends it. */
+export const RUNTIME_LIFECYCLE_EVENT_TYPES = new Set(["session.start", "session.resume", "session.shutdown"]);
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -24,7 +26,7 @@ export function applyPermissionEvent(
   pending: Map<string, PendingPermissionRequest>,
   event: Record<string, unknown>
 ): void {
-  if (event.type === "session.start" && !event.agentId) {
+  if (RUNTIME_LIFECYCLE_EVENT_TYPES.has(String(event.type)) && !event.agentId) {
     pending.clear();
     return;
   }

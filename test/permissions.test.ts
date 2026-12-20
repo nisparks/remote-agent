@@ -98,6 +98,48 @@ it("persists unresolved permissions beyond the metadata cap, drops completed one
   second.stop();
 });
 
+it("drops prompts whose runtime shut down or was replaced, including ones cached by older indexes", async () => {
+  const pending = new Map<string, PendingPermissionRequest>();
+  applyPermissionEvent(pending, requested("a"));
+  applyPermissionEvent(pending, { type: "session.shutdown", agentId: "sub" });
+  applyPermissionEvent(pending, { type: "session.resume", agentId: "sub" });
+  assert.deepEqual([...pending.keys()], ["a"], "a sub-agent's lifecycle doesn't end the session's prompts");
+  applyPermissionEvent(pending, { type: "session.shutdown" });
+  assert.equal(pending.size, 0);
+  applyPermissionEvent(pending, requested("b"));
+  applyPermissionEvent(pending, { type: "session.resume" });
+  assert.equal(pending.size, 0);
+
+  // The app reloads a session (shutdown, then resume) while an extension's access prompt is open; it asks
+  // again in the new runtime and no longer knows the first request.
+  const file = writeSession("reloaded", [
+    { type: "session.resume" }, requested("old"), { type: "session.shutdown", data: { shutdownType: "routine" } },
+    { type: "session.resume" }, requested("new"),
+  ]);
+  const store = new SessionStateStore({ persistEventIndex: false });
+  try {
+    assert.deepEqual(store.getSessionPermissions("reloaded").map((p) => p.requestId), ["new"]);
+    assert.deepEqual((await store.getFreshSessionPermissions("reloaded")).map((p) => p.requestId), ["new"]);
+  } finally { store.stopBackgroundWork(); }
+
+  const indexFile = path.join(home, "upgraded-index.json");
+  const fresh = new EventLogIndexer(true, indexFile);
+  const index = await fresh.refresh("reloaded", file);
+  fresh.stop();
+  assert.deepEqual(index.metaLines.map(({ line }) => JSON.parse(line).type), [], "lifecycle events aren't kept as metadata");
+  const stale = { ...index, pendingPermissions: [{ ...index.pendingPermissions[0], requestId: "old" }] };
+  fs.writeFileSync(indexFile, JSON.stringify({ version: 4, sessions: { reloaded: stale, quiet: { ...index, pendingPermissions: [] } } }));
+  const upgraded = new EventLogIndexer(true, indexFile);
+  assert.equal(upgraded.get("reloaded"), undefined, "an older index's pending prompts are rescanned, not trusted");
+  assert.ok(upgraded.get("quiet"), "indexes without pending prompts are kept");
+  assert.deepEqual((await upgraded.refresh("reloaded", file)).pendingPermissions.map((p) => p.requestId), ["new"]);
+  upgraded.stop();
+  fs.writeFileSync(indexFile, JSON.stringify({ version: 5, sessions: { reloaded: stale } }));
+  const current = new EventLogIndexer(true, indexFile);
+  assert.deepEqual(current.get("reloaded")?.pendingPermissions.map((p) => p.requestId), ["old"]);
+  current.stop();
+});
+
 it("recovers requests from history before indexing, refreshes stale cache, and removes resolved prompts", async () => {
   const file = writeSession("history", [requested("a"), requested("b"), completed("a"), { type: "session.idle" }]);
   const store = new SessionStateStore({ persistEventIndex: false });
