@@ -1482,9 +1482,11 @@ export class RemoteAgentServer {
    * Why the session's commands couldn't be listed. A session waiting for a permission answer (such as the
    * one an extension asks for as the session loads) doesn't list its commands until it gets one.
    */
-  private sessionCommandsError(sessionId: string, err: unknown): [number, { error: string }] {
-    const waiting = this.store.getSessionPermissions(sessionId, true)
-      .some((request) => !this.completedPermissions.has(`${sessionId}:${request.requestId}`));
+  private async sessionCommandsError(sessionId: string, err: unknown): Promise<[number, { error: string }]> {
+    // The session may have raised the request moments ago, as it loaded, so read the log's latest events.
+    const requests = await this.store.getFreshSessionPermissions(sessionId)
+      .catch(() => this.store.getSessionPermissions(sessionId, true));
+    const waiting = requests.some((request) => !this.completedPermissions.has(`${sessionId}:${request.requestId}`));
     if (waiting) {
       return [409, { error: "This session is waiting for you to answer a permission request. Answer it, then try again." }];
     }
@@ -2771,7 +2773,7 @@ export class RemoteAgentServer {
               const commands = await this.getSessionCommands(sessionId, parsedUrl.searchParams.get("refresh") === "1");
               this.sendJson(res, 200, { commands });
             } catch (err) {
-              this.sendJson(res, ...this.sessionCommandsError(sessionId, err));
+              this.sendJson(res, ...(await this.sessionCommandsError(sessionId, err)));
             }
             return;
           }
@@ -2786,7 +2788,7 @@ export class RemoteAgentServer {
             command = (await this.getSessionCommands(sessionId)).find((c) => c.name === name) ??
               (await this.getSessionCommands(sessionId, true)).find((c) => c.name === name);
           } catch (err) {
-            this.sendJson(res, ...this.sessionCommandsError(sessionId, err));
+            this.sendJson(res, ...(await this.sessionCommandsError(sessionId, err)));
             return;
           }
           if (!command) {

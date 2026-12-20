@@ -605,7 +605,7 @@ it("runs the session's slash commands the way the desktop composer does", async 
   const unavailable = await fetch(`${base}?refresh=1`, { headers });
   assert.equal(unavailable.status, 502);
   assert.match((await unavailable.json() as { error: string }).error, /exceeded 30s/);
-  t.mock.method(SessionStateStore.prototype, "getSessionPermissions", () => [{ requestId: "extension-access" }]);
+  t.mock.method(SessionStateStore.prototype, "getFreshSessionPermissions", async () => [{ requestId: "extension-access" }]);
   const blocked = await fetch(`${base}?refresh=1`, { headers });
   assert.equal(blocked.status, 409);
   assert.deepEqual(await blocked.json(), {

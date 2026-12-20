@@ -1,8 +1,11 @@
 import type { PendingPermissionRequest } from "./types.js";
 
 export const PERMISSION_EVENT_TYPES = new Set(["permission.requested", "permission.completed"]);
-/** A prompt lives only as long as the runtime that raised it, so a session's (re)start or shutdown ends it. */
-export const RUNTIME_LIFECYCLE_EVENT_TYPES = new Set(["session.start", "session.resume", "session.shutdown"]);
+/**
+ * A prompt lives only as long as the runtime that raised it, so the session's start or shutdown ends every
+ * one. Not session.resume: a resumed runtime can raise its first prompt just before it logs the resume.
+ */
+export const RUNTIME_LIFECYCLE_EVENT_TYPES = new Set(["session.start", "session.shutdown"]);
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)

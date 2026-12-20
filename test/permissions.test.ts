@@ -98,23 +98,20 @@ it("persists unresolved permissions beyond the metadata cap, drops completed one
   second.stop();
 });
 
-it("drops prompts whose runtime shut down or was replaced, including ones cached by older indexes", async () => {
+it("drops prompts whose runtime shut down, including ones cached by older indexes", async () => {
   const pending = new Map<string, PendingPermissionRequest>();
   applyPermissionEvent(pending, requested("a"));
   applyPermissionEvent(pending, { type: "session.shutdown", agentId: "sub" });
-  applyPermissionEvent(pending, { type: "session.resume", agentId: "sub" });
-  assert.deepEqual([...pending.keys()], ["a"], "a sub-agent's lifecycle doesn't end the session's prompts");
+  assert.deepEqual([...pending.keys()], ["a"], "a sub-agent's shutdown doesn't end the session's prompts");
   applyPermissionEvent(pending, { type: "session.shutdown" });
-  assert.equal(pending.size, 0);
-  applyPermissionEvent(pending, requested("b"));
-  applyPermissionEvent(pending, { type: "session.resume" });
   assert.equal(pending.size, 0);
 
   // The app reloads a session (shutdown, then resume) while an extension's access prompt is open; it asks
-  // again in the new runtime and no longer knows the first request.
+  // again in the new runtime, sometimes just before logging the resume, and no longer knows the old request.
   const file = writeSession("reloaded", [
     { type: "session.resume" }, requested("old"), { type: "session.shutdown", data: { shutdownType: "routine" } },
-    { type: "session.resume" }, requested("new"),
+    { type: "session.resume" }, requested("second"), { type: "session.shutdown" },
+    requested("new"), { type: "session.resume" },
   ]);
   const store = new SessionStateStore({ persistEventIndex: false });
   try {

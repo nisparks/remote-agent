@@ -416,7 +416,7 @@ export class SessionStateStore {
     for (let i = 0; i < window.lines.length; i++) {
       if (window.offsets[i] < (validIndex?.scannedOffset || 0)) continue;
       const line = window.lines[i];
-      if (!/^\s*\{"type":"(?:permission\.(?:requested|completed)|session\.(?:start|resume|shutdown))"/.test(line)) continue;
+      if (!/^\s*\{"type":"(?:permission\.(?:requested|completed)|session\.(?:start|shutdown))"/.test(line)) continue;
       let event: Record<string, unknown>;
       try { event = JSON.parse(line); } catch { continue; }
       applyPermissionEvent(pending, event);
