@@ -794,6 +794,11 @@ function handleLiveWsMessage(msg) {
       showToast(`Couldn't change the model: ${msg.error}`, "error", 8000);
       scheduleActiveSessionRefresh(300);
     }
+  } else if (msg.type === "model_switch_notice") {
+    if (msg.sessionId === state.activeSessionId) {
+      showToast(msg.message, "warn", 10000);
+      scheduleActiveSessionRefresh(300);
+    }
   } else if (msg.type === "models_updated") {
     // The desktop's offering changed (models, levels, or policy): redraw from the server's fresh copy.
     modelCatalogLoadedAt = 0;
@@ -2172,11 +2177,13 @@ function renderModelCatalogStatus() {
   const loading = modelCatalogRequest?.host === host ||
     (sessionModelCatalogLoading?.sessionId === state.activeSessionId && sessionModelCatalogLoading?.host === host);
   const stale = catalog?.stale || sessionError || (modelCatalogHost === host && modelCatalogError);
-  const pending = Boolean(state.activeSession?.pendingModel);
+  const pending = state.activeSession?.pendingModel;
   el.textContent = loading ? "Refreshing options..." : !catalog ? "Options unavailable" : stale ? "Cached options"
-    : pending ? "Applies after this turn" : "";
+    : pending?.compactsConversation ? "Next message compacts first" : pending ? "Applies after this turn" : "";
   el.title = sessionError || (modelCatalogHost === host && modelCatalogError) ||
     (stale ? "The desktop hasn't confirmed these options. They'll refresh on reconnect."
+      : pending?.compactsConversation
+        ? "The conversation is too large for this model. Your next message compacts it first, then the model changes."
       : pending ? "Steering joins the current turn; the new model and level take effect once the turn ends." : "");
   el.style.display = el.textContent ? "" : "none";
   renderModelRates();
@@ -6574,7 +6581,19 @@ function setupEventListeners() {
         };
         const adjustments = Array.isArray(result.adjustments) ? result.adjustments : [];
         rememberModelSelection(selection);
-        if (result.queued) {
+        if (result.queued && result.compactsConversation) {
+          // As in the desktop app: the conversation is too large for the model, so the next message
+          // compacts it first and the model changes after that.
+          Object.assign(state.activeSession, before ? { ...before, mode: state.activeSession.mode } : {});
+          state.activeSession.pendingModel = { ...selection, compactsConversation: true };
+          renderSessionHeader();
+          showToast(
+            adjustments.length ? adjustments.join(" ")
+              : `Your next message compacts the conversation first, then ${describeModelSelection(selection)} takes over.`,
+            "warn",
+            10000
+          );
+        } else if (result.queued) {
           // The app applies it when the current turn ends; until then the session keeps its model.
           Object.assign(state.activeSession, before ? { ...before, mode: state.activeSession.mode } : {});
           state.activeSession.pendingModel = selection;

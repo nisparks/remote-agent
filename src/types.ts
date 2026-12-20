@@ -211,8 +211,17 @@ export interface RemoteSessionSummary {
   contextTier?: string;
   /** Auto routing tier, when the session uses the Auto model and its tier is known. */
   autoTier?: string;
-  /** A model change waiting for the session's current turn to end. */
-  pendingModel?: { model: string; reasoningEffort?: string; contextTier?: string; autoTier?: string };
+  /**
+   * A model change waiting for the session's current turn to end, or (`compactsConversation`) for its next
+   * message, which compacts the conversation first because it is too large for the model.
+   */
+  pendingModel?: {
+    model: string;
+    reasoningEffort?: string;
+    contextTier?: string;
+    autoTier?: string;
+    compactsConversation?: boolean;
+  };
   projectId?: string;
   projectName?: string;
   repository?: string;

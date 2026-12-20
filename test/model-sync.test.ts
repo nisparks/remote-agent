@@ -284,6 +284,100 @@ it("moves a session onto and off a custom provider's model the way the desktop p
   assert.equal(external.length, 1);
 });
 
+it("compacts a conversation too large for the chosen model with the next message, as the desktop picker does", async (t) => {
+  const catalog = {
+    models: [
+      { id: "auto", name: "Auto" },
+      { id: "copilot-big", name: "Big", supportedReasoningEfforts: ["low", "max"] },
+      { id: "copilot-other", name: "Other" },
+      { id: "local-llm/nano-q4", name: "Nano Q4", providerId: "local-llm" },
+    ],
+  };
+  let bridge!: DesktopAppBridge;
+  const wire: Array<{ payload: Record<string, unknown>; timeoutMs: number }> = [];
+  const order: string[] = [];
+  t.mock.method(DesktopAppBridge.prototype, "start", function(this: DesktopAppBridge) { bridge = this; });
+  t.mock.method(DesktopAppBridge.prototype, "isConnected", () => true);
+  t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => false);
+  t.mock.method(DesktopAppBridge.prototype, "listModels", async () => catalog);
+  t.mock.method(DesktopAppBridge.prototype, "listSessionModels", async () => ({ ...catalog, session_id: "s" }));
+  const compacted = deferred<Record<string, unknown>>();
+  t.mock.method(DesktopAppBridge.prototype, "request", async (payload: Record<string, unknown>, timeoutMs: number) => {
+    wire.push({ payload, timeoutMs });
+    order.push(String(payload.type));
+    if (payload.compact_conversation) return compacted.promise;
+    if (payload.model === "nano-q4") {
+      return {
+        type: "session_model_change_rejected", session_id: "s", request_id: payload.request_id, compaction: true,
+        warning: "This conversation has 620K tokens. local-llm/nano-q4 can use 229K tokens. Use /compact to make the conversation smaller, then change the model again.",
+      };
+    }
+    const { type: _type, ...fields } = payload;
+    return { ...fields, type: "session_model_result" };
+  });
+  t.mock.method(DesktopAppBridge.prototype, "sendMessage", async () => {
+    order.push("send_message");
+    return { ok: true, method: "desktop-ws" as const, confirmed: true };
+  });
+  const row = { model: "copilot-big", reasoningEffort: "max", contextTier: "default" };
+  t.mock.method(SessionStateStore.prototype, "getSessionModelConfig", () => row);
+  t.mock.method(SessionStateStore.prototype, "getRecordedModelState", () => row);
+  t.mock.method(SessionStateStore.prototype, "listSessions", () => [{ id: "s" }]);
+  const server = new RemoteAgentServer({
+    port: 0, host: "127.0.0.1", customToken: "compaction-fixture",
+    allowLocalhostBypass: false, enableWanAutoStart: false,
+  });
+  const { port } = await server.start();
+  t.after(() => server.stop());
+  const base = `http://127.0.0.1:${port}`;
+  const headers = { Authorization: "Bearer compaction-fixture", "Content-Type": "application/json" };
+  const change = async (model: string) => {
+    const response = await fetch(`${base}/api/sessions/s/config`, { method: "POST", headers, body: JSON.stringify({ model }) });
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json() as Promise<{ model: string; queued: boolean; compactsConversation?: boolean; adjustments: string[] }>;
+  };
+  const message = async () => {
+    const response = await fetch(`${base}/api/sessions/s/message`, { method: "POST", headers, body: JSON.stringify({ prompt: "go on" }) });
+    assert.equal(response.status, 200, await response.clone().text());
+  };
+
+  const waiting = await change("local-llm/nano-q4");
+  assert.equal(waiting.model, "local-llm/nano-q4");
+  assert.equal(waiting.queued, true);
+  assert.equal(waiting.compactsConversation, true, "the app's offer to compact isn't reported as a failure");
+  assert.deepEqual(waiting.adjustments, [
+    "This conversation has 620K tokens. Nano Q4 can use 229K tokens.",
+    "Your next message compacts the conversation first, then Nano Q4 takes over.",
+  ]);
+  const again = await change("local-llm/nano-q4");
+  assert.equal(again.compactsConversation, true, "choosing it again keeps it waiting");
+  assert.equal(wire.length, 1);
+
+  // The app reporting the session's own model after refusing doesn't replace the waiting change.
+  const push = (msg: Record<string, unknown>) => Reflect.get(bridge, "handleServerMessage").call(bridge, msg);
+  push({ type: "session_model_result", session_id: "s", model: "copilot-big", reasoning_effort: "max" });
+
+  await message();
+  assert.deepEqual(order, ["set_session_model", "set_session_model", "send_message"], "the change goes ahead of the message");
+  assert.deepEqual(wire[1].payload, {
+    type: "set_session_model", session_id: "s", model: "nano-q4", provider_id: "local-llm",
+    context_tier: "default", compact_conversation: true,
+  });
+  assert.ok(wire[1].timeoutMs >= 5 * 60_000, "compacting a large conversation can take minutes");
+  compacted.resolve({ type: "session_model_result", session_id: "s", model: "nano-q4", provider_id: "local-llm" });
+
+  await message();
+  assert.equal(wire.length, 2, "only the message that starts the compaction carries the change");
+
+  // Another choice replaces one waiting to compact.
+  await change("local-llm/nano-q4");
+  const other = await change("copilot-other");
+  assert.equal(other.compactsConversation, undefined);
+  order.length = 0;
+  await message();
+  assert.deepEqual(order, ["send_message"]);
+});
+
 it("synchronizes changed desktop offerings through HTTP and WebSocket without applying stale choices", async (t) => {
   let bridge!: DesktopAppBridge;
   let connected = true;

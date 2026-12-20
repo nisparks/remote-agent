@@ -363,6 +363,19 @@ export function catalogModelId(model: string, providerId?: string): string {
   return !providerId || splitProviderModel(model)?.providerId === providerId ? model : `${providerId}/${model}`;
 }
 
+/** A desktop message with the catalog's model ids (e.g. `provider/model`) replaced by the models' names. */
+export function nameModelsIn(text: string, catalog: Pick<ModelCatalog, "models"> | null | undefined): string {
+  const named = (catalog?.models ?? [])
+    .filter((m) => m.id !== AUTO_MODEL_ID && m.name && m.name !== m.id)
+    .sort((a, b) => b.id.length - a.id.length);
+  let out = text;
+  for (const m of named) {
+    const id = m.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(`(?<![\\w./-])${id}(?![\\w/-]|\\.\\w)`, "g"), () => m.name);
+  }
+  return out;
+}
+
 /** The model's maker, inferred from its id the way the desktop groups its picker. */
 export function modelProvider(id: string): string | undefined {
   if (id === AUTO_MODEL_ID) return "github";

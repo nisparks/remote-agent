@@ -44,6 +44,12 @@ export interface CreatedWorkspace {
 /** A request the desktop refused for a reason the user can fix (unavailable option, change in flight). */
 export class DesktopConflictError extends Error {}
 
+/**
+ * The app refused a model change because the conversation is larger than the model can take, and offered
+ * to compact it first (`compaction` on the refusal). The message is the app's explanation.
+ */
+export class ModelChangeNeedsCompaction extends Error {}
+
 interface TrackedPermissionState extends SessionPermissionState {
   /** Only a projection reports which modes the session's policy allows. */
   availableReported: boolean;
@@ -386,7 +392,7 @@ export class DesktopAppBridge extends EventEmitter {
           }
           // A choice made in the desktop app replaces any choice still waiting here.
           if (typeof evData.source === "string" && EXTERNAL_MODEL_SOURCES.has(evData.source)) {
-            this.emit("external_model_change", { sessionId });
+                this.emit("external_model_change", { sessionId, model: newModel || undefined });
           }
         } else if (evType === "session.idle" && !ev.agentId) {
           // Queued changes apply as the turn ends. Changing only the Auto level emits no model_change
@@ -409,7 +415,7 @@ export class DesktopAppBridge extends EventEmitter {
       if (model === "auto" && tier) this.sessionAutoTiers.set(msg.session_id, tier);
       else if (model && model !== "auto") this.sessionAutoTiers.delete(msg.session_id);
       if (!msg.history_request_id && model && !this.isEchoOfOwnSwitch(msg.session_id, model)) {
-        this.emit("external_model_change", { sessionId: msg.session_id });
+        this.emit("external_model_change", { sessionId: msg.session_id, model });
       }
     } else if (type === "session_model_queued" && !isOwnReply && typeof msg.session_id === "string") {
       // Another client (e.g. the desktop picker) queued a change for the end of the current turn. The app
@@ -426,7 +432,7 @@ export class DesktopAppBridge extends EventEmitter {
           autoTier: text(msg.auto_tier) ?? same?.autoTier,
         });
         if (!this.isEchoOfOwnSwitch(msg.session_id, model)) {
-          this.emit("external_model_change", { sessionId: msg.session_id });
+          this.emit("external_model_change", { sessionId: msg.session_id, model });
         }
       }
     } else if (type === "session_mode_changed" || type === "session_mode_result" || type === "session_state_result") {
@@ -970,11 +976,14 @@ export class DesktopAppBridge extends EventEmitter {
    * `providerId` is the catalog's provider for the model (null for a Copilot model). A custom provider's
    * model is sent as the desktop picker sends it, so the app moves the session onto that provider; that
    * move reloads the session, which is why callers allow a longer `timeoutMs` for it.
+   * When the conversation is too large for the model, the app refuses with an offer to compact it first
+   * (thrown as `ModelChangeNeedsCompaction`); `compactConversation` accepts that offer, as the desktop
+   * picker does by sending the change again right before the next message.
    */
   async setSessionModel(
     sessionId: string,
     selection: { model: string; reasoningEffort?: string; contextTier?: string; autoTier?: string },
-    options: { providerId?: string | null; timeoutMs?: number } = {}
+    options: { providerId?: string | null; timeoutMs?: number; compactConversation?: boolean } = {}
   ): Promise<{
     model: string;
     reasoningEffort?: string;
@@ -993,12 +1002,14 @@ export class DesktopAppBridge extends EventEmitter {
     if (selection.reasoningEffort) payload.reasoning_effort = selection.reasoningEffort;
     if (selection.contextTier) payload.context_tier = selection.contextTier;
     if (selection.autoTier) payload.auto_tier = selection.autoTier;
+    if (options.compactConversation) payload.compact_conversation = true;
     const finalTypes = ["session_model_result", "session_model_queued", "session_model_change_rejected", "session_auto_tier_dropped"];
     this.lastSentModels.set(sessionId, { model: selection.model, wireModel: wire.model, at: Date.now() });
     const reply = await this.request(payload, options.timeoutMs ?? 15_000, (m) => finalTypes.includes(String(m.type)));
     const text = (v: unknown) => (typeof v === "string" && v ? v : undefined);
     if (reply.type === "session_model_change_rejected") {
-      throw new Error(text(reply.warning) ?? text(reply.message) ?? "The desktop app rejected the model change.");
+      const reason = text(reply.warning) ?? text(reply.message) ?? "The desktop app rejected the model change.";
+      throw reply.compaction ? new ModelChangeNeedsCompaction(reason) : new Error(reason);
     }
     const replyModel = text(reply.model);
     const replyProvider = text(reply.provider_id) ?? (replyModel === wire.model ? wire.providerId : undefined);
