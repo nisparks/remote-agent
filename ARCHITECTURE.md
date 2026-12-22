@@ -84,7 +84,7 @@ flowchart TB
   - **Send Annotated Images / Camera Photos**: Writes base64 image uploads from mobile to `~/.copilot/attachments/remote-agent/<session-id>/<timestamp>.png` and attaches them via `attachments: [{ type: "file", path }]`.
   - **Answer Blocked Questions**: `respond_to_user_input` (`session_id`, `request_id`, `answer`, `was_freeform`).
   - **Approve / Reject Plans**: `respond_to_exit_plan_mode` (`session_id`, `request_id`, `approved`, `feedback`, `selected_action`).
-  - **Switch Mode / Model / Abort**: `set_session_mode`, `set_session_model`, `abort_session`.
+  - **Switch Mode / Model / Abort**: `set_session_mode`, `set_session_model`, `abort_session`. Stop waits for a matching root `session.idle`; a successful WebSocket write or a sub-agent's idle event is not confirmation.
 
 #### 4.1.1 Live progress to phones
 The desktop emits megabytes of events a minute (token deltas, Fusion `assistant.fusion_phase_activity` ticks, shell output). Phones get a summary instead of the raw stream:
@@ -206,8 +206,8 @@ The desktop emits megabytes of events a minute (token deltas, Fusion `assistant.
    - Reads configured GitHub accounts (`accounts` table in `~/.copilot/data.db`) and tags each session with its `@accountLogin`.
    - Stores peer desktop hosts in `~/.copilot/remote-agent-peers.json` (`GET/POST/DELETE /api/peers`) and renders a 1-tap `#hostSwitcherStrip` in the mobile drawer.
 4. **Full Model / Reasoning / Context Switching & Interrupted Prompt Recovery**:
-   - `POST /api/sessions/:id/config` updates `model`, `reasoning_effort`, `context_tier`, and `mode` in `~/.copilot/data.db` and dispatches `set_session_model` / `set_session_mode` to `github.exe`.
-   - `src/model-catalog.ts` normalizes each catalog model's `billing.tokenPrices` (credits per `batchSize` tokens) into `pricing` tiers of per-1M-token rates (`input`, `cachedInput`, `cacheWrite`, `output`; a long-context tier only when its rates differ, split at `contextMax`). Session catalogs override account-wide pricing only when they publish `tokenPrices`. The phone's AI credit rates view renders these tiers in credits or USD, with no client-side price list.
+   - `POST /api/sessions/:id/config` dispatches `set_session_model` / `set_session_mode`; Desktop owns persistence. A model change still in progress after 50 seconds returns HTTP 202 with `switching: true`. The bridge keeps the request correlated for up to ten minutes, reports the eventual verdict over WebSocket, and exposes `pendingModel` on session detail.
+   - `src/model-catalog.ts` normalizes each catalog model's `billing.tokenPrices` (credits per `batchSize` tokens) into `pricing` tiers of per-1M-token rates (`input`, `cachedInput`, `cacheWrite`, `output`; a long-context tier only when its rates differ, split at `maxPromptTokens` or legacy `contextMax`). Session catalogs override account-wide pricing only when they publish `tokenPrices`. The phone's AI credit rates view renders these tiers in credits or USD, with no client-side price list.
    - When answering an `ask_user` or `exit_plan_mode` prompt on a session that was previously interrupted or idle, `POST /api/sessions/:id/respond-input` and `respond-plan` automatically dispatch `send_message` alongside `respond_to_user_input` so the interrupted session wakes up and resumes immediately with the user's answer.
 5. **Live UI Hot-Reload & Asset Versioning**:
    - Computes a content SHA-1 (`uiVersion`) across `src/public/{index.html,styles.css,app.js}`, injects `?v=<uiVersion>` into served HTML with `Cache-Control: no-store`, and broadcasts `{ type: "ui_reload", uiVersion }` over WebSocket whenever `src/public/` files are updated.

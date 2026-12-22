@@ -136,6 +136,41 @@ describe("model catalog", () => {
     assert.equal(haiku.selection.contextTier, "default", "a model without a distinct long tier stays on default");
   });
 
+  it("keeps a large conversation on long context only when it fits at the same published rates", () => {
+    const model = (id: string, longPrice: number) => ({
+      id, capabilities: { limits: { max_context_window_tokens: 1_000_000, max_output_tokens: 128_000 } },
+      billing: { tokenPrices: {
+        inputPrice: 400, outputPrice: 2000, maxPromptTokens: 200_000,
+        longContext: { inputPrice: longPrice, outputPrice: 2000, maxPromptTokens: 1_000_000 },
+      } },
+    });
+    const account = normalizeDesktopCatalog({ models: [model("flat", 400), model("tiered", 800)] });
+    const session = applySessionModels(account, { models: [{ id: "flat", billing: {} }, { id: "tiered" }] });
+    const [flat, tiered] = session.models;
+    assert.equal(flat.contextWindow, 200_000);
+    assert.equal(flat.longContextWindow, 1_000_000);
+    assert.deepEqual(flat.contextTiers?.map((tier) => tier.contextLabel), ["200K", "1M"]);
+    assert.equal(tiered.pricing?.[1].threshold, 200_000);
+    const current = { model: "other", contextTier: "long_context", currentTokens: 552_331 };
+    const target = { model: "flat" };
+    const change = resolveModelSelection(session, current, target);
+    assert.ok(change.ok);
+    assert.equal(change.selection.contextTier, "long_context");
+    assert.match(change.adjustments.join(" "), /long context/i);
+    for (const result of [
+      resolveModelSelection(session, current, { model: "tiered" }),
+      resolveModelSelection(session, current, { ...target, contextTier: "default" }),
+      resolveModelSelection(session, current, target, { contextTierByModel: { flat: "default" } }),
+      resolveModelSelection(session, { ...current, currentTokens: 200_000 }, target),
+      resolveModelSelection(session, { ...current, currentTokens: 1_000_001 }, target),
+      resolveModelSelection(session, { ...current, contextTier: "default" }, target),
+      resolveModelSelection(catalog, current, { model: "gemini-4-argon" }),
+    ]) {
+      assert.ok(result.ok);
+      assert.equal(result.selection.contextTier, "default");
+    }
+  });
+
   it("drops effort and long context for a model without them", () => {
     const result = resolveModelSelection(
       catalog,

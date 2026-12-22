@@ -17,6 +17,7 @@ export const DETAIL_EVENT_TYPES = new Set([
   "assistant.message",
   "subagent.started",
   "subagent.completed",
+  "subagent.failed",
   "system.notification",
   "tool.execution_start",
   "tool.execution_complete",
@@ -31,6 +32,7 @@ export const META_EVENT_TYPES = new Set([
   "session.start",
   "subagent.started",
   "subagent.completed",
+  "subagent.failed",
   "system.notification",
   "session.canvas.recorded",
   "tool.execution_complete",
@@ -324,7 +326,7 @@ export class EventLogIndexer {
         }
         if (type === "system.notification" && !line.includes('"agent_completed"')) return;
         if (type === "subagent.started") working.subAgentsStarted++;
-        if (type === "subagent.completed") working.subAgentsCompleted++;
+        if (type === "subagent.completed" || type === "subagent.failed") working.subAgentsCompleted++;
         working.metaLines.push({ offset, line });
         if (working.metaLines.length > MAX_META_LINES_PER_SESSION) {
           // Keep session.start plus the newest sub-agent metadata
@@ -391,11 +393,13 @@ export class EventLogIndexer {
         version?: number;
         sessions?: Record<string, SessionEventIndex>;
       };
-      if ((raw.version !== 5 && raw.version !== 4 && raw.version !== 3) || !raw.sessions) return;
+      if (!raw.version || ![3, 4, 5, 6].includes(raw.version) || !raw.sessions) return;
       for (const [id, idx] of Object.entries(raw.sessions)) {
         if (idx && typeof idx.fileId === "string" && Array.isArray(idx.metaLines) && Array.isArray(idx.pendingPermissions)) {
           // Older indexes kept prompts whose runtime had since shut down; rescan just those sessions.
-          if (raw.version !== 5 && idx.pendingPermissions.length) continue;
+          if (raw.version < 5 && idx.pendingPermissions.length) continue;
+          // Before v6, a failed task could stay active forever. Only rebuild affected logs.
+          if (raw.version < 6 && idx.subAgentsStarted > idx.subAgentsCompleted) continue;
           this.indexes.set(id, idx);
         }
       }
@@ -412,7 +416,7 @@ export class EventLogIndexer {
       const tmp = `${this.indexFile}.tmp`;
       fs.writeFileSync(
         tmp,
-        JSON.stringify({ version: 5, sessions: Object.fromEntries(this.indexes) }),
+        JSON.stringify({ version: 6, sessions: Object.fromEntries(this.indexes) }),
         "utf8"
       );
       fs.renameSync(tmp, this.indexFile);

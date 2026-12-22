@@ -196,6 +196,21 @@ describe("connection reliability and auth hardening", () => {
       assert.equal(indexer.get("s1")?.subAgentsCompleted, 1);
       assert.equal(indexer.get("s1")?.subAgentsStarted, 1, "previously indexed events must not be double counted");
       indexer.stop();
+
+      const indexFile = path.join(dir, "index.json");
+      const stale = { ...indexer.get("s1"), subAgentsStarted: 2 };
+      fs.writeFileSync(indexFile, JSON.stringify({ version: 5, sessions: { s1: stale, complete: indexer.get("s1") } }));
+      const upgraded = new EventLogIndexer(true, indexFile);
+      assert.equal(upgraded.get("s1"), undefined, "an older index with unfinished agents may have skipped failures");
+      assert.ok(upgraded.get("complete"), "balanced indexes need no rescan");
+      fs.appendFileSync(eventsPath, [
+        JSON.stringify({ type: "subagent.started", data: { toolCallId: "b" } }),
+        JSON.stringify({ type: "subagent.failed", data: { toolCallId: "b" } }), "",
+      ].join("\n"));
+      const current = await upgraded.refresh("s1", eventsPath);
+      assert.equal(current.subAgentsCompleted, 2);
+      assert.match(current.metaLines.at(-1)!.line, /subagent\.failed/);
+      upgraded.stop();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

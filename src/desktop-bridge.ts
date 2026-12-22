@@ -89,6 +89,7 @@ export class DesktopAppBridge extends EventEmitter {
       resolve: (data: Record<string, unknown>) => void;
       reject: (err: Error) => void;
       timer: NodeJS.Timeout;
+      rejectOnDisconnect: boolean;
       /** For requests answered in several messages: true once `msg` is the final answer. */
       isFinal?: (msg: Record<string, unknown>) => boolean;
     }
@@ -302,6 +303,14 @@ export class DesktopAppBridge extends EventEmitter {
 
       ws.onclose = () => {
         this.emit("disconnected");
+        // A reply on the lost connection can't arrive. Don't lock the picker for the
+        // entire cold-start timeout. Compaction still needs its duplicate-swap guard.
+        for (const [id, request] of this.pendingRequests) {
+          if (!request.rejectOnDisconnect) continue;
+          clearTimeout(request.timer);
+          this.pendingRequests.delete(id);
+          request.reject(new Error("Desktop disconnected before confirming the model change. Check the model after reconnecting."));
+        }
         this.connected = false;
         this.ws = null;
         this.emit("status", { connected: false, port: null, pid: null });
@@ -524,7 +533,8 @@ export class DesktopAppBridge extends EventEmitter {
         reject(new Error(`Timed out waiting for Desktop response to ${String(payload.type)}`));
       }, timeoutMs);
 
-      this.pendingRequests.set(requestId, { resolve, reject, timer, isFinal });
+      const rejectOnDisconnect = payload.type === "set_session_model" && !payload.compact_conversation;
+      this.pendingRequests.set(requestId, { resolve, reject, timer, isFinal, rejectOnDisconnect });
       const sent = this.sendRaw(fullPayload);
       if (!sent) {
         clearTimeout(timer);
@@ -1005,7 +1015,7 @@ export class DesktopAppBridge extends EventEmitter {
    * once the turn ends. Rejects with the app's reason when it refuses the change.
    * `providerId` is the catalog's provider for the model (null for a Copilot model). A custom provider's
    * model is sent as the desktop picker sends it, so the app moves the session onto that provider; that
-   * move reloads the session, which is why callers allow a longer `timeoutMs` for it.
+   * move reloads the session. Even a same-provider change can require a cold start.
    * When the conversation is too large for the model, the app refuses with an offer to compact it first
    * (thrown as `ModelChangeNeedsCompaction`); `compactConversation` accepts that offer, as the desktop
    * picker does by sending the change again right before the next message.
@@ -1082,10 +1092,13 @@ export class DesktopAppBridge extends EventEmitter {
     return this.sessionAutoTiers.get(sessionId);
   }
 
-  abortSession(sessionId: string): boolean {
-    return this.sendRaw({
-      type: "abort_session",
-      session_id: sessionId,
+  async abortSession(sessionId: string): Promise<void> {
+    // abort_session is a write, not an acknowledgement. Wait for the same root idle
+    // event that releases a queued model choice, not an intermediate tool turn ending.
+    await this.waitForReply({ type: "abort_session", session_id: sessionId, request_id: crypto.randomUUID() }, (m) => {
+      if (m.type !== "session_event" || m.session_id !== sessionId) return false;
+      const event = m.event as Record<string, unknown> | undefined;
+      return event?.type === "session.idle" && !event.agentId;
     });
   }
 

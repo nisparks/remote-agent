@@ -262,7 +262,7 @@ it("moves a session onto and off a custom provider's model the way the desktop p
     type: "set_session_model", session_id: "s", model: "nano-q4", provider_id: "local-llm",
     reasoning_effort: "max", context_tier: "default",
   });
-  assert.equal(wire[0].timeoutMs, 65_000, "moving the session to another provider reloads it");
+  assert.ok(wire[0].timeoutMs >= 65_000, "moving the session to another provider reloads it");
   const external: unknown[] = [];
   bridge.on("external_model_change", (change) => external.push(change));
   const push = (message: Record<string, unknown>) => Reflect.get(bridge, "handleServerMessage").call(bridge, message);
@@ -273,15 +273,192 @@ it("moves a session onto and off a custom provider's model the way the desktop p
   await change("copilot-big");
   assert.equal(wire[1].payload.model, "copilot-big");
   assert.equal("provider_id" in wire[1].payload, false, "no provider_id moves the session back to Copilot");
-  assert.equal(wire[1].timeoutMs, 65_000);
+  assert.ok(wire[1].timeoutMs >= 65_000);
 
   row = { model: "copilot-big", reasoningEffort: "max", contextTier: "default" };
   await change("copilot-other");
-  assert.equal(wire[2].timeoutMs, 15_000, "switches within one provider keep the usual wait");
+  assert.ok(wire[2].timeoutMs >= 65_000, "even a same-provider change can require a cold resume");
 
   push({ type: "session_model_queued", session_id: "other", model: "nano-q4", provider_id: "local-llm" });
   assert.equal(bridge.getQueuedSelection("other")?.model, "local-llm/nano-q4");
   assert.equal(external.length, 1);
+});
+
+it("tracks a slow same-provider switch until Desktop answers, then accepts a retry after cancellation", async (t) => {
+  const original = { model: "original", contextTier: "long_context", reasoningEffort: "max", currentTokens: 552_331 };
+  const model = "claude-opus-5.6";
+  const prices = { inputPrice: 400, outputPrice: 2000 };
+  const catalog = { models: [
+    { id: original.model, name: "Original" },
+    { id: model, name: "Opus", supportedReasoningEfforts: ["high", "max"], billing: { tokenPrices: {
+      ...prices, maxPromptTokens: 200_000, longContext: { ...prices, maxPromptTokens: 1_000_000 },
+    } } },
+  ] };
+  const first = deferred<Record<string, unknown>>();
+  const started = deferred<void>();
+  const sent: Record<string, unknown>[] = [];
+  t.mock.method(DesktopAppBridge.prototype, "start", () => {});
+  t.mock.method(DesktopAppBridge.prototype, "isConnected", () => true);
+  t.mock.method(DesktopAppBridge.prototype, "getSessionPermissionState", () => ({ effective: "manual" }));
+  t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => false);
+  t.mock.method(DesktopAppBridge.prototype, "listModels", async () => catalog);
+  t.mock.method(DesktopAppBridge.prototype, "listSessionModels", async () => ({ models: [{ id: model }] }));
+  t.mock.method(DesktopAppBridge.prototype, "request", async (payload: Record<string, unknown>) => {
+    sent.push(payload);
+    started.resolve();
+    if (sent.length === 1) return first.promise;
+    return { ...payload, type: "session_model_result" };
+  });
+  t.mock.method(SessionStateStore.prototype, "listSessions", () => [{ id: "slow", model: original.model }]);
+  t.mock.method(SessionStateStore.prototype, "getDesktopModelPreferences", () => ({ contextTierByModel: {}, recentModels: [] }));
+  t.mock.method(SessionStateStore.prototype, "getSessionModelConfig", () => original);
+  t.mock.method(SessionStateStore.prototype, "getRecordedModelState", () => original);
+  const server = new RemoteAgentServer({
+    port: 0, host: "127.0.0.1", customToken: "slow-switch", allowLocalhostBypass: false, enableWanAutoStart: false,
+  });
+  const { port } = await server.start();
+  t.after(() => server.stop());
+  const url = `http://127.0.0.1:${port}/api/sessions/slow`;
+  const headers = { Authorization: "Bearer slow-switch", "Content-Type": "application/json", Connection: "close" };
+  const change = () => fetch(`${url}/config`, { method: "POST", headers, body: JSON.stringify({ model }) });
+  const detail = async () => (await (await fetch(url, { headers })).json() as {
+    session: { model: string; pendingModel?: { model: string; switching?: boolean } };
+  }).session;
+  const changing = change();
+  await started.promise;
+  const during = await detail();
+  const repeat = await (await change()).json() as { switching?: boolean };
+  const message = await fetch(`${url}/message`, { method: "POST", headers, body: JSON.stringify({ prompt: "wait" }) });
+  first.resolve({ type: "session_model_change_rejected", message: "The model change was cancelled by the runtime." });
+  const cancelled = await changing;
+  assert.equal(cancelled.status, 502);
+  assert.match(await cancelled.text(), /cancelled by the runtime/);
+  assert.equal(sent[0].context_tier, "long_context");
+  assert.equal(sent[0].compact_conversation, undefined);
+  assert.equal(during.model, original.model);
+  assert.equal(during.pendingModel?.model, model);
+  assert.equal(during.pendingModel?.switching, true);
+  assert.equal(repeat.switching, true);
+  assert.equal(message.status, 409);
+  assert.equal(sent.length, 1);
+  assert.equal((await detail()).pendingModel, undefined);
+  const retry = await change();
+  assert.equal(retry.status, 200);
+  assert.equal((await retry.json() as { model: string }).model, model);
+  assert.equal(sent.length, 2);
+});
+
+it("keeps a queued choice visible while Stop releases it and Desktop refreshes the session", async (t) => {
+  const catalog = { models: [{ id: "old" }, { id: "next" }] };
+  const refreshing = deferred<void>();
+  const ready = deferred<void>();
+  let bridge!: DesktopAppBridge;
+  let busy = true;
+  let switches = 0;
+  t.mock.method(DesktopAppBridge.prototype, "start", function(this: DesktopAppBridge) { bridge = this; });
+  t.mock.method(DesktopAppBridge.prototype, "isConnected", () => true);
+  t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => busy);
+  t.mock.method(DesktopAppBridge.prototype, "getSessionPermissionState", () => ({ effective: "manual" }));
+  t.mock.method(DesktopAppBridge.prototype, "listModels", async () => catalog);
+  t.mock.method(DesktopAppBridge.prototype, "listSessionModels", async () => {
+    if (!busy) { refreshing.resolve(); await ready.promise; }
+    return catalog;
+  });
+  t.mock.method(DesktopAppBridge.prototype, "setSessionModel", async () => {
+    ++switches;
+    return { model: "next", queued: false };
+  });
+  t.mock.method(SessionStateStore.prototype, "listSessions", () => [{ id: "turn", model: switches ? "next" : "old", isRunning: true }]);
+  t.mock.method(SessionStateStore.prototype, "getSessionModelConfig", () => ({ model: "old" }));
+  t.mock.method(SessionStateStore.prototype, "getRecordedModelState", () => ({ model: "old" }));
+  const server = new RemoteAgentServer({
+    port: 0, host: "127.0.0.1", customToken: "turn", allowLocalhostBypass: false, enableWanAutoStart: false,
+  });
+  const { port } = await server.start();
+  t.after(() => server.stop());
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=turn`);
+  t.after(() => ws.terminate());
+  await once(ws, "open");
+  const base = `http://127.0.0.1:${port}/api/sessions/turn`;
+  const headers = { Authorization: "Bearer turn", "Content-Type": "application/json", Connection: "close" };
+  const detail = async () => (await (await fetch(base, { headers })).json() as {
+    session: { isRunning: boolean; model: string; pendingModel?: { model: string; switching?: boolean } };
+  }).session;
+  const post = (path: string, data: unknown) =>
+    fetch(`${base}/${path}`, { method: "POST", headers, body: JSON.stringify(data) });
+  assert.equal((await (await post("config", { model: "next" })).json() as { queued: boolean }).queued, true);
+  bridge.emit("session_event", { sessionId: "turn", event: { type: "session.idle", agentId: "child" } });
+  assert.equal((await detail()).pendingModel?.switching, undefined);
+  busy = false;
+  bridge.emit("session_event", { sessionId: "turn", event: { type: "session.idle" } });
+  await refreshing.promise;
+  const applying = await detail();
+  assert.equal(applying.isRunning, false);
+  assert.equal(applying.pendingModel?.model, "next");
+  assert.equal(applying.pendingModel?.switching, true);
+  assert.equal((await post("message", { prompt: "too soon" })).status, 409);
+  assert.equal(switches, 0);
+  const notice = notification(ws, "model_switch_notice");
+  ready.resolve();
+  assert.equal((await notice).applied, true);
+  const applied = await detail();
+  assert.equal(applied.model, "next");
+  assert.equal(applied.pendingModel, undefined);
+  assert.equal(switches, 1);
+});
+
+it("reports Desktop's final verdict even after the phone gets a pending response", async (t) => {
+  const target = { model: "new" };
+  const catalog = { models: [{ id: "old" }, { id: target.model, name: "New" }] };
+  let answer = deferred<Record<string, unknown>>();
+  let started = deferred<void>();
+  t.mock.method(DesktopAppBridge.prototype, "start", () => {});
+  t.mock.method(DesktopAppBridge.prototype, "isConnected", () => true);
+  t.mock.method(DesktopAppBridge.prototype, "isSessionBusy", () => false);
+  t.mock.method(DesktopAppBridge.prototype, "listModels", async () => catalog);
+  t.mock.method(DesktopAppBridge.prototype, "listSessionModels", async () => catalog);
+  t.mock.method(DesktopAppBridge.prototype, "request", async (payload: Record<string, unknown>) => {
+    assert.equal(payload.type, "set_session_model");
+    started.resolve();
+    return answer.promise;
+  });
+  t.mock.method(SessionStateStore.prototype, "getSessionModelConfig", () => ({ model: "old" }));
+  t.mock.method(SessionStateStore.prototype, "getRecordedModelState", () => ({ model: "old" }));
+  const server = new RemoteAgentServer({
+    port: 0, host: "127.0.0.1", customToken: "pending-switch", allowLocalhostBypass: false, enableWanAutoStart: false,
+  });
+  const { port } = await server.start();
+  t.after(() => server.stop());
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=pending-switch`);
+  t.after(() => ws.terminate());
+  await once(ws, "open");
+  const check = async (session: string, result: Record<string, unknown>, event: string) => {
+    started = deferred<void>();
+    answer = deferred<Record<string, unknown>>();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const request = fetch(`http://127.0.0.1:${port}/api/sessions/${session}/config`, {
+      method: "POST", headers: { Authorization: "Bearer pending-switch", "Content-Type": "application/json", Connection: "close" },
+      body: JSON.stringify(target),
+    });
+    await started.promise;
+    t.mock.timers.tick(51_000);
+    t.mock.timers.reset();
+    const response = await request;
+    assert.equal(response.status, 202);
+    assert.equal((await response.json() as { switching: boolean }).switching, true);
+    const notice = notification(ws, event);
+    answer.resolve(result);
+    const data = await notice;
+    assert.equal(data.sessionId, session);
+    return data;
+  };
+  const success = await check("ok", { type: "session_model_result", ...target }, "model_switch_notice");
+  assert.equal(success.applied, true);
+  const refusal = { type: "session_model_change_rejected", message: "Cancelled" };
+  assert.match(String((await check("cancel", refusal, "model_switch_failed")).error), /Cancelled/);
+  const compact = await check("big", { ...refusal, message: "Too large", compaction: {} }, "model_switch_notice");
+  assert.equal(compact.applied, false);
+  assert.match(String(compact.message), /\/compact/);
 });
 
 it("compacts a conversation too large for the chosen model with the next message, as the desktop picker does", async (t) => {

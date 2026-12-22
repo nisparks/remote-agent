@@ -37,7 +37,7 @@ const catalog = normalizeDesktopCatalog({
   },
 });
 const manual: ModelSelection = { model: "manual-model", reasoningEffort: "xhigh", contextTier: "long_context" };
-type Session = ModelSelection & { id?: string; mode?: SessionMode; pendingModel?: ModelSelection };
+type Session = ModelSelection & { id?: string; mode?: SessionMode; isRunning?: boolean; pendingModel?: ModelSelection & { switching?: boolean } };
 type ConfigPatch = ModelSelection & { mode?: SessionMode; prompt?: string; deliveryMode?: string; attachments?: unknown[] };
 type HarnessOptions = { prefs?: Partial<DesktopModelPreferences>; layout?: boolean; liveLoaders?: boolean };
 
@@ -115,7 +115,7 @@ function harness(initial: Session = manual, modelCatalog = catalog, options: Har
   vm.runInContext(source.replace(/\ninit\(\);\s*$/, "") + `
     apiFetch = testRequest;
     showToast = testToast;
-    renderSessionHeader = () => { renderModelControls(); renderSessionModeControl(); };
+    renderSessionHeader = () => { renderModelControls(); renderSessionModeControl(); renderStopControl(); };
     scheduleActiveSessionRefresh = () => {};
     scheduleSessionsListRefresh = () => {};
     schedulePrefetchTopSessions = () => {};
@@ -348,6 +348,92 @@ describe("mobile Copilot Fusion controls", () => {
     assert.equal(ui.el("sessionFusionToggle").attributes.get("aria-checked"), "false");
     assert.equal(ui.el("sessionContextTierSelect").value, "long_context");
     assert.match(ui.toasts.at(-1)!, /Desktop refused/);
+  });
+
+  it("keeps the requested model visible through refreshes and ignores detail older than its confirmation", async () => {
+    const ui = harness();
+    let confirm!: (result: Record<string, unknown>) => void;
+    let finishDetail!: (result: unknown) => void;
+    ui.control.respond = () => new Promise((resolve) => { confirm = resolve; });
+    ui.control.fetch = () => new Promise((resolve) => { finishDetail = resolve; });
+    const picker = ui.el("sessionModelSelect");
+    const changing = picker.dispatch("change", "older-model");
+    assert.equal(ui.selection().model, manual.model, "the session still runs its confirmed model");
+    ui.select(manual);
+    assert.equal(picker.value, "older-model");
+    assert.equal(picker.disabled, true);
+    assert.match(ui.el("sessionModelCatalogStatus").textContent, /switching/i);
+    ui.el("promptInput").value = "wait for the new model";
+    await ui.el("sendPromptBtn").dispatch("click");
+    assert.equal(ui.requests.length, 1);
+    assert.equal(ui.el("promptInput").value, "wait for the new model");
+    const detail = ui.fetchDetail();
+    confirm({ ok: true, model: "older-model", contextTier: "default" });
+    await changing;
+    finishDetail({ session: { id: "session-one", ...manual } });
+    await detail;
+    assert.equal(ui.selection().model, "older-model");
+    assert.equal(picker.value, "older-model");
+    assert.equal(picker.disabled, false);
+    assert.equal(ui.cached(), undefined);
+  });
+
+  it("unlocks the original model on a late refusal even if a refresh already showed the switch", async () => {
+    const ui = harness({ ...manual, pendingModel: { model: "older-model", switching: true } });
+    const picker = ui.el("sessionModelSelect");
+    assert.equal(picker.disabled, true);
+    ui.event({ type: "model_switch_failed", sessionId: "session-one", error: "Cancelled by the runtime" });
+    assert.equal(picker.disabled, false);
+    assert.equal(picker.value, manual.model);
+    assert.match(ui.toasts.at(-1)!, /Cancelled by the runtime/);
+  });
+
+  it("keeps Stop pending for the root only and separates idle from a queued model change", async () => {
+    const ui = harness({ ...manual, isRunning: true, pendingModel: { model: "older-model" } });
+    const button = ui.el("abortSessionBtn");
+    const status = ui.el("sessionModelCatalogStatus");
+    const idle = (agentId?: string) => ui.event({ type: "session_event", sessionId: "session-one", event: { type: "session.idle", agentId } });
+    let finish!: (result: unknown) => void;
+    let stops = 0;
+    ui.control.fetch = (url) => {
+      assert.equal(url, "/api/sessions/session-one/abort");
+      stops++;
+      return new Promise((resolve) => { finish = resolve; });
+    };
+    assert.equal(status.textContent, "Applies after this turn");
+    const request = button.dispatch("click");
+    ui.render();
+    assert.equal(button.disabled, true);
+    assert.match(button.textContent, /Stopping/);
+    await button.dispatch("click");
+    assert.equal(stops, 1);
+    idle("child");
+    assert.equal(ui.selection().isRunning, true);
+    idle();
+    assert.match(status.textContent, /Waiting for Desktop/);
+    finish({ ok: true });
+    await request;
+    assert.equal(button.style.display, "none");
+    assert.match(ui.toasts.at(-1)!, /stopped/);
+    assert.equal(ui.el("sessionModelSelect").value, "older-model");
+    assert.equal(ui.selection().model, manual.model);
+  });
+
+  it("keeps Stop available on refusal without leaking delayed errors to a different desktop", async () => {
+    const running = { ...manual, isRunning: true };
+    const ui = harness(running);
+    const stop = ui.el("abortSessionBtn");
+    ui.control.fetch = async () => ({ ok: false });
+    await stop.dispatch("click");
+    assert.match(ui.toasts[0], /didn't accept/);
+    assert.equal(stop.disabled, false);
+    assert.equal(stop.style.display, "inline-flex");
+    ui.control.fetch = async () => { throw new Error("Disconnected"); };
+    const pending = stop.dispatch("click");
+    ui.select(running, "session-one", "other");
+    assert.equal(stop.disabled, false);
+    await pending;
+    assert.equal(ui.toasts.length, 1);
   });
 
   it("doesn't guess a manual model when opening a session on Fusion", async () => {

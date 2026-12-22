@@ -9,7 +9,30 @@ import { RemoteAgentServer } from "../src/server.js";
 
 type Reply = Record<string, unknown>;
 
-it("reconnects to Desktop after the first WebSocket handshake fails", { timeout: 10_000 }, async (t) => {
+it("confirms Stop only when the requested root session goes idle", async (t) => {
+  const bridge = new DesktopAppBridge();
+  const sent: Reply[] = [];
+  t.mock.method(bridge, "sendRaw", (message: Reply) => { sent.push(message); return true; });
+  let stopped = false;
+  const stopping = bridge.abortSession("target").then(() => { stopped = true; });
+  assert.equal(sent[0].type, "abort_session");
+  assert.equal(sent[0].session_id, "target");
+  const idle = (session_id: string, agentId?: string) =>
+    bridge.emit("desktop_message", { type: "session_event", session_id, event: { type: "session.idle", agentId } });
+  idle("other");
+  idle("target", "child");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stopped, false);
+  idle("target");
+  await stopping;
+  assert.equal(stopped, true);
+  assert.equal(sent.length, 1);
+  const disconnected = bridge.abortSession("target");
+  bridge.emit("disconnected");
+  await assert.rejects(disconnected, /disconnected before confirmation/);
+});
+
+it("reconnects after a failed handshake and releases an unconfirmed model switch on disconnect", { timeout: 10_000 }, async (t) => {
   const http = createServer();
   const desktop = new WebSocketServer({ noServer: true });
   let attempts = 0;
@@ -21,6 +44,7 @@ it("reconnects to Desktop after the first WebSocket handshake fails", { timeout:
         if (request.type === "send_message") {
           ws.send(JSON.stringify({ type: "session_message_sent", request_id: request.request_id, message_id: "after-reconnect" }));
         }
+        if (request.type === "set_session_model") ws.close();
       });
     });
   });
@@ -44,6 +68,7 @@ it("reconnects to Desktop after the first WebSocket handshake fails", { timeout:
   assert.equal(result.confirmed, true);
   assert.equal(result.messageId, "after-reconnect");
   assert.equal(attempts, 2);
+  await assert.rejects(bridge.setSessionModel("s", { model: "other" }), /disconnected before confirming the model/);
 });
 
 it("reports whether the desktop app took a message", async (t) => {
@@ -92,6 +117,17 @@ it("tells phones when the desktop app refuses or can't confirm a message", async
     body: JSON.stringify({ prompt }),
   });
   const broadcastFor = (type: string, id: unknown) => broadcasts.find((m) => m.type === type && m.steeringItemId === id);
+
+  const stop = () => fetch(`http://127.0.0.1:${port}/api/sessions/delivery-session/abort`, {
+    method: "POST", headers: { Authorization: "Bearer message-delivery-fixture" },
+  });
+  const disconnected = await stop();
+  assert.equal(disconnected.status, 502);
+  assert.match(await disconnected.text(), /not connected/);
+  t.mock.method(DesktopAppBridge.prototype, "abortSession", async () => { throw new Error("Timed out waiting for Desktop response"); });
+  const timeout = await stop();
+  assert.equal(timeout.status, 504);
+  assert.match(await timeout.text(), /hasn't confirmed/);
 
   outcome = async () => { throw new Error("not found: session delivery-session"); };
   const refused = await send("refused");

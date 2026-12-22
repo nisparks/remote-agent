@@ -221,6 +221,8 @@ export interface RemoteSessionSummary {
     contextTier?: string;
     autoTier?: string;
     compactsConversation?: boolean;
+    /** Desktop is still loading or applying the selection; this isn't a mid-turn queue. */
+    switching?: boolean;
     /** The app is compacting the conversation for this change now; held messages run once it applies. */
     compacting?: boolean;
   };

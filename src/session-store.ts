@@ -837,19 +837,19 @@ export class SessionStateStore {
   }
 
   /** A session's persisted model selection in data.db, however old the session. Null when it isn't there. */
-  getSessionModelConfig(sessionId: string): { model?: string; reasoningEffort?: string; contextTier?: string } | null {
+  getSessionModelConfig(sessionId: string): { model?: string; reasoningEffort?: string; contextTier?: string; currentTokens?: number } | null {
     try {
       if (!fs.existsSync(DATA_DB_PATH)) return null;
       const db = new DatabaseSync(DATA_DB_PATH, { open: true, readOnly: true });
       try {
-        const row = db
-          .prepare("SELECT model, reasoning_effort, context_tier FROM sessions WHERE id = ?")
-          .get(sessionId) as { model?: string | null; reasoning_effort?: string | null; context_tier?: string | null } | undefined;
+        // Older Desktop schemas don't have context_current_tokens. The model is still usable.
+        const row = db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId);
         if (!row) return null;
         return {
-          model: row.model || undefined,
-          reasoningEffort: row.reasoning_effort || undefined,
-          contextTier: row.context_tier || undefined,
+          model: typeof row.model === "string" && row.model || undefined,
+          reasoningEffort: typeof row.reasoning_effort === "string" && row.reasoning_effort || undefined,
+          contextTier: typeof row.context_tier === "string" && row.context_tier || undefined,
+          currentTokens: typeof row.context_current_tokens === "number" ? row.context_current_tokens : undefined,
         };
       } finally {
         db.close();
@@ -2279,12 +2279,12 @@ export class SessionStateStore {
               subAgentsByAgentId.set(evAgentId, sa);
               subAgentsByName.set(evAgentId, sa);
             }
-          } else if (type === "subagent.completed") {
+          } else if (type === "subagent.completed" || type === "subagent.failed") {
             const callId = String(data.toolCallId || "");
             const sa =
               subAgentsByCallId.get(callId) || (evAgentId ? subAgentsByAgentId.get(evAgentId) : undefined);
             if (sa) {
-              sa.status = "completed";
+              sa.status = type === "subagent.failed" ? "failed" : "completed";
               sa.completedAt = timestamp;
               if (typeof data.model === "string") sa.model = data.model;
               if (typeof data.totalToolCalls === "number") sa.totalToolCalls = data.totalToolCalls;
@@ -2410,7 +2410,7 @@ export class SessionStateStore {
                   tc.subAgent = sa;
                   if (tc.toolName === "read_agent" && resultContent) {
                     sa.resultPreview = resultContent.slice(0, 1000);
-                    sa.status = "completed";
+                    if (sa.status !== "failed") sa.status = "completed";
                     if (!sa.completedAt) sa.completedAt = timestamp;
                   }
                 }

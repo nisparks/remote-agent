@@ -790,11 +790,14 @@ function handleLiveWsMessage(msg) {
   } else if (msg.type === "session_permission_updated") {
     if (typeof msg.sessionId === "string") applyPermissionModeConfirmation(msg.sessionId, msg.permissionMode);
   } else if (msg.type === "model_switch_failed") {
+    clearFailedModelSwitch(msg.sessionId);
     if (msg.sessionId === state.activeSessionId) {
       showToast(`Couldn't change the model: ${msg.error}`, "error", 8000);
       scheduleActiveSessionRefresh(300);
     }
   } else if (msg.type === "model_switch_notice") {
+    sessionConfigRevision++;
+    state.sessionCache.delete(msg.sessionId);
     if (msg.sessionId === state.activeSessionId) {
       showToast(msg.message, msg.applied ? "ok" : "warn", 10000);
       if (msg.applied) void loadSessionModelCatalog(state.activeSessionId, true);
@@ -842,6 +845,7 @@ function handleLiveWsMessage(msg) {
     renderSessionsList();
   } else if (msg.type === "sessions_updated") {
     scheduleSessionsListRefresh(150);
+    if (state.activeSession?.pendingModel?.switching) scheduleActiveSessionRefresh(300);
   } else if (msg.type === "steering_queued") {
     if (msg.sessionId === state.activeSessionId && msg.steeringItem) {
       const exists = state.pendingSteering.some((x) => x.id === msg.steeringItem.id || x.prompt === msg.steeringItem.prompt);
@@ -900,7 +904,18 @@ function handleLiveWsMessage(msg) {
     if (!event.agentId && evType === "session.idle" && compactingSessions.delete(modelControlKey())) {
       renderModelCatalogStatus();
     }
+    if (!event.agentId && ["assistant.turn_start", "user.message", "session.idle"].includes(evType)) {
+      const running = evType !== "session.idle";
+      const session = state.activeSession;
+      if (session?.id === sessionId && session.isRunning !== running) {
+        sessionConfigRevision++;
+        session.isRunning = running;
+        session.activityStatus = running ? "busy" : "idle";
+        renderSessionHeader();
+      }
+    }
     if (!event.agentId && evType === "session.model_change") {
+      sessionConfigRevision++;
       scheduleActiveSessionRefresh(800);
       return;
     }
@@ -1035,7 +1050,7 @@ window.__onAppResume = ensureLiveConnectionOnWake;
 window.__onNetworkChanged = () => reconnectNow("network");
 
 // --- Data Loading & Instant Client Cache ---
-let sessionModeRevision = 0;
+let sessionConfigRevision = 0;
 let prefetchScheduled = false;
 function schedulePrefetchTopSessions() {
   if (prefetchScheduled) return;
@@ -1049,9 +1064,9 @@ function schedulePrefetchTopSessions() {
       if (conn.state !== "online") break;
       try {
         const peer = state.activePeerId;
-        const modeRevision = sessionModeRevision;
+        const revision = sessionConfigRevision;
         const data = await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}`);
-        if (state.activePeerId !== peer || sessionModeRevision !== modeRevision) continue;
+        if (state.activePeerId !== peer || sessionConfigRevision !== revision) continue;
         state.sessionCache.set(s.id, {
           ...data,
           cachedAt: Date.now(),
@@ -1393,11 +1408,11 @@ function familySignature(sessions, sessionId) {
 
 async function loadSessionsList(autoSelectFirst = true) {
   const peer = state.activePeerId;
-  const modeRevision = sessionModeRevision;
+  const revision = sessionConfigRevision;
   try {
     const data = await apiFetch("/api/sessions");
     if (state.activePeerId !== peer) return;
-    if (sessionModeRevision !== modeRevision) {
+    if (sessionConfigRevision !== revision) {
       scheduleSessionsListRefresh(150);
       return;
     }
@@ -1607,11 +1622,11 @@ function loadSessionDetail(sessionId, scrollBottom = false) {
 
 async function fetchSessionDetail(sessionId, scrollBottom) {
   const peer = state.activePeerId;
-  const modeRevision = sessionModeRevision;
+  const revision = sessionConfigRevision;
   try {
     const data = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
     if (state.activePeerId !== peer) return;
-    if (sessionModeRevision !== modeRevision) {
+    if (sessionConfigRevision !== revision) {
       if (state.activeSessionId === sessionId) scheduleActiveSessionRefresh(150);
       return;
     }
@@ -1691,9 +1706,21 @@ let sessionModelCatalog = null;
 const catalogSignature = (c) =>
   JSON.stringify([c?.models || [], c?.autoTiers || [], c?.defaultAutoTier || "", c?.picker || null, c?.stale]);
 const rememberedModelSelections = new Map();
-const modelConfigRequests = new Set();
+const modelConfigRequests = new Map();
+const stoppingSessions = new Set();
 const modelControlKey = () => JSON.stringify([state.activePeerId || "", state.activeSessionId]);
 const sessionModeRequests = new Map();
+
+function clearFailedModelSwitch(sessionId) {
+  // A detail refresh may already have copied the in-flight selection into the session.
+  sessionConfigRevision++;
+  const active = state.activeSession?.id === sessionId ? state.activeSession : null;
+  const listed = state.sessions.find((session) => session.id === sessionId);
+  for (const session of [active, listed, state.sessionCache.get(sessionId)?.session]) {
+    if (session?.pendingModel?.switching) delete session.pendingModel;
+  }
+  if (active) renderModelControls();
+}
 
 // --- Slash commands: the session's runtime commands and skills, run the way the desktop composer runs them ---
 const sessionCommandLists = new Map();
@@ -1829,7 +1856,7 @@ function openCommandOutput(title, text) {
 }
 
 function applySessionModeConfirmation(sessionId, mode) {
-  sessionModeRevision++;
+  sessionConfigRevision++;
   if (state.activeSession?.id === sessionId) state.activeSession.mode = mode;
   const listed = state.sessions.find((session) => session.id === sessionId);
   if (listed) listed.mode = mode;
@@ -1859,7 +1886,7 @@ async function updateSessionMode(mode) {
   }
   const request = { mode, latestMode: null };
   sessionModeRequests.set(key, request);
-  sessionModeRevision++;
+  sessionConfigRevision++;
   renderSessionModeControl();
   try {
     const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/mode`, {
@@ -1883,7 +1910,7 @@ async function updateSessionMode(mode) {
     if (modelControlKey() === key) showToast(`Couldn't change the mode: ${error.message}`, "error", 7000);
   } finally {
     sessionModeRequests.delete(key);
-    sessionModeRevision++;
+    sessionConfigRevision++;
     if (modelControlKey() === key) {
       renderSessionHeader();
       scheduleActiveSessionRefresh(150);
@@ -1933,7 +1960,7 @@ function applyPermissionModeConfirmation(sessionId, permissionMode) {
   ].filter(Boolean);
   if (holders.every((holder) => JSON.stringify(holder.permissionMode ?? null) === signature)) return;
   // Like a mode change, this makes in-flight list/detail responses stale.
-  sessionModeRevision++;
+  sessionConfigRevision++;
   for (const holder of holders) holder.permissionMode = permissionMode;
   if (sessionId === state.activeSessionId) renderWorkspaceStatusBar();
   if (permissionModeView?.sessionId === sessionId) renderPermissionModeModal();
@@ -2346,20 +2373,23 @@ function renderModelCatalogStatus() {
     (sessionModelCatalogLoading?.sessionId === state.activeSessionId && sessionModelCatalogLoading?.host === host);
   const stale = catalog?.stale || sessionError || (modelCatalogHost === host && modelCatalogError);
   const pending = state.activeSession?.pendingModel;
+  const switching = modelConfigRequests.has(modelControlKey()) || pending?.switching;
   const compacting = compactingSessions.has(modelControlKey()) || Boolean(pending?.compacting);
-  el.textContent = loading ? "Refreshing options..." : !catalog ? "Options unavailable" : stale ? "Cached options"
+  el.textContent = switching ? "Switching model…" : loading ? "Refreshing options..." : !catalog ? "Options unavailable" : stale ? "Cached options"
     : compacting ? "Compacting conversation…"
-    : pending?.compactsConversation ? "Next message compacts first" : pending ? "Applies after this turn" : "";
-  el.title = sessionError || (modelCatalogHost === host && modelCatalogError) ||
+    : pending?.compactsConversation ? "Next message compacts first"
+    : pending ? (state.activeSession.isRunning === false ? "Waiting for Desktop…" : "Applies after this turn") : "";
+  el.title = switching ? "Waiting for Desktop to load the session and confirm the change." : sessionError || (modelCatalogHost === host && modelCatalogError) ||
     (stale ? "The desktop hasn't confirmed these options. They'll refresh on reconnect."
       : compacting
         ? "Desktop is compacting the conversation. This can take several minutes; the new model and any held messages follow."
       : pending?.compactsConversation
         ? "The conversation is too large for this model. Compact now, or your next message compacts it first; then the model changes."
+      : pending && state.activeSession.isRunning === false ? "Waiting for Desktop to apply the queued model."
       : pending ? "Steering joins the current turn; the new model and level take effect once the turn ends." : "");
   el.style.display = el.textContent ? "" : "none";
   const compactNow = document.getElementById("compactNowBtn");
-  if (compactNow) compactNow.hidden = !pending?.compactsConversation || compacting;
+  if (compactNow) compactNow.hidden = switching || !pending?.compactsConversation || compacting;
   renderModelRates();
 }
 
@@ -2586,12 +2616,12 @@ function renderModelControls() {
   const catalog = activeModelCatalog();
   const models = catalog?.models || [];
   // A change waiting for the current turn to end is what the session runs next, so show it.
-  const pending = s?.pendingModel || null;
+  const pending = modelConfigRequests.get(modelControlKey()) || s?.pendingModel || null;
   const sel = pending || s || {};
   const currentModel = sel.model || "auto";
   const isAuto = currentModel === "auto";
   const hasFusion = offersCopilotFusion(catalog);
-  const busy = modelConfigRequests.has(modelControlKey());
+  const busy = Boolean(pending?.switching);
   if (!busy) {
     rememberModelSelection(s);
     rememberModelSelection(pending);
@@ -2635,7 +2665,7 @@ function renderModelControls() {
   modelSel.innerHTML = html || `<option value="auto">Auto</option>`;
   modelSel.value = currentModel;
   modelSel.classList.toggle("pending", Boolean(pending));
-  modelSel.title = pending ? "Switches when the current turn ends" : "Model";
+  modelSel.title = pending ? "Pending model change" : "Model";
 
   const model = catalogModel(currentModel);
   const fusionToggle = document.getElementById("sessionFusionToggle");
@@ -2644,7 +2674,7 @@ function renderModelControls() {
     fusionToggle.setAttribute("aria-checked", String(isAuto));
     fusionToggle.classList.toggle("pending", Boolean(pending));
     fusionToggle.title = pending
-      ? "Switches when the current turn ends"
+      ? "Pending model change"
       : isAuto ? "Turn off Copilot Fusion and use a specific model" : "Let Copilot Fusion choose the models";
     // Sessions that publish no levels still accept plain Copilot Fusion; otherwise a usable level is needed.
     const tierIds = picker ? picker.autoTiers || [] : (catalog?.autoTiers || []).filter((t) => t.visible).map((t) => t.id);
@@ -3120,6 +3150,15 @@ function renderSessionsList() {
   });
 }
 
+function renderStopControl() {
+  const button = document.getElementById("abortSessionBtn");
+  if (!button) return;
+  const stopping = stoppingSessions.has(modelControlKey());
+  button.style.display = state.activeSession?.isRunning || stopping ? "inline-flex" : "none";
+  button.disabled = stopping;
+  button.textContent = stopping ? "Stopping…" : "Stop";
+}
+
 function renderSessionHeader() {
   const s = state.activeSession;
   if (!s) return;
@@ -3164,10 +3203,7 @@ function renderSessionHeader() {
   renderModelControls();
   void loadSessionModelCatalog(state.activeSessionId);
 
-  const abortBtn = document.getElementById("abortSessionBtn");
-  if (abortBtn) {
-    abortBtn.style.display = s.isRunning ? "inline-flex" : "none";
-  }
+  renderStopControl();
 
   // Update tab counts (show human-meaningful messages rather than raw tool sub-steps)
   const meaningfulTurns = state.turns.filter((t) => t.role === "user" || Boolean(t.content)).length;
@@ -6732,98 +6768,95 @@ function setupEventListeners() {
   const updateSessionConfig = async (patch) => {
     if (!state.activeSessionId) return;
     const sessionId = state.activeSessionId;
+    const peer = state.activePeerId;
     const requestKey = modelControlKey();
     const isCurrentSession = () => modelControlKey() === requestKey;
     const s = state.activeSession;
-    const before = s
-      ? { model: s.model, reasoningEffort: s.reasoningEffort, contextTier: s.contextTier, autoTier: s.autoTier, pendingModel: s.pendingModel }
-      : null;
-    const isModelChange = ["model", "reasoningEffort", "contextTier", "autoTier"].some((k) => patch[k] !== undefined);
-    if (isModelChange) {
-      if (modelConfigRequests.has(requestKey)) return;
-      rememberModelSelection(s);
-      rememberModelSelection(s?.pendingModel);
-      modelConfigRequests.add(requestKey);
-    }
-    if (s) {
-      Object.assign(s, patch);
-      if (isModelChange && s.pendingModel) s.pendingModel = { ...s.pendingModel, ...patch };
-      renderSessionHeader();
-    }
+    if (modelConfigRequests.has(requestKey) || s?.pendingModel?.switching) return;
+    rememberModelSelection(s);
+    rememberModelSelection(s?.pendingModel);
+    // Keep the requested choice separate from the confirmed session, even if a refresh replaces it.
+    const previous = s?.pendingModel || s;
+    modelConfigRequests.set(requestKey, {
+      model: previous?.model, reasoningEffort: previous?.reasoningEffort, contextTier: previous?.contextTier,
+      autoTier: previous?.autoTier, ...patch, switching: true,
+    });
+    renderModelControls();
     try {
-      // The desktop app validates and applies the switch; wait for its answer. Loading an idle session to
-      // confirm its Auto levels can take a while, and the server gives up well before this.
+      // A slow switch returns a pending selection; Desktop's final answer arrives over the live connection.
       const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/config`, {
         method: "POST",
         body: patch,
         timeoutMs: 90_000,
       });
-      if (isModelChange && state.activeSession && isCurrentSession()) {
+      if (state.activePeerId === peer) {
         const selection = {
-          model: result.model || patch.model || state.activeSession.model,
+          model: result.model || patch.model || previous?.model,
           reasoningEffort: result.reasoningEffort,
           contextTier: result.contextTier || "default",
           autoTier: result.autoTier,
         };
         const adjustments = Array.isArray(result.adjustments) ? result.adjustments : [];
+        const pending = result.queued ? { ...selection } : undefined;
+        if (pending && result.switching) pending.switching = true;
+        if (pending && result.compacting) pending.compacting = true;
+        if (pending && result.compactsConversation) pending.compactsConversation = true;
+        const sessions = [
+          isCurrentSession() ? state.activeSession : null,
+          state.sessions.find((session) => session.id === sessionId),
+          state.sessionCache.get(sessionId)?.session,
+        ];
+        for (const session of sessions) {
+          if (!session) continue;
+          if (!pending) Object.assign(session, selection);
+          session.pendingModel = pending;
+        }
+        if (!isCurrentSession()) return;
         rememberModelSelection(selection);
-        if (result.queued && result.compacting) {
+        if (pending?.switching) {
+          showToast(`Waiting for Desktop to confirm ${describeModelSelection(selection)}.`, "info", 8000);
+        } else if (pending?.compacting) {
           // The app is already compacting the conversation for this model; it takes over once that's done.
-          Object.assign(state.activeSession, before ? { ...before, mode: state.activeSession.mode } : {});
-          state.activeSession.pendingModel = { ...selection, compacting: true };
-          renderSessionHeader();
           showToast(
             `Desktop is still compacting the conversation for ${describeModelSelection(selection)}. It takes over once that's done.`,
             "info",
             8000
           );
-        } else if (result.queued && result.compactsConversation) {
+        } else if (pending?.compactsConversation) {
           // As in the desktop app: the conversation is too large for the model, so the next message
           // compacts it first and the model changes after that.
-          Object.assign(state.activeSession, before ? { ...before, mode: state.activeSession.mode } : {});
-          state.activeSession.pendingModel = { ...selection, compactsConversation: true };
-          renderSessionHeader();
           showToast(
             adjustments.length ? adjustments.join(" ")
               : `Send /compact (or your next message compacts it first), then ${describeModelSelection(selection)} takes over.`,
             "warn",
             10000
           );
-        } else if (result.queued) {
+        } else if (pending) {
           // The app applies it when the current turn ends; until then the session keeps its model.
-          Object.assign(state.activeSession, before ? { ...before, mode: state.activeSession.mode } : {});
-          state.activeSession.pendingModel = selection;
-          renderSessionHeader();
           showToast(
             [`${describeModelSelection(selection)} takes over when the current turn ends.`, ...adjustments].join(" "),
             "ok",
             6000
           );
         } else {
-          Object.assign(state.activeSession, selection, { pendingModel: undefined });
-          renderSessionHeader();
           showToast(
-            adjustments.length ? adjustments.join(" ") : `Model: ${describeModelSelection(state.activeSession)}`,
+            adjustments.length ? adjustments.join(" ") : `Model: ${describeModelSelection(selection)}`,
             adjustments.length ? "warn" : "ok"
           );
         }
       }
     } catch (err) {
-      if (state.activeSession && before && isCurrentSession()) {
-        Object.assign(state.activeSession, before);
-        renderSessionHeader();
-      }
-      const what = isModelChange ? "change the model" : "update the session";
-      if (isCurrentSession()) showToast(`Couldn't ${what}: ${err.message}`, "error", 7000);
+      if (state.activePeerId === peer && err.status) clearFailedModelSwitch(sessionId);
+      if (isCurrentSession()) showToast(`Couldn't change the model: ${err.message}`, "error", 7000);
     } finally {
-      if (isModelChange) {
-        modelConfigRequests.delete(requestKey);
-        if (isCurrentSession()) {
-          renderModelControls();
-          // The server now knows (and caches) whether this session really offers Fusion levels.
-          sessionModelCatalog = null;
-          void loadSessionModelCatalog(sessionId);
-        }
+      modelConfigRequests.delete(requestKey);
+      if (state.activePeerId === peer) sessionConfigRevision++;
+      if (isCurrentSession()) {
+        renderSessionHeader();
+        scheduleActiveSessionRefresh(300);
+        // The server now knows (and caches) whether this session really offers Fusion levels.
+        sessionModelCatalog = null;
+        void loadSessionModelCatalog(sessionId);
       }
     }
   };
@@ -6870,11 +6903,26 @@ function setupEventListeners() {
   document.getElementById("modelRatesUnitUsd")?.addEventListener("click", () => setModelRatesUnit("usd"));
 
   document.getElementById("abortSessionBtn")?.addEventListener("click", async () => {
-    if (!state.activeSessionId) return;
-    await apiFetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/abort`, {
-      method: "POST",
-    });
-    scheduleActiveSessionRefresh(300);
+    const sessionId = state.activeSessionId;
+    const key = modelControlKey();
+    if (!sessionId || !state.activeSession?.isRunning || stoppingSessions.has(key)) return;
+    stoppingSessions.add(key);
+    renderStopControl();
+    try {
+      const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/abort`, {
+        method: "POST", timeoutMs: 25_000,
+      });
+      if (!result.ok) throw new Error("Desktop didn't accept the stop request.");
+      if (key === modelControlKey()) showToast("Current turn stopped.", "ok");
+    } catch (err) {
+      if (key === modelControlKey()) showToast(`Couldn't confirm Stop: ${err.message}`, "error", 8000);
+    } finally {
+      stoppingSessions.delete(key);
+      if (key === modelControlKey()) {
+        renderStopControl();
+        scheduleActiveSessionRefresh(100);
+      }
+    }
   });
 
   // File / Camera attachment input
@@ -6898,6 +6946,10 @@ function setupEventListeners() {
     if ((!rawPrompt && state.stagedAttachments.length === 0) || !state.activeSessionId) return;
     if (sessionModeRequests.has(modelControlKey())) {
       showToast("Wait for the desktop to confirm the mode before sending.", "warn");
+      return;
+    }
+    if (modelConfigRequests.has(modelControlKey()) || state.activeSession?.pendingModel?.switching) {
+      showToast("Wait for Desktop to confirm the model change before sending.", "warn");
       return;
     }
     document.getElementById("slashCommandMenu")?.setAttribute("hidden", "");

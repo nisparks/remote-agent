@@ -1940,6 +1940,9 @@ img.desktop-window-image {
   .topbar-title {
     font-size: 14px;
   }
+  #abortSessionBtn {
+    min-height: 40px;
+  }
   .mode-select {
     padding: 4px 6px;
     font-size: 11px;

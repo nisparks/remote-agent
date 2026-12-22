@@ -263,6 +263,19 @@ it("preserves multiple published results and the original assistant text in the 
   assert.deepEqual(store.getSessionConversationAndArtifacts(id).turns.map((t) => t.content), ["Original text", "one", "two"]);
 });
 
+it("retains a failed background agent as failed when its parent is still loaded", () => {
+  const id = "failed-agent";
+  writeEvents(id, [
+    { type: "subagent.started", data: { toolCallId: "old", executionMode: "background" } },
+    { type: "subagent.failed", data: { toolCallId: "old", totalToolCalls: 12 } },
+    { type: "subagent.started", data: { toolCallId: "running", executionMode: "background" } },
+  ]);
+  fs.writeFileSync(path.join(fakeHome, ".copilot", "session-state", id, `inuse.${process.pid}.lock`), "");
+  const { subAgents } = store.getSessionConversationAndArtifacts(id);
+  assert.deepEqual(subAgents.map((agent) => [agent.toolCallId, agent.status]), [["old", "failed"], ["running", "running"]]);
+  assert.equal(subAgents[0].totalToolCalls, 12);
+});
+
 it("marks where the conversation was compacted in the transcript", () => {
   const id = "compacted-session";
   writeEvents(id, [

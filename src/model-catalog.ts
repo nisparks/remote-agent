@@ -49,7 +49,9 @@ export interface CatalogModel {
   /** The desktop's "Context window" choices; empty unless the model has a distinct long-context tier. */
   contextTiers?: CatalogContextTier[];
   /** Limits needed when a session publishes new limits but omits pricing/window details. */
-  contextLimits?: { maxContextWindow?: number; maxOutputTokens?: number };
+  contextLimits?: { maxContextWindow?: number; maxOutputTokens?: number; promptTiers?: boolean };
+  /** Both windows explicitly quote the same token rates. */
+  flatRateLongContext?: boolean;
   /** Premium request multiplier, when the service publishes one. */
   multiplier?: number;
   /** The tag the desktop shows beside the name: "Research preview" or a multiplier such as "3x". */
@@ -205,7 +207,7 @@ function tierPrices(raw: Record<string, unknown>, contextMax?: number): TierPric
     inputPrice: finite(raw.inputPrice),
     outputPrice: finite(raw.outputPrice),
     cachePrice: finite(raw.cachePrice),
-    contextMax: finite(raw.contextMax) ?? contextMax,
+    contextMax: num(raw.maxPromptTokens) ?? finite(raw.contextMax) ?? contextMax,
   };
 }
 
@@ -224,11 +226,13 @@ function contextInfo(m: Record<string, unknown>): {
   const advertisesLong = Array.isArray(tiersRaw) && tiersRaw.map(String).includes("long_context");
   const maxWindow = finite(limits.max_context_window_tokens);
   const maxOutput = finite(limits.max_output_tokens);
-  const baseMax = prices ? finite(prices.contextMax) : undefined;
-  const longMax = longRaw ? finite(longRaw.contextMax) : undefined;
+  const baseMax = num(prices?.maxPromptTokens) ?? finite(prices?.contextMax);
+  const longMax = num(longRaw?.maxPromptTokens) ?? finite(longRaw?.contextMax);
   const longExceedsLimit = longMax !== undefined && longMax > (baseMax ?? maxWindow ?? 0);
   const base = tierPrices(prices ?? {}, maxWindow);
-  const defaultWindow = windowWithOutput(baseMax, maxOutput, maxWindow) ?? maxWindow;
+  // New catalogs publish the prompt limits directly. Older contextMax labels included output.
+  const defaultWindow = num(prices?.maxPromptTokens) ?? windowWithOutput(baseMax, maxOutput, maxWindow) ?? maxWindow;
+  const longWindow = num(longRaw?.maxPromptTokens) ?? windowWithOutput(longMax, maxOutput, longExceedsLimit ? undefined : maxWindow);
 
   const tiers: CatalogContextTier[] = [];
   const hasBasePrices = base.inputPrice !== undefined || base.outputPrice !== undefined || base.cachePrice !== undefined;
@@ -246,12 +250,10 @@ function contextInfo(m: Record<string, unknown>): {
     tiers.push({
       id: "long_context",
       label: "Long context",
-      contextLabel: contextSizeLabel(windowWithOutput(longMax, maxOutput, longExceedsLimit ? undefined : maxWindow)),
+      contextLabel: contextSizeLabel(longWindow),
     });
   }
-  const contextLabel = contextSizeLabel(
-    windowWithOutput(longMax ?? baseMax, maxOutput, longExceedsLimit ? undefined : maxWindow) ?? defaultWindow ?? maxWindow
-  );
+  const contextLabel = contextSizeLabel(longWindow ?? defaultWindow);
   const distinct = tiers.some((t) => t.id === "long_context");
   let choices: CatalogContextTier[] = !distinct
     ? []
@@ -298,7 +300,7 @@ function tierRates(raw: Record<string, unknown>, batchSize: number | undefined):
 
 /**
  * The model's AI credit rates, as the desktop's model details price them. A separate long-context row
- * appears only when its rates differ; the default tier's `contextMax` is the prompt size that splits them.
+ * appears only when its rates differ; the default tier's prompt limit splits them.
  */
 function priceTiers(m: Record<string, unknown>): CatalogPriceTier[] | undefined {
   const prices = obj(m.billing).tokenPrices;
@@ -308,7 +310,7 @@ function priceTiers(m: Record<string, unknown>): CatalogPriceTier[] | undefined 
   const longRaw = isObj(prices.longContext) ? prices.longContext : undefined;
   const long = longRaw ? tierRates(longRaw, finite(longRaw.batchSize) ?? batchSize) : {};
   const split = Object.keys(long).length > 0 && RATE_KEYS.some((k) => long[k] !== base[k]);
-  const threshold = split ? finite(prices.contextMax) : undefined;
+  const threshold = split ? num(prices.maxPromptTokens) ?? finite(prices.contextMax) : undefined;
   const at = threshold !== undefined && threshold > 0 ? { threshold } : {};
   const tiers: CatalogPriceTier[] = [];
   if (Object.keys(base).length > 0) tiers.push({ id: "default", label: "Default context", ...at, ...base });
@@ -403,6 +405,9 @@ export function normalizeModel(raw: unknown): CatalogModel | null {
   const efforts = Array.isArray(effortsRaw) ? sortEfforts(effortsRaw.filter((e): e is string => typeof e === "string" && !!e)) : [];
   const defaultEffort = str(m.defaultReasoningEffort ?? m.default_reasoning_effort);
   const context = contextInfo(m);
+  const prices = obj(billing.tokenPrices);
+  const long = obj(prices.longContext);
+  const pricing = priceTiers(m);
   const multiplier = finite(billing.multiplier);
   const promo = enabled ? activePromo(billing.promo) : undefined;
   return {
@@ -423,11 +428,15 @@ export function normalizeModel(raw: unknown): CatalogModel | null {
     contextLimits: {
       maxContextWindow: finite(obj(obj(m.capabilities).limits).max_context_window_tokens),
       maxOutputTokens: finite(obj(obj(m.capabilities).limits).max_output_tokens),
+      promptTiers: num(prices.maxPromptTokens) !== undefined,
     },
+    flatRateLongContext: pricing?.length === 1 && pricing[0].id === "default" &&
+      pricing[0].input !== undefined && pricing[0].output !== undefined &&
+      finite(long.inputPrice) !== undefined && finite(long.outputPrice) !== undefined,
     multiplier,
     badge: id === AUTO_MODEL_ID ? undefined : multiplier !== undefined ? `${multiplier}x` : undefined,
     discountPercent: promo && promo.discountPercent > 0 ? promo.discountPercent : num(billing.discountPercent),
-    pricing: priceTiers(m),
+    pricing,
   };
 }
 
@@ -493,10 +502,13 @@ export function applySessionModels(account: ModelCatalog, raw: unknown, sessionI
     const enabled = has(raw, "policy") ? own.enabled : known.enabled;
     const billing = obj(raw.billing);
     const limits = obj(obj(raw.capabilities).limits);
+    const hasPrices = has(billing, "tokenPrices");
     const contextLimits = {
       maxContextWindow: finite(limits.max_context_window_tokens) ?? known.contextLimits?.maxContextWindow,
       maxOutputTokens: finite(limits.max_output_tokens) ?? known.contextLimits?.maxOutputTokens,
+      promptTiers: (hasPrices ? own : known).contextLimits?.promptTiers,
     };
+    const limitKey = contextLimits.promptTiers ? "maxPromptTokens" : "contextMax";
     // Session lists often carry limits but billing: {}. Merge the individual capability fields,
     // rather than treating that abbreviated reply as removal of every pricing-derived context tier.
     const context = contextInfo({
@@ -504,13 +516,13 @@ export function applySessionModels(account: ModelCatalog, raw: unknown, sessionI
         max_context_window_tokens: contextLimits.maxContextWindow,
         max_output_tokens: contextLimits.maxOutputTokens,
       } },
-      billing: { tokenPrices: has(billing, "tokenPrices") ? billing.tokenPrices : {
-        contextMax: known.contextWindow,
-        longContext: known.longContextWindow === undefined ? undefined : { contextMax: known.longContextWindow },
+      billing: { tokenPrices: hasPrices ? billing.tokenPrices : {
+        [limitKey]: known.contextWindow,
+        longContext: known.longContextWindow === undefined ? undefined : { [limitKey]: known.longContextWindow },
       } },
       supportedContextTiers: has(raw, "supportedContextTiers", "supported_context_tiers")
         ? raw.supportedContextTiers ?? raw.supported_context_tiers
-        : has(billing, "tokenPrices") ? undefined : known.contextTiers?.map((t) => t.id),
+        : hasPrices ? undefined : known.contextTiers?.map((t) => t.id),
     });
     models.push({
       ...known,
@@ -527,7 +539,7 @@ export function applySessionModels(account: ModelCatalog, raw: unknown, sessionI
       contextLabel: context.contextLabel ?? undefined, contextTiers: context.tiers, contextLimits,
       ...(has(billing, "multiplier") ? { multiplier: own.multiplier, badge: own.badge } : {}),
       ...(has(billing, "promo", "discountPercent") ? { discountPercent: own.discountPercent } : {}),
-      ...(has(billing, "tokenPrices") ? { pricing: own.pricing } : {}),
+      ...(hasPrices ? { pricing: own.pricing, flatRateLongContext: own.flatRateLongContext } : {}),
       ...(!enabled ? { discountPercent: undefined } : {}),
     });
   }
@@ -769,12 +781,12 @@ function nearestEffort(requested: string, model: CatalogModel): string | undefin
  * Turns a requested change (any subset of model, effort, context tier, Auto tier) into a complete
  * selection the desktop app accepts for the target model, following the desktop picker's rules: a new
  * model keeps the closest effort to the current one (its default when coming from Auto) and starts on
- * its default context unless long context was last chosen for it in the desktop. Values the target
+ * its default context unless remembered or needed to keep a large chat at the same rates. Values the target
  * model doesn't support are adjusted to the closest valid choice, and each adjustment is reported.
  */
 export function resolveModelSelection(
   catalog: ModelCatalog | null,
-  current: ModelSelection,
+  current: ModelSelection & { currentTokens?: number },
   patch: ModelSelection,
   prefs: Partial<Pick<DesktopModelPreferences, "effortByModel" | "contextTierByModel">> = {}
 ): ResolvedSelection {
@@ -874,6 +886,13 @@ export function resolveModelSelection(
   } else if (modelChanged || !current.model) {
     const remembered = prefs.contextTierByModel?.[modelId];
     selection.contextTier = remembered && model.contextTiers?.some((t) => t.id === remembered) ? remembered : "default";
+    if (!remembered && current.contextTier === "long_context" && current.model !== AUTO_MODEL_ID &&
+        model.flatRateLongContext && model.contextWindow && model.longContextWindow &&
+        current.currentTokens !== undefined && current.currentTokens > model.contextWindow &&
+        current.currentTokens <= model.longContextWindow) {
+      selection.contextTier = "long_context";
+      adjustments.push(`Kept long context because this conversation exceeds ${modelName}'s standard window. Both windows have the same token rates.`);
+    }
   } else {
     selection.contextTier = model.contextTiers?.some((t) => t.id === current.contextTier) ? current.contextTier : "default";
   }
