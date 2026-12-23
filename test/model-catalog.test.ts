@@ -9,6 +9,7 @@ import {
   listedAutoTiers,
   modelsFromAppState,
   normalizeDesktopCatalog,
+  normalizeModel,
   resolveModelSelection,
 } from "../src/model-catalog.js";
 
@@ -270,6 +271,34 @@ describe("model catalog", () => {
     assert.equal(withLevels.defaultAutoTier, "balance");
 
     assert.equal(applySessionModels(catalog, { type: "error" }), catalog, "unreadable lists leave the catalog alone");
+  });
+
+  it("keeps a custom provider's friendly name when the session list names it by its full id", () => {
+    // The desktop's `list_session_models` sends local-provider models twice: first a
+    // session-specific entry whose `name` is the full `providerId/model` id, then the
+    // account entry with the friendly name. The first must not clobber the friendly name.
+    const providerId = "2bb78142-6fae-43c9-8f3c-21c194b88930";
+    const id = `${providerId}/muse-glimmer-1.5-q8`;
+    const account = normalizeDesktopCatalog({
+      models: [{ id, name: "Muse Glimmer 1.5 30B Q8", providerId, supportedReasoningEfforts: ["low", "xhigh"] }],
+    });
+    const session = applySessionModels(account, {
+      models: [
+        { id, name: id, billing: { multiplier: 0 }, capabilities: { limits: { max_output_tokens: 32768, max_prompt_tokens: 229376 } } },
+        { id, name: "Muse Glimmer 1.5 30B Q8", providerId, supportedReasoningEfforts: ["low", "xhigh"] },
+      ],
+    });
+    const model = session.models[0];
+    assert.equal(model.name, "Muse Glimmer 1.5 30B Q8");
+    assert.equal(model.providerId, providerId, "the provider id still comes from the account entry");
+    assert.deepEqual(model.efforts, ["low", "xhigh"]);
+    assert.equal(model.contextLimits?.maxOutputTokens, 32768, "the session entry's limits still apply");
+  });
+
+  it("strips a provider prefix from a placeholder model name", () => {
+    assert.equal(normalizeModel({ id: "abc-123/muse-glimmer-1.5-q8", name: "abc-123/muse-glimmer-1.5-q8" })?.name, "muse-glimmer-1.5-q8");
+    assert.equal(normalizeModel({ id: "abc-123/muse-glimmer-1.5-q8" })?.name, "muse-glimmer-1.5-q8");
+    assert.equal(normalizeModel({ id: "gpt-6-sol", name: "gpt-6-sol" })?.name, "gpt-6-sol");
   });
 
   it("rejects unknown models, policy-disabled models, and unavailable Auto tiers", () => {

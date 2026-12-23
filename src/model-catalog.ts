@@ -410,9 +410,13 @@ export function normalizeModel(raw: unknown): CatalogModel | null {
   const pricing = priceTiers(m);
   const multiplier = finite(billing.multiplier);
   const promo = enabled ? activePromo(billing.promo) : undefined;
+  const rawName = str(m.name);
   return {
     id,
-    name: displayName(str(m.name) ?? id),
+    // A name that is just the catalog id is a placeholder, not a display name. For a
+    // `provider/model` id that would show the provider's GUID, so fall back to the
+    // provider's own model id instead.
+    name: rawName && rawName !== id ? displayName(rawName) : displayName(splitProviderModel(id)?.modelId ?? id),
     vendor: str(m.vendor),
     providerId,
     category: str(m.modelPickerCategory ?? m.model_picker_category),
@@ -526,7 +530,10 @@ export function applySessionModels(account: ModelCatalog, raw: unknown, sessionI
     });
     models.push({
       ...known,
-      name: has(raw, "name") ? own.name : known.name,
+      // A session list that names a model by its full catalog id (the desktop does
+      // this for custom-provider models) is using a placeholder; keep the account
+      // catalog's friendly name instead of showing the provider GUID.
+      name: has(raw, "name") && str(raw.name) !== own.id ? own.name : known.name,
       vendor: has(raw, "vendor") ? own.vendor : known.vendor,
       providerId: has(raw, "providerId", "provider_id") ? own.providerId : known.providerId,
       enabled,
