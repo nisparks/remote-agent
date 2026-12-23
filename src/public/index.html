@@ -38,9 +38,7 @@
           <option value="plan">Plan</option>
           <option value="autopilot">Autopilot</option>
         </select>
-        <button id="abortSessionBtn" class="btn btn-sm btn-danger" style="display: none;" title="Stop Current Turn">
-          <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
-        </button>
+        <button id="abortSessionBtn" class="btn btn-danger" style="display: none;" title="Stop Current Turn">Stop</button>
         <button id="nativeHubBtn" class="btn btn-sm btn-icon" style="display: none;" title="Connection Hub (LAN / WAN)">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
@@ -60,6 +58,7 @@
       <aside id="sessionsPanel" class="sessions-panel">
         <div class="panel-header">
           <div id="hostSwitcherStrip" class="host-switcher-strip"></div>
+          <button id="newSessionBtn" class="btn btn-primary new-session-button" type="button">+ New chat or project</button>
           <div id="quotaDrawerCard" class="quota-drawer-card" style="display: none;"></div>
           <input id="sessionSearchInput" type="search" class="search-input" placeholder="Search sessions, repos, @accounts..." />
           <div class="session-arrange-bar">
@@ -89,6 +88,9 @@
           <button class="view-tab" data-tab="artifacts">
             <span>Artifacts</span> <span id="artifactsTabCount" class="tab-count">0</span>
           </button>
+          <button class="view-tab" data-tab="panels">
+            <span>Panels</span> <span id="panelsTabCount" class="tab-count">0</span>
+          </button>
           <button class="view-tab" data-tab="reviews">
             <span>Review</span> <span id="reviewsTabCount" class="tab-count">0</span>
           </button>
@@ -98,7 +100,10 @@
         </nav>
 
         <!-- Sub-Agent & Background Job Hierarchy Bar (flex-shrink: 0 outside scroll pane so pills never squish) -->
-        <div id="agentHierarchyBar" class="agent-hierarchy-bar" style="display: none;"></div>
+        <div id="agentHierarchyBar" class="agent-hierarchy-bar" style="display: none;">
+          <select id="agentJumpSelect" aria-label="Jump to an agent" title="Jump to an agent" hidden></select>
+          <div id="agentHierarchyLinks" class="agent-hierarchy-links"></div>
+        </div>
 
         <!-- Tab 1: Live Conversation & Tool Stream -->
         <section id="tab-stream" class="tab-pane active">
@@ -110,11 +115,17 @@
           <div class="filter-bar">
             <button class="filter-chip active" data-filter="all">All</button>
             <button class="filter-chip" data-filter="image">Images</button>
+            <button class="filter-chip" data-filter="video">Video</button>
+            <button class="filter-chip" data-filter="audio">Audio</button>
             <button class="filter-chip" data-filter="3d">3D / CAD</button>
             <button class="filter-chip" data-filter="document">Docs</button>
             <button class="filter-chip" data-filter="data">Code &amp; Data</button>
           </div>
           <div id="artifactsGrid" class="artifacts-grid"></div>
+        </section>
+
+        <section id="tab-panels" class="tab-pane">
+          <div id="panelsContainer" class="desktop-panels"></div>
         </section>
 
         <!-- Tab 3: Git Diff & Mobile Review Comment Queue -->
@@ -162,12 +173,16 @@
         <div class="composer-bar">
           <div id="workspaceStatusBar" class="workspace-status-pills"></div>
           <div id="stagedAttachments" class="attachment-staging" style="display: none;"></div>
+          <div id="slashCommandMenu" class="slash-menu" role="listbox" aria-label="Slash commands" hidden></div>
           <div class="composer-box">
             <textarea
               id="promptInput"
               class="composer-textarea"
               rows="1"
-              placeholder="Delegate a task or steer this session..."
+              enterkeyhint="enter"
+              aria-describedby="composerSendHint"
+              aria-controls="slashCommandMenu"
+              placeholder="Delegate a task or steer this session... (/ for commands)"
             ></textarea>
             <div class="composer-toolbar">
               <div class="composer-toolbar-left" style="flex-wrap: wrap; gap: 6px;">
@@ -193,13 +208,19 @@
                   <option value="default">Standard ctx</option>
                   <option value="long_context">Long ctx</option>
                 </select>
+                <button id="sessionModelRatesBtn" type="button" class="composer-icon-btn" title="AI credit rates per model" aria-label="AI credit rates per model">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
+                </button>
+                <span id="sessionModelCatalogStatus" class="composer-context-text" role="status" style="display: none;"></span>
+                <button id="compactNowBtn" type="button" class="composer-chip-btn" title="Compact the conversation now, then change the model" hidden>Compact now</button>
                 <select id="deliveryModeSelect" class="composer-meta-select" title="Message delivery mode">
                   <option value="immediate">Steer now</option>
                   <option value="enqueue">Queue next</option>
                 </select>
                 <span id="contextMeterText" class="composer-context-text"></span>
               </div>
-              <button id="sendPromptBtn" class="composer-send-btn" title="Send message (Enter)">
+              <span id="composerSendHint" hidden>Enter adds a new line. Press Ctrl+Enter or use the send button to send.</span>
+              <button id="sendPromptBtn" class="composer-send-btn" title="Send message (Ctrl+Enter)" aria-label="Send message (Ctrl+Enter)">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
               </button>
             </div>
@@ -211,6 +232,127 @@
 
   <!-- Global Floating Login Approval Banner (z-index: 9999 so it appears even over Settings/QR or Image modals!) -->
   <div id="loginApprovalBanner" class="action-banner" style="display: none; position: fixed; top: calc(12px + var(--safe-top)); left: 12px; right: 12px; z-index: 9999; margin: 0; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.75); border-color: #58a6ff; background: #161b22;"></div>
+
+  <div id="newSessionModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="newSessionTitle">
+    <div class="modal-header">
+      <strong id="newSessionTitle">New chat or project</strong>
+      <button id="closeNewSessionBtn" class="btn btn-sm" type="button">Close</button>
+    </div>
+    <div class="modal-body new-session-body">
+      <form id="newSessionForm" class="new-session-form">
+        <p id="newSessionHost" class="new-session-help"></p>
+        <fieldset id="newSessionFields">
+          <label for="newSessionKind">Start a</label>
+          <select id="newSessionKind" class="search-input">
+            <option value="chat">Standalone chat</option>
+            <option value="project">Development project</option>
+          </select>
+          <div id="newProjectFields" hidden>
+            <label for="newProjectSource">Starting point</label>
+            <select id="newProjectSource" class="search-input">
+              <option value="blank">Blank local Git project</option>
+              <option value="existing">Existing desktop project</option>
+              <option value="clone">Clone a repository</option>
+              <option value="folder">Existing desktop folder</option>
+            </select>
+            <div id="newProjectExistingFields" hidden>
+              <label for="newProjectId">Desktop project</label>
+              <select id="newProjectId" class="search-input"></select>
+            </div>
+            <div id="newProjectCloneFields" hidden>
+              <label for="newProjectUrl">Repository</label>
+              <input id="newProjectUrl" class="search-input" placeholder="owner/repo or https://host/owner/repo" autocapitalize="none" spellcheck="false" maxlength="2048" />
+              <label for="newProjectAccount">GitHub account</label>
+              <select id="newProjectAccount" class="search-input">
+                <option value="">Desktop default account</option>
+              </select>
+            </div>
+            <div id="newProjectFolderFields" hidden>
+              <label for="newProjectPath">Folder path on this desktop</label>
+              <input id="newProjectPath" class="search-input" placeholder="Absolute desktop folder path" autocapitalize="none" spellcheck="false" maxlength="2048" />
+            </div>
+          </div>
+          <label id="newSessionNameLabel" for="newSessionName">Name (optional)</label>
+          <input id="newSessionName" class="search-input" maxlength="100" placeholder="What are you working on?" />
+          <label for="newSessionPermissionMode">Tool permissions</label>
+          <select id="newSessionPermissionMode" class="search-input" required>
+            <option value="">Choose tool permissions</option>
+            <option value="manual">Always ask</option>
+            <option value="allow-all">Approve all</option>
+          </select>
+          <p id="newSessionPermissionHelp" class="new-session-help"></p>
+          <p id="newSessionHelp" class="new-session-help"></p>
+        </fieldset>
+        <div id="newSessionStatus" class="new-session-status" role="status" aria-live="polite"></div>
+        <button id="createSessionBtn" class="btn btn-primary" type="submit">Create chat</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="permissionModeModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="permissionModeTitle">
+    <div class="modal-header">
+      <strong id="permissionModeTitle">Tool permissions</strong>
+      <button id="closePermissionModeBtn" class="btn btn-sm" type="button">Close</button>
+    </div>
+    <div class="modal-body new-session-body">
+      <form id="permissionModeForm" class="new-session-form">
+        <p id="permissionModeSession" class="new-session-help"></p>
+        <section id="repositoryTrustPanel" class="repository-trust-panel" hidden>
+          <strong id="repositoryTrustTitle">Repository trust</strong>
+          <p id="repositoryTrustDescription" class="new-session-help"></p>
+          <details id="repositoryTrustReview">
+            <summary>Review current repository configuration</summary>
+            <pre id="repositoryTrustSnapshot"></pre>
+          </details>
+          <div id="repositoryTrustDecision" hidden>
+            <p class="new-session-help">Files in a repository, including agent instructions, can direct Copilot to run commands. Trust is persistent: current and future configuration, hooks, and extensions can run code without review across all repository environments. Revoking app trust does not revoke plugin or MCP server folder trust.</p>
+            <label class="repository-trust-consent"><input id="repositoryTrustConsent" type="checkbox" /> I trust this repository and its future changes.</label>
+            <button id="acceptRepositoryTrustBtn" class="btn btn-primary" type="button" disabled>Trust repository and future changes</button>
+          </div>
+          <p id="repositoryTrustStatus" class="new-session-status" role="status" aria-live="polite"></p>
+          <button id="refreshRepositoryTrustBtn" class="btn btn-sm" type="button">Refresh trust review</button>
+        </section>
+        <fieldset id="permissionModeFields">
+          <legend class="permission-mode-legend">How this session handles tool, file and URL requests</legend>
+          <div id="permissionModeOptions" class="permission-mode-options"></div>
+        </fieldset>
+        <div id="permissionModeStatus" class="new-session-status" role="status" aria-live="polite"></div>
+        <button id="applyPermissionModeBtn" class="btn btn-primary" type="submit">Apply</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="commandOutputModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="commandOutputTitle">
+    <div class="modal-header">
+      <strong id="commandOutputTitle">Command</strong>
+      <button id="closeCommandOutputBtn" class="btn btn-sm" type="button">Close</button>
+    </div>
+    <div class="modal-body command-output-body">
+      <pre id="commandOutputText" class="command-output"></pre>
+    </div>
+  </div>
+
+  <div id="modelRatesModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modelRatesTitle">
+    <div class="modal-header">
+      <strong id="modelRatesTitle">AI credit rates</strong>
+      <button id="closeModelRatesBtn" class="btn btn-sm" type="button">Close</button>
+    </div>
+    <div class="modal-body rates-body">
+      <div class="rates-panel">
+        <div class="rates-toolbar">
+          <p id="modelRatesSource" class="rates-help" role="status"></p>
+          <div class="rates-units" role="group" aria-label="Show rates in">
+            <button id="modelRatesUnitCredits" class="btn btn-sm" type="button" aria-pressed="true">AI credits</button>
+            <button id="modelRatesUnitUsd" class="btn btn-sm" type="button" aria-pressed="false">USD</button>
+          </div>
+        </div>
+        <div id="modelRatesList" class="rates-list"></div>
+        <p class="rates-help">
+          <a href="https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing" target="_blank" rel="noopener">How AI credits are billed (GitHub Docs)</a>
+        </p>
+      </div>
+    </div>
+  </div>
 
   <!-- Modal 1: Image Lightbox (Pinch-to-Zoom & Pan + Optional Touch Markup Studio) -->
   <div id="imageModal" class="modal-backdrop">
@@ -273,6 +415,7 @@
     <div class="modal-header">
       <div id="docModalTitle" style="font-weight: 700;">Artifact Preview</div>
       <div style="display: flex; gap: 6px;">
+        <a id="downloadDocBtn" class="btn btn-sm" target="_blank" rel="noopener noreferrer">Download</a>
         <button id="commentOnDocBtn" class="btn btn-sm btn-primary">💬 Add Review Comment</button>
         <button id="closeDocModalBtn" class="btn btn-sm">✕ Close</button>
       </div>
@@ -280,6 +423,17 @@
     <div class="modal-body">
       <div id="docModalContent" class="doc-viewer-content"></div>
     </div>
+  </div>
+
+  <div id="mediaModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="mediaModalTitle">
+    <div class="modal-header">
+      <strong id="mediaModalTitle">Media</strong>
+      <div style="display: flex; gap: 6px;">
+        <a id="downloadMediaBtn" class="btn btn-sm" target="_blank" rel="noopener noreferrer">Download</a>
+        <button id="closeMediaModalBtn" class="btn btn-sm" type="button">Close</button>
+      </div>
+    </div>
+    <div id="mediaModalContent" class="modal-body media-viewer"></div>
   </div>
 
   <!-- Modal 4: QR Code Pairing, Rolling MFA, Temporary Machine Lease & WAN Access Modal -->
@@ -385,6 +539,21 @@
           </a>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Press-and-hold menu for images: copy, save or share without leaving the app -->
+  <div id="imageActionSheet" class="modal-backdrop image-action-sheet" role="dialog" aria-modal="true" aria-labelledby="imageActionTitle">
+    <div class="image-action-panel">
+      <div id="imageActionTitle" class="image-action-title">Image</div>
+      <button id="imageAction-copy" type="button" class="image-action-btn">Copy image</button>
+      <button id="imageAction-save" type="button" class="image-action-btn">Save image</button>
+      <button id="imageAction-share" type="button" class="image-action-btn">Share image…</button>
+      <p id="imageActionUpdateNote" class="image-action-note" hidden>
+        Update the Copilot Remote app to copy images and save them to your gallery.
+        <a id="imageActionUpdateLink" href="/download/RemoteAgent-android.apk">Get the update</a>
+      </p>
+      <button id="imageActionCancel" type="button" class="image-action-btn image-action-cancel">Cancel</button>
     </div>
   </div>
 

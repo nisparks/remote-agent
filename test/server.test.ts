@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { WebSocket } from "ws";
 import { RemoteAgentServer } from "../src/server.js";
@@ -8,8 +11,10 @@ describe("RemoteAgentServer & Desktop Copilot Bridge", () => {
   let server: RemoteAgentServer;
   let baseUrl = "";
   const testToken = "test-secret-pairing-token-1234567890";
+  const uiPrefsFile = path.join(os.tmpdir(), `remote-agent-ui-prefs-test-${process.pid}.json`);
 
   before(async () => {
+    process.env.REMOTE_AGENT_UI_PREFS_FILE = uiPrefsFile;
     server = new RemoteAgentServer({
       port: 0,
       host: "127.0.0.1",
@@ -23,10 +28,9 @@ describe("RemoteAgentServer & Desktop Copilot Bridge", () => {
 
   after(async () => {
     await server.stop();
+    delete process.env.REMOTE_AGENT_UI_PREFS_FILE;
+    fs.rmSync(uiPrefsFile, { force: true });
     try {
-      const fs = await import("node:fs");
-      const os = await import("node:os");
-      const path = await import("node:path");
       fs.rmSync(
         path.join(os.homedir(), ".copilot", "attachments", "remote-agent", "test-review-session"),
         { recursive: true, force: true }
@@ -236,6 +240,20 @@ describe("RemoteAgentServer & Desktop Copilot Bridge", () => {
     };
     assert.equal(prefsData.ok, true);
     assert.deepEqual(prefsData.uiPrefs.pinnedSessionIds, [targetId]);
+    assert.equal(fs.existsSync(uiPrefsFile), true, "UI prefs must go to the test file, not the real ~/.copilot one");
+
+    const postPrefs = async (body: object) => {
+      const r = await fetch(`${baseUrl}/api/ui-prefs`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${testToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return ((await r.json()) as { uiPrefs: { collapsedParentIds: string[]; sortBy: string } }).uiPrefs;
+    };
+    assert.deepEqual((await postPrefs({ collapsedParentIds: [targetId, targetId, 7] })).collapsedParentIds, [targetId, "7"]);
+    const kept = await postPrefs({ sortBy: "recent" });
+    assert.equal(kept.sortBy, "recent");
+    assert.deepEqual(kept.collapsedParentIds, [targetId, "7"], "unrelated pref saves keep collapsed groups");
   });
 
   it("blocks access to sensitive token files and paths outside allowed roots", async () => {

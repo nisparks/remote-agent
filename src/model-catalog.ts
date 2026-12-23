@@ -1,13 +1,26 @@
 // The model catalog comes from the desktop Copilot app (`list_models`), normalized for the mobile picker,
-// plus the rules that turn a requested change into a selection the app accepts for a session. Ordering,
-// labels, and defaults follow the desktop app's own model picker so both show the same choices.
+// plus the rules that turn a requested change into a selection the app accepts for a session.
+// Model availability and supported options must come from the catalog, never model-specific lists.
 
 export interface CatalogContextTier {
-  id: "default" | "long_context";
+  id: string;
   /** "Default context" or "Long context". */
   label: string;
   /** The window the desktop shows for the tier, e.g. "328K" or "1.1M". */
   contextLabel: string | null;
+}
+
+/** Published AI credit rates for one context tier, per 1M tokens (1 AI credit = $0.01 USD). */
+export interface CatalogPriceTier {
+  /** "default", or "long_context" for prompts beyond `threshold`. */
+  id: string;
+  label: string;
+  /** Prompt size in input tokens that splits the default and long-context rates. */
+  threshold?: number;
+  input?: number;
+  cachedInput?: number;
+  cacheWrite?: number;
+  output?: number;
 }
 
 export interface CatalogModel {
@@ -35,11 +48,17 @@ export interface CatalogModel {
   contextLabel?: string;
   /** The desktop's "Context window" choices; empty unless the model has a distinct long-context tier. */
   contextTiers?: CatalogContextTier[];
+  /** Limits needed when a session publishes new limits but omits pricing/window details. */
+  contextLimits?: { maxContextWindow?: number; maxOutputTokens?: number; promptTiers?: boolean };
+  /** Both windows explicitly quote the same token rates. */
+  flatRateLongContext?: boolean;
   /** Premium request multiplier, when the service publishes one. */
   multiplier?: number;
   /** The tag the desktop shows beside the name: "Research preview" or a multiplier such as "3x". */
   badge?: string;
   discountPercent?: number;
+  /** The service's per-token AI credit rates, by context tier. Undefined when it publishes none. */
+  pricing?: CatalogPriceTier[];
 }
 
 export interface CatalogAutoTier {
@@ -48,6 +67,8 @@ export interface CatalogAutoTier {
   description: string;
   /** Execution kind: "auto", or "fusion" for Copilot Fusion tiers. */
   kind: string;
+  /** Fusion membership published for routing levels, including Standard (whose kind is "auto"). */
+  fusionTier?: string;
   enabled: boolean;
   /** False for tiers the service hides from pickers; they stay valid when already selected. */
   visible: boolean;
@@ -106,6 +127,8 @@ export interface ModelCatalog {
    * own. They must be confirmed by the session before one is sent.
    */
   autoTiersUnverified?: boolean;
+  /** A cached catalog is being shown because the desktop couldn't confirm it. */
+  stale?: boolean;
 }
 
 export interface ModelSelection {
@@ -150,13 +173,8 @@ function sortEfforts(efforts: string[]): string[] {
   return [...new Set([...known.sort((a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b)), ...unknown])];
 }
 
-// Names the desktop app shows in place of the service's, before trimming "(Internal …)" suffixes.
-const DISPLAY_NAME_OVERRIDES: Record<string, string> = {
-  "claude-opus-4.6-1m": "Claude Opus 4.6 (1M · Internal)",
-};
-
-function displayName(id: string, name: string): string {
-  return (DISPLAY_NAME_OVERRIDES[id] ?? name).replace(/\s*\(\s*internal[^)]*\)\s*$/i, "");
+function displayName(name: string): string {
+  return name.replace(/\s*\(\s*internal[^)]*\)\s*$/i, "");
 }
 
 /** Context sizes as the desktop picker writes them: "200K", "1M", "1.1M". */
@@ -189,7 +207,7 @@ function tierPrices(raw: Record<string, unknown>, contextMax?: number): TierPric
     inputPrice: finite(raw.inputPrice),
     outputPrice: finite(raw.outputPrice),
     cachePrice: finite(raw.cachePrice),
-    contextMax: finite(raw.contextMax) ?? contextMax,
+    contextMax: num(raw.maxPromptTokens) ?? finite(raw.contextMax) ?? contextMax,
   };
 }
 
@@ -208,11 +226,13 @@ function contextInfo(m: Record<string, unknown>): {
   const advertisesLong = Array.isArray(tiersRaw) && tiersRaw.map(String).includes("long_context");
   const maxWindow = finite(limits.max_context_window_tokens);
   const maxOutput = finite(limits.max_output_tokens);
-  const baseMax = prices ? finite(prices.contextMax) : undefined;
-  const longMax = longRaw ? finite(longRaw.contextMax) : undefined;
+  const baseMax = num(prices?.maxPromptTokens) ?? finite(prices?.contextMax);
+  const longMax = num(longRaw?.maxPromptTokens) ?? finite(longRaw?.contextMax);
   const longExceedsLimit = longMax !== undefined && longMax > (baseMax ?? maxWindow ?? 0);
   const base = tierPrices(prices ?? {}, maxWindow);
-  const defaultWindow = windowWithOutput(baseMax, maxOutput, maxWindow) ?? maxWindow;
+  // New catalogs publish the prompt limits directly. Older contextMax labels included output.
+  const defaultWindow = num(prices?.maxPromptTokens) ?? windowWithOutput(baseMax, maxOutput, maxWindow) ?? maxWindow;
+  const longWindow = num(longRaw?.maxPromptTokens) ?? windowWithOutput(longMax, maxOutput, longExceedsLimit ? undefined : maxWindow);
 
   const tiers: CatalogContextTier[] = [];
   const hasBasePrices = base.inputPrice !== undefined || base.outputPrice !== undefined || base.cachePrice !== undefined;
@@ -230,24 +250,72 @@ function contextInfo(m: Record<string, unknown>): {
     tiers.push({
       id: "long_context",
       label: "Long context",
-      contextLabel: contextSizeLabel(windowWithOutput(longMax, maxOutput, longExceedsLimit ? undefined : maxWindow)),
+      contextLabel: contextSizeLabel(longWindow),
     });
   }
-  const contextLabel = contextSizeLabel(
-    windowWithOutput(longMax ?? baseMax, maxOutput, longExceedsLimit ? undefined : maxWindow) ?? defaultWindow ?? maxWindow
-  );
+  const contextLabel = contextSizeLabel(longWindow ?? defaultWindow);
   const distinct = tiers.some((t) => t.id === "long_context");
-  const choices: CatalogContextTier[] = !distinct
+  let choices: CatalogContextTier[] = !distinct
     ? []
     : tiers.some((t) => t.id === "default")
       ? tiers
       : [{ id: "default", label: "Default context", contextLabel: null }, ...tiers];
+  if (Array.isArray(tiersRaw)) {
+    // Explicit capabilities override billing-derived guesses, including an empty list.
+    choices = [...new Set(tiersRaw.filter((id): id is string => typeof id === "string" && id.length > 0))]
+      .map((id) => tiers.find((t) => t.id === id) ?? { id, label: id, contextLabel: null });
+    if (choices.length > 0 && !choices.some((t) => t.id === "default")) {
+      choices.unshift({ id: "default", label: "Default context", contextLabel: contextSizeLabel(defaultWindow) });
+    }
+    if (choices.length < 2) choices = [];
+  }
   return {
     contextLabel,
     tiers: choices,
     contextWindow: baseMax ?? (distinct ? undefined : maxWindow),
-    longContextWindow: distinct ? (longMax ?? maxWindow) : undefined,
+    longContextWindow: choices.some((t) => t.id === "long_context") ? (longMax ?? maxWindow) : undefined,
   };
+}
+
+/** A published price as AI credits per 1M tokens. Prices are quoted per `batchSize` tokens; without one, as-is. */
+function perMillion(price: unknown, batchSize: number | undefined): number | undefined {
+  const value = finite(price);
+  if (value === undefined || value < 0) return undefined;
+  const rate = batchSize !== undefined && batchSize > 0 ? (value * 1_000_000) / batchSize : value;
+  return Math.round(rate * 1e6) / 1e6;
+}
+
+const RATE_KEYS = ["input", "cachedInput", "cacheWrite", "output"] as const;
+type Rates = Partial<Record<(typeof RATE_KEYS)[number], number>>;
+
+function tierRates(raw: Record<string, unknown>, batchSize: number | undefined): Rates {
+  const all: Rates = {
+    input: perMillion(raw.inputPrice, batchSize),
+    cachedInput: perMillion(raw.cachePrice ?? raw.cacheReadPrice, batchSize),
+    cacheWrite: perMillion(raw.cacheWritePrice, batchSize),
+    output: perMillion(raw.outputPrice, batchSize),
+  };
+  return Object.fromEntries(Object.entries(all).filter(([, v]) => v !== undefined));
+}
+
+/**
+ * The model's AI credit rates, as the desktop's model details price them. A separate long-context row
+ * appears only when its rates differ; the default tier's prompt limit splits them.
+ */
+function priceTiers(m: Record<string, unknown>): CatalogPriceTier[] | undefined {
+  const prices = obj(m.billing).tokenPrices;
+  if (!isObj(prices)) return undefined;
+  const batchSize = finite(prices.batchSize);
+  const base = tierRates(prices, batchSize);
+  const longRaw = isObj(prices.longContext) ? prices.longContext : undefined;
+  const long = longRaw ? tierRates(longRaw, finite(longRaw.batchSize) ?? batchSize) : {};
+  const split = Object.keys(long).length > 0 && RATE_KEYS.some((k) => long[k] !== base[k]);
+  const threshold = split ? num(prices.maxPromptTokens) ?? finite(prices.contextMax) : undefined;
+  const at = threshold !== undefined && threshold > 0 ? { threshold } : {};
+  const tiers: CatalogPriceTier[] = [];
+  if (Object.keys(base).length > 0) tiers.push({ id: "default", label: "Default context", ...at, ...base });
+  if (split) tiers.push({ id: "long_context", label: "Long context", ...at, ...long });
+  return tiers.length > 0 ? tiers : undefined;
 }
 
 /** A promotion the desktop would show: a valid discount (or a "spotlight" with a message) that hasn't ended. */
@@ -264,10 +332,6 @@ function activePromo(raw: unknown): { discountPercent: number; message?: string;
   return { discountPercent: percent, message, startsAt: str(raw.startsAt), endsAt };
 }
 
-function isFusionModelId(id: string): boolean {
-  return id === "hydrafusion" || id === "hydrafusion-max";
-}
-
 /** Splits a `provider/model` id the way the desktop does. */
 function splitProviderModel(id: string): { providerId: string; modelId: string } | undefined {
   const slash = id.indexOf("/");
@@ -276,6 +340,42 @@ function splitProviderModel(id: string): { providerId: string; modelId: string }
   const hash = provider.indexOf("#");
   const providerId = hash >= 0 ? provider.slice(0, hash) : provider;
   return providerId ? { providerId, modelId: id.slice(slash + 1) } : undefined;
+}
+
+/** The catalog's provider for a model: its `providerId`, null for a listed Copilot model, undefined if unlisted. */
+export function catalogProviderId(catalog: Pick<ModelCatalog, "models"> | null | undefined, id: string): string | null | undefined {
+  const model = catalog?.models.find((m) => m.id === id);
+  return model ? model.providerId ?? null : undefined;
+}
+
+/**
+ * How the desktop picker sends a model in `set_session_model`: a custom provider's model goes as the
+ * provider's own model id plus `provider_id`, which makes the app move the session onto that provider.
+ * The combined `provider/model` id alone skips that move, and the runtime rejects it as not registered.
+ */
+export function desktopModelRef(id: string, providerId: string | null | undefined): { model: string; providerId?: string } {
+  const split = splitProviderModel(id);
+  if (providerId === undefined) return split ? { model: split.modelId, providerId: split.providerId } : { model: id };
+  if (!providerId) return { model: id };
+  return split?.providerId === providerId ? { model: split.modelId, providerId } : { model: id, providerId };
+}
+
+/** The catalog id of a model the desktop reports as a provider's own model id plus `provider_id`. */
+export function catalogModelId(model: string, providerId?: string): string {
+  return !providerId || splitProviderModel(model)?.providerId === providerId ? model : `${providerId}/${model}`;
+}
+
+/** A desktop message with the catalog's model ids (e.g. `provider/model`) replaced by the models' names. */
+export function nameModelsIn(text: string, catalog: Pick<ModelCatalog, "models"> | null | undefined): string {
+  const named = (catalog?.models ?? [])
+    .filter((m) => m.id !== AUTO_MODEL_ID && m.name && m.name !== m.id)
+    .sort((a, b) => b.id.length - a.id.length);
+  let out = text;
+  for (const m of named) {
+    const id = m.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(`(?<![\\w./-])${id}(?![\\w/-]|\\.\\w)`, "g"), () => m.name);
+  }
+  return out;
 }
 
 /** The model's maker, inferred from its id the way the desktop groups its picker. */
@@ -302,23 +402,21 @@ export function normalizeModel(raw: unknown): CatalogModel | null {
   const enabled = !policy || str(policy.state) === "enabled";
   const providerId = str(m.providerId ?? m.provider_id);
   const effortsRaw = m.supportedReasoningEfforts ?? m.supported_reasoning_efforts;
-  let efforts = Array.isArray(effortsRaw) ? sortEfforts(effortsRaw.map(String).filter(Boolean)) : [];
-  let defaultEffort = str(m.defaultReasoningEffort ?? m.default_reasoning_effort);
-  // Efforts the desktop app pins for particular models.
-  if (id === "claude-opus-4.7") {
-    efforts = ["medium"];
-    defaultEffort = "medium";
-  } else if (id === "kimi-k3" && !providerId) {
-    efforts = ["low", "high", "max"];
-    defaultEffort = defaultEffort && efforts.includes(defaultEffort) ? defaultEffort : "high";
-  }
+  const efforts = Array.isArray(effortsRaw) ? sortEfforts(effortsRaw.filter((e): e is string => typeof e === "string" && !!e)) : [];
+  const defaultEffort = str(m.defaultReasoningEffort ?? m.default_reasoning_effort);
   const context = contextInfo(m);
+  const prices = obj(billing.tokenPrices);
+  const long = obj(prices.longContext);
+  const pricing = priceTiers(m);
   const multiplier = finite(billing.multiplier);
-  const researchPreview = !providerId && isFusionModelId(id);
   const promo = enabled ? activePromo(billing.promo) : undefined;
+  const rawName = str(m.name);
   return {
     id,
-    name: displayName(id, str(m.name) ?? id),
+    // A name that is just the catalog id is a placeholder, not a display name. For a
+    // `provider/model` id that would show the provider's GUID, so fall back to the
+    // provider's own model id instead.
+    name: rawName && rawName !== id ? displayName(rawName) : displayName(splitProviderModel(id)?.modelId ?? id),
     vendor: str(m.vendor),
     providerId,
     category: str(m.modelPickerCategory ?? m.model_picker_category),
@@ -331,9 +429,18 @@ export function normalizeModel(raw: unknown): CatalogModel | null {
     longContextWindow: context.longContextWindow,
     contextLabel: context.contextLabel ?? undefined,
     contextTiers: context.tiers,
+    contextLimits: {
+      maxContextWindow: finite(obj(obj(m.capabilities).limits).max_context_window_tokens),
+      maxOutputTokens: finite(obj(obj(m.capabilities).limits).max_output_tokens),
+      promptTiers: num(prices.maxPromptTokens) !== undefined,
+    },
+    flatRateLongContext: pricing?.length === 1 && pricing[0].id === "default" &&
+      pricing[0].input !== undefined && pricing[0].output !== undefined &&
+      finite(long.inputPrice) !== undefined && finite(long.outputPrice) !== undefined,
     multiplier,
-    badge: id === AUTO_MODEL_ID ? undefined : researchPreview ? "Research preview" : multiplier !== undefined ? `${multiplier}x` : undefined,
+    badge: id === AUTO_MODEL_ID ? undefined : multiplier !== undefined ? `${multiplier}x` : undefined,
     discountPercent: promo && promo.discountPercent > 0 ? promo.discountPercent : num(billing.discountPercent),
+    pricing,
   };
 }
 
@@ -348,6 +455,7 @@ function normalizeAutoTier(raw: unknown): CatalogAutoTier | null {
     name: str(t.displayName ?? t.display_name) ?? id,
     description: str(t.description) ?? "",
     kind: str(t.type) ?? "auto",
+    fusionTier: str(t.fusionTier ?? t.fusion_tier),
     enabled: status.enabled !== false,
     visible: status.pickerVisible !== false && status.picker_visible !== false,
     statusMessage: str(status.message),
@@ -386,18 +494,61 @@ export function applySessionModels(account: ModelCatalog, raw: unknown, sessionI
   const rich = new Map(account.models.map((m) => [m.id, m]));
   const models: CatalogModel[] = [];
   for (const entry of r.models) {
+    const raw = obj(entry);
     const own = normalizeModel(entry);
     if (!own || models.some((m) => m.id === own.id)) continue;
     const known = rich.get(own.id);
-    models.push(
-      known
-        ? {
-            ...known,
-            enabled: known.enabled && own.enabled,
-            policyTerms: own.enabled ? known.policyTerms : (own.policyTerms ?? known.policyTerms),
-          }
-        : own
-    );
+    if (!known) {
+      models.push(own);
+      continue;
+    }
+    const has = (record: Record<string, unknown>, ...keys: string[]) => keys.some((key) => Object.hasOwn(record, key));
+    const enabled = has(raw, "policy") ? own.enabled : known.enabled;
+    const billing = obj(raw.billing);
+    const limits = obj(obj(raw.capabilities).limits);
+    const hasPrices = has(billing, "tokenPrices");
+    const contextLimits = {
+      maxContextWindow: finite(limits.max_context_window_tokens) ?? known.contextLimits?.maxContextWindow,
+      maxOutputTokens: finite(limits.max_output_tokens) ?? known.contextLimits?.maxOutputTokens,
+      promptTiers: (hasPrices ? own : known).contextLimits?.promptTiers,
+    };
+    const limitKey = contextLimits.promptTiers ? "maxPromptTokens" : "contextMax";
+    // Session lists often carry limits but billing: {}. Merge the individual capability fields,
+    // rather than treating that abbreviated reply as removal of every pricing-derived context tier.
+    const context = contextInfo({
+      capabilities: { limits: {
+        max_context_window_tokens: contextLimits.maxContextWindow,
+        max_output_tokens: contextLimits.maxOutputTokens,
+      } },
+      billing: { tokenPrices: hasPrices ? billing.tokenPrices : {
+        [limitKey]: known.contextWindow,
+        longContext: known.longContextWindow === undefined ? undefined : { [limitKey]: known.longContextWindow },
+      } },
+      supportedContextTiers: has(raw, "supportedContextTiers", "supported_context_tiers")
+        ? raw.supportedContextTiers ?? raw.supported_context_tiers
+        : hasPrices ? undefined : known.contextTiers?.map((t) => t.id),
+    });
+    models.push({
+      ...known,
+      // A session list that names a model by its full catalog id (the desktop does
+      // this for custom-provider models) is using a placeholder; keep the account
+      // catalog's friendly name instead of showing the provider GUID.
+      name: has(raw, "name") && str(raw.name) !== own.id ? own.name : known.name,
+      vendor: has(raw, "vendor") ? own.vendor : known.vendor,
+      providerId: has(raw, "providerId", "provider_id") ? own.providerId : known.providerId,
+      enabled,
+      policyTerms: has(raw, "policy") ? own.policyTerms : known.policyTerms,
+      category: has(raw, "modelPickerCategory", "model_picker_category") ? own.category : known.category,
+      priceCategory: has(raw, "modelPickerPriceCategory", "model_picker_price_category") ? own.priceCategory : known.priceCategory,
+      efforts: has(raw, "supportedReasoningEfforts", "supported_reasoning_efforts") ? own.efforts : known.efforts,
+      defaultEffort: has(raw, "defaultReasoningEffort", "default_reasoning_effort") ? own.defaultEffort : known.defaultEffort,
+      contextWindow: context.contextWindow, longContextWindow: context.longContextWindow,
+      contextLabel: context.contextLabel ?? undefined, contextTiers: context.tiers, contextLimits,
+      ...(has(billing, "multiplier") ? { multiplier: own.multiplier, badge: own.badge } : {}),
+      ...(has(billing, "promo", "discountPercent") ? { discountPercent: own.discountPercent } : {}),
+      ...(hasPrices ? { pricing: own.pricing, flatRateLongContext: own.flatRateLongContext } : {}),
+      ...(!enabled ? { discountPercent: undefined } : {}),
+    });
   }
   // Without published levels the runtime rejects any explicit Auto preference for this session.
   const tiers = normalizeDesktopCatalog({ models: [], auto_tiers: r.auto_tiers ?? r.autoTiers });
@@ -495,14 +646,10 @@ function olderGenerations(models: CatalogModel[]): Set<string> {
   return older;
 }
 
-// Generations the desktop always files under "More models", and ones it always keeps at the top.
-const ALWAYS_PREVIOUS_GENERATION = new Set(["gpt-5.6-terra", "gpt-5.5", "gpt-5.3-codex"]);
-const NEVER_PREVIOUS_GENERATION = new Set(["gpt-5.6-sol", "gpt-5.6-sol-fast", "gpt-5.6-luna"]);
-
 /** The Auto levels a picker lists: visible Auto and Fusion tiers (a hidden one only while it's in use). */
 export function listedAutoTiers(catalog: ModelCatalog, currentTier?: string): CatalogAutoTier[] {
   return catalog.autoTiers.filter(
-    (t) => (t.kind === "auto" || t.kind === "fusion") && (t.visible || (currentTier !== undefined && t.id === currentTier))
+    (t) => t.visible || (currentTier !== undefined && t.id === currentTier)
   );
 }
 
@@ -511,14 +658,13 @@ export function defaultListedAutoTier(catalog: ModelCatalog): string | null {
   const usable = listedAutoTiers(catalog).filter((t) => t.enabled);
   return (
     usable.find((t) => t.id === catalog.defaultAutoTier)?.id ??
-    usable.find((t) => t.id === "balance")?.id ??
     usable[0]?.id ??
     null
   );
 }
 
 /**
- * Lays out a catalog the way the desktop model picker does: featured models (the strongest current
+ * Groups the live catalog using its metadata: featured models (the strongest current
  * generation of each maker, plus the session's model, the desktop default, and the three most recently
  * chosen), "More models", and "Disabled models", each grouped by maker in catalog order.
  */
@@ -531,22 +677,21 @@ export function buildModelPicker(
   const tiers = listedAutoTiers(catalog, options.currentAutoTier);
   const fusionBranding = prefs.experiments
     ? prefs.experiments.includes("dynamic_auto_tiers")
-    : catalog.autoTiers.some((t) => t.kind === "fusion");
+    : catalog.autoTiers.some((t) => t.fusionTier || t.kind === "fusion");
   // With Fusion levels, the Fusion models are chosen as levels of Auto rather than listed as models.
+  const fusionModelIds = new Set(tiers.filter((t) => t.kind === "fusion").map((t) => t.id));
   const tiersOwnFusion = fusionBranding && tiers.some((t) => t.kind === "fusion" && t.enabled);
   const listed = (m: CatalogModel) =>
-    m.id !== AUTO_MODEL_ID && !(tiersOwnFusion && !m.providerId && isFusionModelId(m.id) && m.id !== selected);
+    m.id !== AUTO_MODEL_ID && !(tiersOwnFusion && !m.providerId && fusionModelIds.has(m.id) && m.id !== selected);
 
   const available = catalog.models.filter((m) => m.enabled && listed(m));
   const availableIds = new Set(available.map((m) => m.id));
   const recents = (prefs.recentModels ?? []).filter((id) => availableIds.has(id)).slice(0, 3);
-  const defaultModel = prefs.defaultModel && !isFusionModelId(prefs.defaultModel) ? prefs.defaultModel : undefined;
+  const defaultModel = prefs.defaultModel && !fusionModelIds.has(prefs.defaultModel) ? prefs.defaultModel : undefined;
   const older = olderGenerations(available.filter((m) => m.category));
-  for (const id of ALWAYS_PREVIOUS_GENERATION) older.add(id);
-  for (const id of NEVER_PREVIOUS_GENERATION) older.delete(id);
   const strongCategory = (m: CatalogModel) => m.category === "powerful" || m.category === "versatile";
   const isFeatured = (m: CatalogModel) =>
-    m.id === "hydrafusion" ||
+    fusionModelIds.has(m.id) ||
     m.id === selected ||
     m.id === defaultModel ||
     recents.includes(m.id) ||
@@ -568,7 +713,7 @@ export function buildModelPicker(
         (catalogIndex.get(a.id) ?? 0) - (catalogIndex.get(b.id) ?? 0)
     );
     const ordered = newestFirstWithinGroups(sorted, (m) => String(rank(m)));
-    const fusion = ordered.findIndex((m) => m.id === "hydrafusion" && m.enabled);
+    const fusion = ordered.findIndex((m) => fusionModelIds.has(m.id) && m.enabled);
     if (fusion > 0) ordered.unshift(...ordered.splice(fusion, 1));
     return ordered.map((m) => m.id);
   };
@@ -639,25 +784,24 @@ function nearestEffort(requested: string, model: CatalogModel): string | undefin
   return best ?? defaultEffortFor(model);
 }
 
-function offersLongContext(model: CatalogModel): boolean {
-  return Boolean(model.contextTiers?.some((t) => t.id === "long_context"));
-}
-
 /**
  * Turns a requested change (any subset of model, effort, context tier, Auto tier) into a complete
  * selection the desktop app accepts for the target model, following the desktop picker's rules: a new
  * model keeps the closest effort to the current one (its default when coming from Auto) and starts on
- * its default context unless long context was last chosen for it in the desktop. Values the target
+ * its default context unless remembered or needed to keep a large chat at the same rates. Values the target
  * model doesn't support are adjusted to the closest valid choice, and each adjustment is reported.
  */
 export function resolveModelSelection(
   catalog: ModelCatalog | null,
-  current: ModelSelection,
+  current: ModelSelection & { currentTokens?: number },
   patch: ModelSelection,
   prefs: Partial<Pick<DesktopModelPreferences, "effortByModel" | "contextTierByModel">> = {}
 ): ResolvedSelection {
+  if (catalog?.stale) {
+    return { ok: false, error: "The desktop couldn't confirm this session's model options. Refresh them before changing the model." };
+  }
   const modelId = patch.model || current.model || AUTO_MODEL_ID;
-  const known = catalog && catalog.models.length > 0 ? catalog.models : null;
+  const known = catalog?.models ?? null;
   const model = known?.find((m) => m.id === modelId);
   if (known && !model) {
     return { ok: false, error: `${modelId} isn't available for this account. Refresh the model list and pick another.` };
@@ -734,20 +878,30 @@ export function resolveModelSelection(
   }
 
   if (patch.contextTier) {
-    const wantsLong = patch.contextTier === "long_context";
-    if (wantsLong && model && !offersLongContext(model)) {
+    const supported = patch.contextTier === "default" || model?.contextTiers?.some((t) => t.id === patch.contextTier);
+    if (!supported && model) {
+      if (patch.contextTier !== "long_context") {
+        return { ok: false, error: `${modelName} doesn't offer the "${patch.contextTier}" context tier.` };
+      }
       selection.contextTier = "default";
       adjustments.push(`${modelName} has no long-context tier; using the standard window.`);
     } else {
-      selection.contextTier = wantsLong ? "long_context" : "default";
+      selection.contextTier = patch.contextTier;
     }
   } else if (!model) {
-    selection.contextTier = current.contextTier === "long_context" ? "long_context" : "default";
+    selection.contextTier = current.contextTier || "default";
   } else if (modelChanged || !current.model) {
-    const rememberedLong = prefs.contextTierByModel?.[modelId] === "long_context";
-    selection.contextTier = rememberedLong && offersLongContext(model) ? "long_context" : "default";
+    const remembered = prefs.contextTierByModel?.[modelId];
+    selection.contextTier = remembered && model.contextTiers?.some((t) => t.id === remembered) ? remembered : "default";
+    if (!remembered && current.contextTier === "long_context" && current.model !== AUTO_MODEL_ID &&
+        model.flatRateLongContext && model.contextWindow && model.longContextWindow &&
+        current.currentTokens !== undefined && current.currentTokens > model.contextWindow &&
+        current.currentTokens <= model.longContextWindow) {
+      selection.contextTier = "long_context";
+      adjustments.push(`Kept long context because this conversation exceeds ${modelName}'s standard window. Both windows have the same token rates.`);
+    }
   } else {
-    selection.contextTier = current.contextTier === "long_context" && offersLongContext(model) ? "long_context" : "default";
+    selection.contextTier = model.contextTiers?.some((t) => t.id === current.contextTier) ? current.contextTier : "default";
   }
   return { ok: true, selection, adjustments };
 }

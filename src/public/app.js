@@ -19,6 +19,7 @@ const state = {
   reviews: [],
   diff: null,
   streaming: null,
+  streamingSeq: 0,
   pendingSteering: [],
   revealedTimestampTurnIds: new Set(),
   sessionCache: new Map(),
@@ -29,6 +30,7 @@ const state = {
         return {
           pinnedSessionIds: Array.isArray(saved.pinnedSessionIds) ? saved.pinnedSessionIds : [],
           sessionOrderIds: Array.isArray(saved.sessionOrderIds) ? saved.sessionOrderIds : [],
+          collapsedParentIds: Array.isArray(saved.collapsedParentIds) ? saved.collapsedParentIds : [],
           groupBy: saved.groupBy || "project",
           sortBy: saved.sortBy || "custom",
         };
@@ -37,6 +39,7 @@ const state = {
     return {
       pinnedSessionIds: [],
       sessionOrderIds: [],
+      collapsedParentIds: [],
       groupBy: "project",
       sortBy: "custom",
     };
@@ -62,7 +65,7 @@ const state = {
   strokes: [],
   currentStroke: null,
   // 3D STL state
-  stlTriangles: [],
+  stlMesh: null,
   stlRotationX: -0.65,
   stlRotationZ: 0.6,
   stlZoom: 1.0,
@@ -71,6 +74,10 @@ const state = {
   stlWireframe: false,
   currentStlArtifact: null,
   currentDocArtifact: null,
+  canvases: [],
+  widgets: [],
+  panelsError: null,
+  desktopView: null,
 };
 
   // Token & API Helpers
@@ -160,6 +167,8 @@ function resolvePeerPath(url) {
 
 function withTokenUrl(url) {
   const routed = resolvePeerPath(url);
+  const parsed = new URL(routed, window.location.href);
+  if (parsed.host !== window.location.host || !["http:", "https:", "ws:", "wss:"].includes(parsed.protocol)) return routed;
   if (!state.token) return routed;
   const sep = routed.includes("?") ? "&" : "?";
   return `${routed}${sep}token=${encodeURIComponent(state.token)}`;
@@ -210,7 +219,10 @@ async function apiFetch(path, options = {}) {
   }
   const data = await res.json();
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    const error = new Error(data.error || `HTTP ${res.status}`);
+    error.status = res.status;
+    error.data = data;
+    throw error;
   }
   return data;
 }
@@ -223,7 +235,7 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-function renderMarkdown(rawText) {
+function renderMarkdown(rawText, artifact = null) {
   if (!rawText) return "";
   const codeBlocks = [];
   let text = String(rawText).replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (_m, lang, code) => {
@@ -236,6 +248,21 @@ function renderMarkdown(rawText) {
     return `@@CODE_BLOCK_${idx}@@`;
   });
 
+  const media = [];
+  text = text.replace(/(!?)\[([^\]]*)\]\((?:<([^>]+)>|([^\s)]+))\)/g, (match, image, title, quoted, plain) => {
+    const target = quoted || plain;
+    const external = safeContentUrl(target);
+    let url = external;
+    if (!url && artifact && !/^[a-z][a-z\d+.-]*:/i.test(target) && !target.startsWith("//")) {
+      url = withTokenUrl(`${artifact.url}&relative=${encodeURIComponent(target)}`);
+    }
+    if (!url) return match;
+    const html = image
+      ? `<img class="document-image" src="${escapeHtml(url)}" alt="${escapeHtml(title)}" loading="lazy" referrerpolicy="no-referrer" />`
+      : `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(title)}</a>`;
+    media.push(html);
+    return `@@DOCUMENT_MEDIA_${media.length - 1}@@`;
+  });
   text = escapeHtml(text);
 
   // Inline code
@@ -243,11 +270,6 @@ function renderMarkdown(rawText) {
   // Bold & Italic
   text = text.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   text = text.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
-  // Markdown links [text](url)
-  text = text.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener">$1</a>'
-  );
 
   // Process lines for headings, tables & lists
   const lines = text.split(/\r?\n/);
@@ -333,6 +355,7 @@ function renderMarkdown(rawText) {
   if (inList) out.push("</ul>");
 
   let result = out.join("");
+  result = result.replace(/@@DOCUMENT_MEDIA_(\d+)@@/g, (_m, i) => media[Number(i)] || "");
   result = result.replace(/@@CODE_BLOCK_(\d+)@@/g, (_m, i) => codeBlocks[Number(i)] || "");
   return result;
 }
@@ -505,6 +528,10 @@ function reconnectNow(reason) {
 function sendHeartbeat(timeoutMs = 10_000) {
   const ws = state.ws;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (document.visibilityState !== "hidden") {
+    void loadModelCatalog();
+    void loadSessionModelCatalog(state.activeSessionId);
+  }
   try {
     ws.send(JSON.stringify({ type: "ping" }));
   } catch {
@@ -539,6 +566,8 @@ function refreshAfterReconnect() {
   refreshAfterReconnectTimer = setTimeout(() => {
     refreshAfterReconnectTimer = null;
     loadHostStatus();
+    void loadModelCatalog(true);
+    void loadSessionModelCatalog(state.activeSessionId, true);
     loadSessionsList(!state.activeSessionId);
     if (state.activeSessionId) {
       loadSessionDetail(state.activeSessionId, state.stickToBottom);
@@ -599,6 +628,7 @@ function connectWebSocket(force = false) {
     conn.hadSuccessfulConnection = true;
     setConnectionState("online");
     conn.heartbeatTimer = setInterval(() => sendHeartbeat(10_000), 15_000);
+    sendWatch();
     if (wasDisconnected) refreshAfterReconnect();
   };
 
@@ -645,15 +675,73 @@ function connectWebSocket(force = false) {
   };
 }
 
-let refreshDebounce = null;
+let refreshTimer = null;
+let refreshDue = 0;
+// Throttle, not debounce: a busy session emits events faster than any debounce window, which used to
+// postpone the refresh indefinitely. A pending refresh is only ever moved earlier.
 function scheduleActiveSessionRefresh(delay = 300) {
-  if (refreshDebounce) clearTimeout(refreshDebounce);
-  refreshDebounce = setTimeout(() => {
-    loadSessionsList(false);
+  const due = Date.now() + delay;
+  if (refreshTimer && refreshDue <= due) return;
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshDue = due;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    scheduleSessionsListRefresh(0);
     if (state.activeSessionId) {
       loadSessionDetail(state.activeSessionId, false);
     }
   }, delay);
+}
+
+let listRefreshTimer = null;
+let listRefreshDue = 0;
+let lastListRefreshAt = 0;
+// Every active session reports file writes about once a second; refetch the list at most every 1.5s.
+function scheduleSessionsListRefresh(delay = 250) {
+  const due = Math.max(Date.now() + delay, lastListRefreshAt + 1500);
+  if (listRefreshTimer && listRefreshDue <= due) return;
+  if (listRefreshTimer) clearTimeout(listRefreshTimer);
+  listRefreshDue = due;
+  listRefreshTimer = setTimeout(() => {
+    listRefreshTimer = null;
+    lastListRefreshAt = Date.now();
+    loadSessionsList(false);
+  }, Math.max(0, due - Date.now()));
+}
+
+/** Tells the server which session this phone has open, so it only streams that one. */
+function sendWatch() {
+  const ws = state.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify({ type: "watch", sessionId: state.activeSessionId || "" }));
+  } catch {}
+}
+
+function applyLiveUpdate(msg) {
+  const seq = Number(msg.seq) || 0;
+  if (seq < (state.streamingSeq || 0)) return;
+  state.streamingSeq = seq;
+  const live = msg.live;
+  if (!live) {
+    state.streaming = null;
+  } else {
+    const prev = state.streaming;
+    const hasText = live.content !== undefined || live.reasoning !== undefined;
+    if (!hasText && (prev?.textSeq || 0) !== (live.textSeq || 0)) {
+      // We missed a frame that carried text (slow link); ask for a full snapshot.
+      sendWatch();
+    }
+    state.streaming = {
+      intent: live.intent || "",
+      phase: live.phase || null,
+      updatedAt: live.updatedAt,
+      textSeq: hasText ? live.textSeq || 0 : prev?.textSeq || 0,
+      content: hasText ? live.content || "" : prev?.content || "",
+      reasoning: hasText ? live.reasoning || "" : prev?.reasoning || "",
+    };
+  }
+  renderStreamingTurn();
 }
 
 function handleLiveWsMessage(msg) {
@@ -661,6 +749,10 @@ function handleLiveWsMessage(msg) {
     // The desktop server restarted while we were away; refetch anything we may have missed.
     if (conn.serverStartedAt && conn.serverStartedAt !== msg.serverStartedAt) {
       refreshAfterReconnect();
+    }
+    if (conn.serverStartedAt !== msg.serverStartedAt) {
+      // Live sequence numbers restart with the server.
+      state.streamingSeq = 0;
     }
     conn.serverStartedAt = msg.serverStartedAt;
   }
@@ -687,18 +779,48 @@ function handleLiveWsMessage(msg) {
       void loadModelCatalog(true);
       void loadSessionModelCatalog(state.activeSessionId);
     }
+  } else if (msg.type === "session_mode_updated") {
+    if (typeof msg.sessionId === "string" && ["interactive", "plan", "autopilot"].includes(msg.mode)) {
+      applySessionModeConfirmation(msg.sessionId, msg.mode);
+      const request = sessionModeRequests.get(JSON.stringify([state.activePeerId || "", msg.sessionId]));
+      if (request) request.latestMode = msg.mode;
+      if (msg.sessionId === state.activeSessionId) renderSessionHeader();
+      scheduleSessionsListRefresh(150);
+    }
+  } else if (msg.type === "session_permission_updated") {
+    if (typeof msg.sessionId === "string") applyPermissionModeConfirmation(msg.sessionId, msg.permissionMode);
   } else if (msg.type === "model_switch_failed") {
+    clearFailedModelSwitch(msg.sessionId);
     if (msg.sessionId === state.activeSessionId) {
       showToast(`Couldn't change the model: ${msg.error}`, "error", 8000);
+      scheduleActiveSessionRefresh(300);
+    }
+  } else if (msg.type === "model_switch_notice") {
+    sessionConfigRevision++;
+    state.sessionCache.delete(msg.sessionId);
+    if (msg.sessionId === state.activeSessionId) {
+      showToast(msg.message, msg.applied ? "ok" : "warn", 10000);
+      if (msg.applied) void loadSessionModelCatalog(state.activeSessionId, true);
+      scheduleActiveSessionRefresh(300);
+    }
+  } else if (msg.type === "session_command") {
+    // A command running in the session; /compact is the one with visible progress.
+    if (msg.sessionId === state.activeSessionId && msg.commandName === "compact") {
+      if (msg.phase === "started") compactingSessions.add(modelControlKey());
+      else compactingSessions.delete(modelControlKey());
+      renderModelCatalogStatus();
+      if (msg.phase === "complete" && (msg.outcome === "failed" || msg.outcome === "canceled")) {
+        showToast(msg.outcome === "failed" ? "Compacting the conversation failed." : "Compaction was cancelled.", "warn", 8000);
+      }
       scheduleActiveSessionRefresh(300);
     }
   } else if (msg.type === "models_updated") {
     // The desktop's offering changed (models, levels, or policy): redraw from the server's fresh copy.
     modelCatalogLoadedAt = 0;
-    void loadModelCatalog();
+    void loadModelCatalog(true);
     if (state.activeSessionId && (!msg.sessionId || msg.sessionId === state.activeSessionId)) {
       if (sessionModelCatalog) sessionModelCatalog.loadedAt = 0;
-      void loadSessionModelCatalog(state.activeSessionId);
+      void loadSessionModelCatalog(state.activeSessionId, true);
     }
   } else if (msg.type === "wan_status") {
     if (state.hostStatus && msg.wan) {
@@ -722,7 +844,8 @@ function handleLiveWsMessage(msg) {
     syncArrangeSelects();
     renderSessionsList();
   } else if (msg.type === "sessions_updated") {
-    loadSessionsList(false);
+    scheduleSessionsListRefresh(150);
+    if (state.activeSession?.pendingModel?.switching) scheduleActiveSessionRefresh(300);
   } else if (msg.type === "steering_queued") {
     if (msg.sessionId === state.activeSessionId && msg.steeringItem) {
       const exists = state.pendingSteering.some((x) => x.id === msg.steeringItem.id || x.prompt === msg.steeringItem.prompt);
@@ -731,49 +854,113 @@ function handleLiveWsMessage(msg) {
         renderTurns(true);
       }
     }
+  } else if (msg.type === "steering_failed" || msg.type === "steering_unconfirmed" || msg.type === "steering_held") {
+    if (msg.sessionId === state.activeSessionId) {
+      if (msg.type === "steering_failed") {
+        state.pendingSteering = state.pendingSteering.filter((x) => x.id !== msg.steeringItemId);
+      } else {
+        const item = state.pendingSteering.find((x) => x.id === msg.steeringItemId);
+        if (item && msg.type === "steering_held") item.waitsForCompaction = true;
+        else if (item) item.unconfirmed = true;
+        if (msg.type === "steering_held") {
+          compactingSessions.add(modelControlKey());
+          renderModelCatalogStatus();
+        }
+      }
+      renderTurns(false);
+    }
   } else if (msg.type === "session_file_updated") {
     if (msg.sessionId === state.activeSessionId) {
       scheduleActiveSessionRefresh(250);
     } else {
-      loadSessionsList(false);
+      scheduleSessionsListRefresh();
     }
+  } else if (msg.type === "session_live") {
+    if (msg.sessionId === state.activeSessionId) applyLiveUpdate(msg);
   } else if (msg.type === "session_event") {
     const { sessionId, event } = msg;
+    if (event?.type === "permission.requested" || event?.type === "permission.completed") {
+      scheduleSessionsListRefresh(150);
+      if (sessionId === state.activeSessionId) scheduleActiveSessionRefresh(150);
+      return;
+    }
     if (sessionId !== state.activeSessionId || !event) return;
     const evType = event.type || "";
-    const evData = event.data || {};
-
-    if (evType === "assistant.message_delta") {
-      if (!state.streaming) state.streaming = { content: "", reasoning: "" };
-      state.streaming.content += String(evData.deltaContent || "");
-      renderStreamingTurn();
-    } else if (evType === "assistant.reasoning_delta") {
-      if (!state.streaming) state.streaming = { content: "", reasoning: "" };
-      state.streaming.reasoning += String(evData.deltaContent || evData.delta || "");
-      renderStreamingTurn();
-    } else if (
+    if (evType.startsWith("session.canvas.") || evType.startsWith("session.widget.")) {
+      scheduleActiveSessionRefresh(200);
+      return;
+    }
+    if (!event.agentId && (evType === "session.compaction_start" || evType === "session.compaction_complete")) {
+      if (evType === "session.compaction_start") compactingSessions.add(modelControlKey());
+      else compactingSessions.delete(modelControlKey());
+      renderModelCatalogStatus();
+      if (evType === "session.compaction_complete" && event.data?.success === false) {
+        const reason = typeof event.data.error === "string" ? event.data.error : "";
+        showToast(`Compacting the conversation failed${reason ? `: ${reason}` : "."}`, "warn", 8000);
+      }
+      scheduleActiveSessionRefresh(300);
+      return;
+    }
+    if (!event.agentId && evType === "session.idle" && compactingSessions.delete(modelControlKey())) {
+      renderModelCatalogStatus();
+    }
+    if (!event.agentId && ["assistant.turn_start", "user.message", "session.idle"].includes(evType)) {
+      const running = evType !== "session.idle";
+      const session = state.activeSession;
+      if (session?.id === sessionId && session.isRunning !== running) {
+        sessionConfigRevision++;
+        session.isRunning = running;
+        session.activityStatus = running ? "busy" : "idle";
+        renderSessionHeader();
+      }
+    }
+    if (!event.agentId && evType === "session.model_change") {
+      sessionConfigRevision++;
+      scheduleActiveSessionRefresh(800);
+      return;
+    }
+    if (event.agentId) {
+      // Sub-agent progress: refresh its stream at a calmer pace; it never touches the root's live card.
+      if (/^(assistant\.message|assistant\.turn_end|tool\.execution_complete|subagent\.)/.test(evType)) {
+        scheduleActiveSessionRefresh(1500);
+      }
+      return;
+    }
+    if (
       evType === "assistant.message" ||
       evType === "user.message" ||
       evType === "tool.execution_complete" ||
-      evType === "assistant.turn_end"
+      evType === "assistant.turn_end" ||
+      evType === "session.idle" ||
+      evType === "session.error" ||
+      evType === "abort" ||
+      evType.startsWith("subagent.")
     ) {
-      state.streaming = null;
       scheduleActiveSessionRefresh(200);
+    } else if (evType === "tool.execution_start" || evType === "session.title_changed") {
+      scheduleActiveSessionRefresh(800);
     }
   }
 }
 
 // --- Back Gesture / History Overlay Management ---
+// The image action sheet comes first: it opens over the image viewer, so Back and Escape must close it first.
+const OVERLAY_MODALS = ["imageActionSheet", "newSessionModal", "permissionModeModal", "modelRatesModal", "commandOutputModal", "imageModal", "stlModal", "docModal", "mediaModal", "qrModal"];
+// Full-screen dialogs that keep focus and screen readers out of the app behind them.
+const INERT_MODALS = new Set(["newSessionModal", "permissionModeModal", "modelRatesModal", "commandOutputModal"]);
+
 function pushOverlayHistory(name) {
   state.overlayDepth += 1;
   window.history.pushState({ overlay: name, depth: state.overlayDepth }, "");
 }
 
 function closeAnyOpenOverlay() {
-  for (const id of ["imageModal", "stlModal", "docModal", "qrModal"]) {
+  for (const id of OVERLAY_MODALS) {
     const el = document.getElementById(id);
     if (el && el.classList.contains("open")) {
       el.classList.remove("open");
+      releaseViewer(id);
+      if (INERT_MODALS.has(id)) document.querySelector(".app-shell")?.removeAttribute("inert");
       return true;
     }
   }
@@ -796,18 +983,28 @@ function closeAnyOpenOverlay() {
   return false;
 }
 
+// Set while closeModalWithHistory drops a modal's own history entry, so that popstate closes nothing else.
+let skipOverlayPopstate = false;
+
 function closeModalWithHistory(modalId) {
   const el = document.getElementById(modalId);
   if (el && el.classList.contains("open")) {
     el.classList.remove("open");
+    releaseViewer(modalId);
+    if (INERT_MODALS.has(modalId)) document.querySelector(".app-shell")?.removeAttribute("inert");
     if (state.overlayDepth > 0 && window.history.state?.overlay) {
       state.overlayDepth = Math.max(0, state.overlayDepth - 1);
+      skipOverlayPopstate = true;
       window.history.back();
     }
   }
 }
 
 window.addEventListener("popstate", () => {
+  if (skipOverlayPopstate) {
+    skipOverlayPopstate = false;
+    return;
+  }
   if (state.overlayDepth > 0) {
     state.overlayDepth = Math.max(0, state.overlayDepth - 1);
   }
@@ -820,7 +1017,7 @@ window.__handleAndroidBack = () => {
 
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    for (const id of ["imageModal", "stlModal", "docModal", "qrModal"]) {
+    for (const id of OVERLAY_MODALS) {
       const el = document.getElementById(id);
       if (el && el.classList.contains("open")) {
         e.preventDefault();
@@ -853,6 +1050,7 @@ window.__onAppResume = ensureLiveConnectionOnWake;
 window.__onNetworkChanged = () => reconnectNow("network");
 
 // --- Data Loading & Instant Client Cache ---
+let sessionConfigRevision = 0;
 let prefetchScheduled = false;
 function schedulePrefetchTopSessions() {
   if (prefetchScheduled) return;
@@ -865,7 +1063,10 @@ function schedulePrefetchTopSessions() {
       // Prefetch is a nicety; never compete with the active session while reconnecting.
       if (conn.state !== "online") break;
       try {
+        const peer = state.activePeerId;
+        const revision = sessionConfigRevision;
         const data = await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}`);
+        if (state.activePeerId !== peer || sessionConfigRevision !== revision) continue;
         state.sessionCache.set(s.id, {
           ...data,
           cachedAt: Date.now(),
@@ -886,6 +1087,7 @@ async function loadHostStatus() {
       if (
         (sp.pinnedSessionIds && sp.pinnedSessionIds.length > 0) ||
         (sp.sessionOrderIds && sp.sessionOrderIds.length > 0) ||
+        (sp.collapsedParentIds && sp.collapsedParentIds.length > 0) ||
         state.uiPrefs.pinnedSessionIds.length === 0
       ) {
         state.uiPrefs = sp;
@@ -1024,14 +1226,209 @@ function renderHostSwitcherStrip() {
   });
 }
 
+let creationView = null;
+let creationViewSequence = 0;
+
+function renderCreationFields() {
+  const project = document.getElementById("newSessionKind").value === "project";
+  const source = document.getElementById("newProjectSource").value;
+  document.getElementById("newProjectFields").hidden = !project;
+  for (const [id, value] of [["newProjectExistingFields", "existing"], ["newProjectCloneFields", "clone"], ["newProjectFolderFields", "folder"]]) {
+    document.getElementById(id).hidden = source !== value;
+  }
+  const blank = project && source === "blank";
+  document.getElementById("newSessionNameLabel").textContent = blank ? "Project name" : "Name (optional)";
+  document.getElementById("newSessionName").required = blank;
+  document.getElementById("newSessionHelp").textContent = !project
+    ? "A standalone chat with this desktop's tools and MCPs. Choose your model and send the first message after creation."
+    : blank
+      ? `Creates a new Git repository in ${creationView?.options?.storagePath || "the desktop's project directory"}. Nothing is published to GitHub.`
+      : source === "existing"
+        ? "Repositories get an isolated worktree. Folder projects use their existing folder."
+        : source === "clone"
+          ? "Clones to the desktop's project directory using its configured credentials, then opens an isolated worktree."
+          : "Uses an existing folder on the desktop, not on your phone. No files are moved or overwritten.";
+  if (!creationView?.busy) document.getElementById("createSessionBtn").textContent = project ? "Create project session" : "Create chat";
+}
+
+function creationStatus(message, error = false) {
+  const status = document.getElementById("newSessionStatus");
+  status.textContent = message;
+  status.classList.toggle("error", error);
+}
+
+function creationStillVisible(view) {
+  return creationView === view && state.activePeerId === view.peer &&
+    document.getElementById("newSessionModal").classList.contains("open");
+}
+
+async function openNewSession() {
+  const peer = state.activePeerId;
+  const view = { peer, key: `ra_creation_v1:${peer || "local"}`, sequence: ++creationViewSequence, options: null, request: null, busy: false };
+  creationView = view;
+  const modal = document.getElementById("newSessionModal");
+  if (!modal.classList.contains("open")) { modal.classList.add("open"); pushOverlayHistory("newSessionModal"); }
+  document.querySelector(".app-shell")?.setAttribute("inert", "");
+  document.getElementById("newSessionHost").textContent = `Runs on ${state.hostStatus?.hostname || "the selected desktop"}, with its tools and MCPs.`;
+  document.getElementById("newSessionFields").disabled = true;
+  document.getElementById("createSessionBtn").disabled = true;
+  creationStatus("Loading desktop projects...");
+  try {
+    const saved = localStorage.getItem(view.key);
+    if (saved) {
+      view.request = JSON.parse(saved);
+      await monitorCreation(view);
+      return;
+    }
+    view.options = await apiFetch("/api/creation-options", { timeoutMs: 25_000 });
+    if (!creationStillVisible(view)) return;
+    document.getElementById("newProjectId").innerHTML = `<option value="">Choose a project</option>` +
+      view.options.projects.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.containerKind)})</option>`).join("");
+    document.getElementById("newProjectAccount").innerHTML = `<option value="">Desktop default account</option>` +
+      view.options.accounts.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.login)}${a.host ? ` (${escapeHtml(a.host)})` : ""}</option>`).join("");
+    const rememberedPermission = localStorage.getItem(NEW_SESSION_PERMISSION_KEY);
+    document.getElementById("newSessionPermissionMode").value =
+      rememberedPermission === "manual" || rememberedPermission === "allow-all" ? rememberedPermission : "";
+    renderNewSessionPermissionHelp();
+    document.getElementById("newSessionFields").disabled = false;
+    document.getElementById("createSessionBtn").disabled = false;
+    creationStatus("");
+    renderCreationFields();
+    document.getElementById("newSessionKind").focus();
+  } catch (error) {
+    if (!creationStillVisible(view)) return;
+    creationStatus(error.message, true);
+    document.getElementById("createSessionBtn").textContent = "Retry";
+    document.getElementById("createSessionBtn").disabled = false;
+  }
+}
+
+function creationRequestId() {
+  // crypto.randomUUID is unavailable on the Android app's plain-HTTP LAN origin.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+async function submitNewSession(event) {
+  event.preventDefault();
+  const view = creationView;
+  if (!view || view.busy) return;
+  if (!creationStillVisible(view)) {
+    creationStatus("The selected desktop changed. Close and reopen New.", true);
+    return;
+  }
+  if (!view.options && !view.request) return openNewSession();
+  if (!view.request) {
+    const value = (id) => document.getElementById(id).value.trim();
+    const kind = value("newSessionKind");
+    const permissionMode = value("newSessionPermissionMode");
+    if (permissionMode !== "manual" && permissionMode !== "allow-all") {
+      creationStatus("Choose the new session's tool permissions.", true);
+      document.getElementById("newSessionPermissionMode").focus();
+      return;
+    }
+    try {
+      localStorage.setItem(NEW_SESSION_PERMISSION_KEY, permissionMode);
+    } catch {
+      // The choice just won't be preselected next time.
+    }
+    view.request = {
+      requestId: creationRequestId(), kind, name: value("newSessionName"), permissionMode,
+      ...(kind === "project" ? {
+        source: value("newProjectSource"), projectId: value("newProjectId"),
+        url: value("newProjectUrl"), path: value("newProjectPath"), accountId: value("newProjectAccount"),
+      } : {}),
+    };
+  }
+  await monitorCreation(view);
+}
+
+async function monitorCreation(view) {
+  view.busy = true;
+  document.getElementById("newSessionFields").disabled = true;
+  document.getElementById("createSessionBtn").disabled = true;
+  document.getElementById("createSessionBtn").textContent = "Creating...";
+  creationStatus("Starting on the desktop...");
+  try {
+    localStorage.setItem(view.key, JSON.stringify(view.request));
+    let response = await apiFetch("/api/session-creations", { method: "POST", body: view.request });
+    while (creationStillVisible(view)) {
+      const op = response.operation;
+      creationStatus(op.message + (op.path ? `\n${op.path}` : ""), op.status === "failed" || op.status === "interrupted");
+      if (op.status === "complete") {
+        localStorage.removeItem(view.key);
+        view.request = null;
+        closeModalWithHistory("newSessionModal");
+        await loadSessionsList(false);
+        if (state.activePeerId === view.peer) {
+          await selectSession(op.sessionId);
+          document.querySelector('.view-tab[data-tab="stream"]')?.click();
+          document.getElementById("promptInput")?.focus();
+          showToast(op.message, op.warning ? "warn" : "info", op.warning ? 10_000 : 4000);
+        }
+        return;
+      }
+      if (op.status !== "running") {
+        localStorage.removeItem(view.key);
+        view.request = null;
+        // Keep the failure visible; another attempt must be an explicit new action.
+        document.getElementById("createSessionBtn").textContent = "Start another";
+        view.options = null;
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      if (!creationStillVisible(view)) return;
+      response = await apiFetch(`/api/session-creations/${encodeURIComponent(view.request.requestId)}`);
+    }
+  } catch (error) {
+    if (!creationStillVisible(view)) return;
+    if ([400, 409, 429, 503].includes(error.status)) {
+      localStorage.removeItem(view.key);
+      view.request = null;
+    }
+    creationStatus(`${error.message}${view.request ? "\nRetry checks the same request; it will not create a duplicate." : ""}`, true);
+    document.getElementById("createSessionBtn").textContent = "Retry";
+  } finally {
+    view.busy = false;
+    if (creationStillVisible(view)) {
+      document.getElementById("newSessionFields").disabled = Boolean(view.request) || !view.options;
+      document.getElementById("createSessionBtn").disabled = false;
+    }
+  }
+}
+
+function familySignature(sessions, sessionId) {
+  const parentId = sessions.find((s) => s.id === sessionId)?.parentSessionId;
+  return JSON.stringify([parentId, sessions.filter((s) => s.id === parentId || s.parentSessionId === sessionId)
+    .map((s) => [s.id, s.title, s.isRunning, s.branch, s.model, s.updatedAt])]);
+}
+
 async function loadSessionsList(autoSelectFirst = true) {
+  const peer = state.activePeerId;
+  const revision = sessionConfigRevision;
   try {
     const data = await apiFetch("/api/sessions");
+    if (state.activePeerId !== peer) return;
+    if (sessionConfigRevision !== revision) {
+      scheduleSessionsListRefresh(150);
+      return;
+    }
+    const previous = state.sessions;
     state.sessions = data.sessions || [];
     try {
       localStorage.setItem("ra_persisted_sessions_v1", JSON.stringify(state.sessions.slice(0, 25)));
     } catch {}
     renderSessionsList();
+    const active = state.activeSession;
+    if (active && familySignature(previous, active.id) !== familySignature(state.sessions, active.id)) {
+      active.parentSessionId = state.sessions.find((s) => s.id === active.id)?.parentSessionId;
+      renderAgentHierarchyBar();
+      renderWorkspaceStatusBar();
+      renderTodosAndMcps();
+    }
     if (autoSelectFirst && !state.activeSessionId && state.sessions.length > 0) {
       const savedId = localStorage.getItem("ra_active_session_id");
       const match = savedId && state.sessions.find((s) => s.id === savedId);
@@ -1046,18 +1443,21 @@ function applySessionPayload(data, scrollBottom = false) {
   state.activeSession = data.session;
   state.turns = data.turns || [];
   state.artifacts = data.artifacts || [];
+  state.canvases = data.canvases || [];
+  state.widgets = data.widgets || [];
+  state.panelsError = data.panelsError || null;
   state.subAgents = data.subAgents || [];
   state.detachedShells = data.detachedShells || [];
   if (switchedSession) {
+    releaseViewer("mediaModal");
+    document.getElementById("mediaModal")?.classList.remove("open");
     state.activeSubAgentId = null;
     state.activeDetachedShellId = null;
   }
   state.todos = data.todos || [];
   state.reviews = data.reviews || [];
   state.pendingSteering = data.pendingSteering || [];
-  if (data.streaming) {
-    state.streaming = data.streaming;
-  }
+  adoptDetailStreaming(data);
 
   try {
     localStorage.setItem(
@@ -1066,7 +1466,10 @@ function applySessionPayload(data, scrollBottom = false) {
         session: data.session,
         turns: (data.turns || []).slice(-60),
         artifacts: (data.artifacts || []).slice(0, 40),
-        subAgents: (data.subAgents || []).slice(0, 20),
+        canvases: data.canvases || [],
+        widgets: data.widgets || [],
+        panelsError: data.panelsError,
+        subAgents: [...state.subAgents].sort((a, b) => subAgentActivity(b) - subAgentActivity(a)).slice(0, 20),
         detachedShells: data.detachedShells || [],
         todos: data.todos || [],
         reviews: data.reviews || [],
@@ -1081,6 +1484,7 @@ function applySessionPayload(data, scrollBottom = false) {
   renderWorkspaceStatusBar();
   renderTurns(scrollBottom);
   renderArtifactsGallery();
+  renderPanels();
   renderReviewsQueue();
   renderTodosAndMcps();
   if (scrollBottom || state.stickToBottom) {
@@ -1089,6 +1493,14 @@ function applySessionPayload(data, scrollBottom = false) {
 }
 
 async function selectSession(sessionId) {
+  if (state.activeSessionId !== sessionId) {
+    releaseViewer("mediaModal");
+    document.getElementById("mediaModal")?.classList.remove("open");
+    releaseViewer("docModal");
+    document.getElementById("docModal")?.classList.remove("open");
+    releaseViewer("stlModal");
+    document.getElementById("stlModal")?.classList.remove("open");
+  }
   state.activeSessionId = sessionId;
   state.activeSubAgentId = null;
   state.activeDetachedShellId = null;
@@ -1096,6 +1508,8 @@ async function selectSession(sessionId) {
   updateJumpToBottomButton();
   localStorage.setItem("ra_active_session_id", sessionId);
   state.streaming = null;
+  state.streamingSeq = 0;
+  sendWatch();
   state.diff = null;
   document.getElementById("sessionsPanel")?.classList.remove("mobile-open");
   renderSessionsList();
@@ -1112,9 +1526,16 @@ async function selectSession(sessionId) {
     if (summary) {
       state.activeSession = summary;
       renderSessionHeader();
+    } else {
+      state.activeSession = null;
     }
+    renderActionBanner();
     state.turns = [];
     state.artifacts = [];
+    state.canvases = [];
+    state.widgets = [];
+    state.panelsError = null;
+    renderPanels();
     state.subAgents = [];
     state.detachedShells = [];
     state.todos = [];
@@ -1133,30 +1554,95 @@ async function selectSession(sessionId) {
   }
 }
 
-async function loadSessionDetail(sessionId, scrollBottom = false) {
+/** Takes the detail's live snapshot unless a newer session_live already arrived over the socket. */
+function adoptDetailStreaming(data) {
+  // Cached copies are old by definition; the socket's watch reply brings the current live state.
+  if (!data || data.cachedAt) return;
+  if (data.session?.id && data.session.id !== state.activeSessionId) return;
+  const seq = Number(data.liveSeq) || 0;
+  if (seq < (state.streamingSeq || 0)) return;
+  state.streamingSeq = seq;
+  state.streaming = data.streaming || null;
+}
+
+// Cheap fingerprint of what the stream renders, so unchanged refreshes skip the DOM rebuild while
+// tool status flips, longer replies, and sub-agent progress still redraw.
+function detailSignature(d) {
+  const turns = d?.turns || [];
+  const recent = turns
+    .slice(-4)
+    .map((t) =>
+      [
+        t.id,
+        (t.content || "").length,
+        (t.reasoningText || "").length,
+        (t.artifacts || []).length,
+        (t.toolCalls || []).map((c) => `${c.status || ""}${c.resultPreview ? 1 : 0}${(c.artifacts || []).length}`).join(""),
+      ].join(":")
+    )
+    .join("|");
+  const subs = (d?.subAgents || []).map((a) =>
+    `${a.toolCallId}:${a.name}:${a.status}:${a.turns?.length || 0}:${subAgentActivity(a)}`).join(",");
+  return [
+    turns.length,
+    recent,
+    (d?.artifacts || []).map((a) => `${a.id}:${a.publishedAt || ""}:${a.recordedAt || ""}:${a.updatedAt || ""}`).join(","),
+    subs,
+    (d?.detachedShells || []).map((s) => `${s.state || ""}${(s.logPreview || "").length}`).join(","),
+    (d?.pendingSteering || []).map((p) => `${p.id}${p.unconfirmed ? 1 : 0}${p.waitsForCompaction ? 1 : 0}`).join(","),
+    (d?.todos || []).map((t) => t.status).join(""),
+    (d?.reviews || []).length,
+  ].join("#");
+}
+
+// One detail request per session at a time. Asks that arrive mid-flight coalesce into a single
+// follow-up, spaced so a busy session can't keep the phone downloading back to back.
+const DETAIL_MIN_INTERVAL_MS = 700;
+const detailLoads = new Map();
+
+function loadSessionDetail(sessionId, scrollBottom = false) {
+  const inflight = detailLoads.get(sessionId);
+  if (inflight) {
+    inflight.dirty = true;
+    inflight.followUpScroll = inflight.followUpScroll || scrollBottom;
+    return inflight.promise;
+  }
+  const entry = { dirty: false, followUpScroll: false, promise: null };
+  detailLoads.set(sessionId, entry);
+  const startedAt = Date.now();
+  entry.promise = fetchSessionDetail(sessionId, scrollBottom).finally(() => {
+    detailLoads.delete(sessionId);
+    if (entry.dirty && state.activeSessionId === sessionId) {
+      const wait = Math.max(0, DETAIL_MIN_INTERVAL_MS - (Date.now() - startedAt));
+      setTimeout(() => loadSessionDetail(sessionId, entry.followUpScroll), wait);
+    }
+  });
+  return entry.promise;
+}
+
+async function fetchSessionDetail(sessionId, scrollBottom) {
+  const peer = state.activePeerId;
+  const revision = sessionConfigRevision;
   try {
     const data = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+    if (state.activePeerId !== peer) return;
+    if (sessionConfigRevision !== revision) {
+      if (state.activeSessionId === sessionId) scheduleActiveSessionRefresh(150);
+      return;
+    }
     const prevCached = state.sessionCache.get(sessionId);
     state.sessionCache.set(sessionId, { ...data, cachedAt: Date.now() });
     if (state.activeSessionId !== sessionId) return;
 
     // If we already rendered from cache and nothing changed, skip full DOM rebuild
-    if (
-      !scrollBottom &&
-      prevCached &&
-      prevCached.turns?.length === data.turns?.length &&
-      prevCached.artifacts?.length === data.artifacts?.length &&
-      prevCached.subAgents?.length === data.subAgents?.length &&
-      prevCached.detachedShells?.length === data.detachedShells?.length &&
-      prevCached.pendingSteering?.length === data.pendingSteering?.length &&
-      prevCached.turns?.[prevCached.turns.length - 1]?.content ===
-        data.turns?.[data.turns.length - 1]?.content &&
-      prevCached.turns?.[prevCached.turns.length - 1]?.toolCalls?.length ===
-        data.turns?.[data.turns.length - 1]?.toolCalls?.length
-    ) {
+    if (!scrollBottom && prevCached && detailSignature(prevCached) === detailSignature(data)) {
       state.activeSession = data.session;
+      state.todos = data.todos || [];
+      state.reviews = data.reviews || [];
+      adoptDetailStreaming(data);
       renderSessionHeader();
       renderActionBanner();
+      renderStreamingTurn();
       if (state.stickToBottom) {
         scrollStreamToBottomIfSticky(false);
       }
@@ -1208,21 +1694,534 @@ function updateHostBanner() {
 }
 
 // --- Model picker: the desktop app's live models, Copilot Fusion levels, efforts, and context windows ---
-// The server sends each catalog with the desktop picker's own layout (`picker`), so both list the same.
+// The server groups the live catalog; availability and supported options remain catalog-driven.
 const EFFORT_LABELS = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max" };
 let modelCatalogLoadedAt = 0;
 let modelCatalogHost = null;
+let modelCatalogRequest = null;
+let modelCatalogError = "";
+const MODEL_CATALOG_REFRESH_MS = 30_000;
 // The open session's own list: which models and Auto levels it accepts (sessions can use other accounts).
 let sessionModelCatalog = null;
 const catalogSignature = (c) =>
-  JSON.stringify([c?.models || [], c?.autoTiers || [], c?.defaultAutoTier || "", c?.picker || null]);
+  JSON.stringify([c?.models || [], c?.autoTiers || [], c?.defaultAutoTier || "", c?.picker || null, c?.stale]);
 const rememberedModelSelections = new Map();
-const modelConfigRequests = new Set();
+const modelConfigRequests = new Map();
+const stoppingSessions = new Set();
 const modelControlKey = () => JSON.stringify([state.activePeerId || "", state.activeSessionId]);
+const sessionModeRequests = new Map();
+
+function clearFailedModelSwitch(sessionId) {
+  // A detail refresh may already have copied the in-flight selection into the session.
+  sessionConfigRevision++;
+  const active = state.activeSession?.id === sessionId ? state.activeSession : null;
+  const listed = state.sessions.find((session) => session.id === sessionId);
+  for (const session of [active, listed, state.sessionCache.get(sessionId)?.session]) {
+    if (session?.pendingModel?.switching) delete session.pendingModel;
+  }
+  if (active) renderModelControls();
+}
+
+// --- Slash commands: the session's runtime commands and skills, run the way the desktop composer runs them ---
+const sessionCommandLists = new Map();
+const SESSION_COMMANDS_REFRESH_MS = 60_000;
+// Sessions compacting their conversation right now, by session key.
+const compactingSessions = new Set();
+let slashMenuIndex = 0;
+
+/** A failed lookup isn't an empty command list: the composer can't safely send the draft as chat. */
+async function loadSessionCommands(sessionId = state.activeSessionId, force = false) {
+  if (!sessionId) return { error: "Choose a session first." };
+  const key = JSON.stringify([state.activePeerId || "", sessionId]);
+  const cached = sessionCommandLists.get(key);
+  if (cached?.request) return cached.request;
+  if (!force && cached?.commands && Date.now() - cached.loadedAt < SESSION_COMMANDS_REFRESH_MS) return cached;
+  const request = apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/commands${force ? "?refresh=1" : ""}`, { timeoutMs: 80_000 })
+    .then((result) => {
+      if (!Array.isArray(result?.commands)) throw new Error("Desktop didn't return a command list.");
+      return { commands: result.commands, loadedAt: Date.now() };
+    })
+    .catch((err) => ({ error: err.message || "Couldn't load commands." }));
+  sessionCommandLists.set(key, { request });
+  const list = await request;
+  sessionCommandLists.set(key, list);
+  if (key === modelControlKey() && !document.getElementById("slashCommandMenu")?.hidden) renderSlashMenu();
+  return list;
+}
+
+function cachedSessionCommands() {
+  return sessionCommandLists.get(modelControlKey()) || null;
+}
+
+/** "/name args" in the composer, or null for anything else (including paths like "/home/x is broken"). */
+function parseSlashCommand(text) {
+  const match = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+  return match ? { name: match[1], args: (match[2] || "").trim() } : null;
+}
+
+/** Offers the matching commands while the composer holds only "/" and part of a command's name. */
+function renderSlashMenu() {
+  const menu = document.getElementById("slashCommandMenu");
+  const input = document.getElementById("promptInput");
+  if (!menu || !input) return;
+  const match = /^\/(\S*)$/.exec(input.value);
+  if (!match || !state.activeSessionId || document.activeElement !== input) {
+    menu.hidden = true;
+    return;
+  }
+  const typed = match[1].toLowerCase();
+  const list = cachedSessionCommands();
+  // Keep failures visible until Retry or Send; rendering the error must not start another lookup.
+  if (!list) void loadSessionCommands();
+  const commands = (list?.commands || [])
+    .filter((c) => c.name.toLowerCase().includes(typed))
+    .sort((a, b) => Number(!a.name.toLowerCase().startsWith(typed)) - Number(!b.name.toLowerCase().startsWith(typed)) ||
+      Number(a.kind === "skill") - Number(b.kind === "skill") || a.name.localeCompare(b.name));
+  slashMenuIndex = Math.min(slashMenuIndex, Math.max(0, commands.length - 1));
+  if (commands.length === 0) {
+    const note = list?.error ? `Commands unavailable: ${list.error}`
+      : list?.commands ? `No command matches /${typed}.` : "Loading commands…";
+    menu.innerHTML = `<div class="slash-menu-note" role="status">${escapeHtml(note)}</div>` +
+      (list?.error ? '<button type="button" class="btn" data-retry-commands>Retry</button>' : "");
+    menu.hidden = false;
+    return;
+  }
+  menu.innerHTML = commands.map((c, i) => {
+    const hint = c.hint ? `<span class="slash-item-hint">${escapeHtml(c.hint)}</span>` : "";
+    const desc = c.kind === "skill" ? `Skill · ${c.description || ""}` : c.description || "";
+    return `<button type="button" class="slash-item${i === slashMenuIndex ? " active" : ""}" role="option" aria-selected="${i === slashMenuIndex}" data-command="${escapeHtml(c.name)}">
+      <span class="slash-item-name">/${escapeHtml(c.name)}${hint}</span>
+      <span class="slash-item-desc">${escapeHtml(desc)}</span>
+    </button>`;
+  }).join("");
+  menu.hidden = false;
+}
+
+function chooseSlashCommand(name) {
+  const input = document.getElementById("promptInput");
+  if (!input) return;
+  input.value = `/${name} `;
+  slashMenuIndex = 0;
+  resizeComposer(input);
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+  renderSlashMenu();
+}
+
+/**
+ * Runs a slash command in the session through the desktop app. Its reply (e.g. /context) opens in a sheet;
+ * /compact reports its progress through the session's compaction events. Throws when it couldn't run.
+ */
+async function runSessionCommand(sessionId, name, args = "") {
+  const key = modelControlKey();
+  const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/commands`, {
+    method: "POST",
+    body: { name, args },
+    timeoutMs: 150_000,
+  });
+  if (modelControlKey() !== key) return result;
+  const output = (result.output || "").trim();
+  if (output) {
+    openCommandOutput(`/${name}`, output);
+  } else if (result.outcome === "continued_as_turn") {
+    showToast(`/${name} started.`, "ok");
+  } else if (name === "compact") {
+    compactingSessions.add(modelControlKey());
+    renderModelCatalogStatus();
+    showToast(
+      state.activeSession?.isRunning ? "The conversation compacts when the current turn ends." : "Compacting the conversation…",
+      "info",
+      6000
+    );
+  } else if (result.outcome === "queued") {
+    showToast(`/${name} runs when the current turn ends.`, "ok");
+  } else {
+    showToast(`/${name} done.`, "ok");
+  }
+  scheduleActiveSessionRefresh(500);
+  return result;
+}
+
+function openCommandOutput(title, text) {
+  const modal = document.getElementById("commandOutputModal");
+  if (!modal) return;
+  document.getElementById("commandOutputTitle").textContent = title;
+  document.getElementById("commandOutputText").textContent = text;
+  if (!modal.classList.contains("open")) {
+    modal.classList.add("open");
+    pushOverlayHistory("commandOutputModal");
+  }
+  document.querySelector(".app-shell")?.setAttribute("inert", "");
+  document.getElementById("closeCommandOutputBtn")?.focus();
+}
+
+function applySessionModeConfirmation(sessionId, mode) {
+  sessionConfigRevision++;
+  if (state.activeSession?.id === sessionId) state.activeSession.mode = mode;
+  const listed = state.sessions.find((session) => session.id === sessionId);
+  if (listed) listed.mode = mode;
+  const cached = state.sessionCache.get(sessionId);
+  if (cached?.session) cached.session.mode = mode;
+}
+
+function renderSessionModeControl() {
+  const select = document.getElementById("sessionModeSelect");
+  if (!select) return;
+  const request = sessionModeRequests.get(modelControlKey());
+  const mode = request?.mode || state.activeSession?.mode;
+  if (mode) select.value = mode;
+  select.disabled = !state.activeSession || Boolean(request);
+  select.setAttribute("aria-busy", String(Boolean(request)));
+  select.title = request ? "Waiting for desktop confirmation..." : "Agent mode does not grant tool approval.";
+}
+
+async function updateSessionMode(mode) {
+  if (!state.activeSessionId || !["interactive", "plan", "autopilot"].includes(mode)) return;
+  const sessionId = state.activeSessionId;
+  const peer = state.activePeerId;
+  const key = modelControlKey();
+  if (sessionModeRequests.has(key)) {
+    renderSessionModeControl();
+    return;
+  }
+  const request = { mode, latestMode: null };
+  sessionModeRequests.set(key, request);
+  sessionConfigRevision++;
+  renderSessionModeControl();
+  try {
+    const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/mode`, {
+      method: "POST", body: { mode }, timeoutMs: 25_000,
+    });
+    if (result?.ok !== true || !["interactive", "plan", "autopilot"].includes(result.mode)) {
+      throw new Error("The desktop did not confirm the session mode.");
+    }
+    if (state.activePeerId === peer) {
+      const applied = request.latestMode || result.mode;
+      applySessionModeConfirmation(sessionId, applied);
+      if (modelControlKey() === key) {
+        if (applied === "autopilot" && autopilotRejectsTools(state.activeSession)) {
+          showToast("Autopilot is on, but Always ask rejects tool requests in Autopilot. Tap Tools to change tool permissions.", "warn", 9000);
+        } else {
+          showToast(`Desktop mode: ${applied}.`, applied === mode ? "ok" : "warn");
+        }
+      }
+    }
+  } catch (error) {
+    if (modelControlKey() === key) showToast(`Couldn't change the mode: ${error.message}`, "error", 7000);
+  } finally {
+    sessionModeRequests.delete(key);
+    sessionConfigRevision++;
+    if (modelControlKey() === key) {
+      renderSessionHeader();
+      scheduleActiveSessionRefresh(150);
+      scheduleSessionsListRefresh(150);
+    }
+  }
+}
+
+// Tool permissions are separate from agent mode: Autopilot can't ask, so Always ask rejects its tool requests.
+const PERMISSION_MODE_ORDER = ["manual", "assisted", "allow-all"];
+const PERMISSION_MODE_INFO = {
+  manual: {
+    label: "Always ask",
+    detail: "Every tool, file and URL request waits for your approval. Autopilot can't ask, so it rejects them.",
+  },
+  assisted: {
+    label: "Assisted",
+    badge: "Experimental",
+    detail: "Uses AI to reduce approval prompts. Not a security boundary: it may approve dangerous or unintended actions.",
+  },
+  "allow-all": {
+    label: "Approve all",
+    detail: "Auto-approves every tool, file and URL request without asking. Needed for unattended Autopilot.",
+  },
+};
+const NEW_SESSION_PERMISSION_KEY = "ra_new_session_permission_mode";
+let permissionModeView = null;
+
+const permissionModeLabel = (mode) => PERMISSION_MODE_INFO[mode]?.label || "Unknown";
+
+function findSessionSummary(sessionId) {
+  if (state.activeSession?.id === sessionId) return state.activeSession;
+  return state.sessions.find((session) => session.id === sessionId) || state.sessionCache.get(sessionId)?.session || null;
+}
+
+function autopilotRejectsTools(session) {
+  return session?.mode === "autopilot" && session?.permissionMode?.effective === "manual";
+}
+
+function applyPermissionModeConfirmation(sessionId, permissionMode) {
+  if (!permissionMode || !PERMISSION_MODE_INFO[permissionMode.effective]) return;
+  const signature = JSON.stringify(permissionMode);
+  const holders = [
+    state.activeSession?.id === sessionId ? state.activeSession : null,
+    state.sessions.find((session) => session.id === sessionId),
+    state.sessionCache.get(sessionId)?.session,
+  ].filter(Boolean);
+  if (holders.every((holder) => JSON.stringify(holder.permissionMode ?? null) === signature)) return;
+  // Like a mode change, this makes in-flight list/detail responses stale.
+  sessionConfigRevision++;
+  for (const holder of holders) holder.permissionMode = permissionMode;
+  if (sessionId === state.activeSessionId) renderWorkspaceStatusBar();
+  if (permissionModeView?.sessionId === sessionId) renderPermissionModeModal();
+}
+
+function toolPermissionPill(session) {
+  const effective = session?.permissionMode?.effective;
+  if (autopilotRejectsTools(session)) {
+    return `<button id="toolPermissionPill" class="ws-pill ws-pill-warn" aria-label="Tool permissions: Always ask. Autopilot rejects tool requests. Change tool permissions.">Tools <span>Always ask · blocks Autopilot</span></button>`;
+  }
+  const label = effective ? permissionModeLabel(effective) : "Unknown";
+  return `<button id="toolPermissionPill" class="ws-pill" aria-label="Tool permissions: ${escapeHtml(label)}. Change tool permissions.">Tools <span style="color:#94a3b8">${escapeHtml(label)}</span></button>`;
+}
+
+function permissionModeStatus(message, error = false) {
+  if (!permissionModeView) return;
+  permissionModeView.status = message;
+  permissionModeView.error = error;
+  renderPermissionModeModal();
+}
+
+function repositoryTrustBlocksElevation(view) {
+  const trust = view.repositoryTrust;
+  return !view.trustLoaded || Boolean(view.trustError) ||
+    Boolean(trust && (trust.hasTrustGrant !== true || trust.status === "untrusted" || trust.status === "repository_untrusted"));
+}
+
+function renderPermissionModeModal() {
+  const view = permissionModeView;
+  if (!view) return;
+  const session = findSessionSummary(view.sessionId);
+  const current = session?.permissionMode || null;
+  const effective = current?.effective;
+  const available = current?.available?.length ? current.available : ["manual", "allow-all"];
+  const modes = PERMISSION_MODE_ORDER.filter((mode) => available.includes(mode) || mode === effective);
+  const selected = view.selected || effective || "";
+
+  const details = [`${session?.title || "This session"} on ${state.hostStatus?.hostname || "the selected desktop"}.`];
+  if (session?.mode) details.push(`Agent mode: ${session.mode}.`);
+  if (effective) details.push(`Desktop enforces: ${permissionModeLabel(effective)}.`);
+  if (current?.requested && effective && current.requested !== effective) {
+    details.push(`${permissionModeLabel(current.requested)} was requested, but the desktop enforces ${permissionModeLabel(effective)}.`);
+  }
+  if (autopilotRejectsTools(session)) details.push("Autopilot rejects tool requests until you change this.");
+  document.getElementById("permissionModeSession").textContent = details.join(" ");
+
+  const options = document.getElementById("permissionModeOptions");
+  const focused = options.contains(document.activeElement) ? document.activeElement.value : null;
+  options.innerHTML = modes.map((mode) => {
+    const info = PERMISSION_MODE_INFO[mode];
+    return `<label class="permission-mode-option">
+      <input type="radio" name="permissionMode" value="${escapeHtml(mode)}"${mode === selected ? " checked" : ""} />
+      <div><strong>${escapeHtml(info.label)}${info.badge ? ` (${escapeHtml(info.badge)})` : ""}${
+        mode === effective ? `<span class="permission-mode-current">Current</span>` : ""
+      }</strong><span>${escapeHtml(info.detail)}</span></div>
+    </label>`;
+  }).join("");
+  if (focused) options.querySelector(`input[value="${CSS.escape(focused)}"]`)?.focus();
+
+  document.getElementById("permissionModeFields").disabled = view.busy;
+  const status = document.getElementById("permissionModeStatus");
+  status.textContent = view.status || (view.loading && !current ? "Checking the desktop..." : "");
+  status.classList.toggle("error", Boolean(view.error));
+  const apply = document.getElementById("applyPermissionModeBtn");
+  const trustBlocked = selected !== "manual" && repositoryTrustBlocksElevation(view);
+  apply.disabled = view.busy || view.loading || view.trustLoading || trustBlocked ||
+    !PERMISSION_MODE_INFO[selected] || selected === effective;
+  apply.textContent = view.busy ? "Waiting for the desktop..." : "Apply";
+  renderRepositoryTrust();
+}
+
+function renderRepositoryTrust() {
+  const view = permissionModeView;
+  if (!view) return;
+  const trust = view.repositoryTrust;
+  const panel = document.getElementById("repositoryTrustPanel");
+  panel.hidden = view.trustLoaded && !trust && !view.trustError;
+  const needsReview = trust?.status === "repository_untrusted" || trust?.status === "untrusted";
+  document.getElementById("repositoryTrustTitle").textContent = !trust ? "Repository trust" :
+    trust.hasTrustGrant === false ? "Repository trust required" :
+    needsReview ? "Updated repository configuration needs review" : "Repository trusted";
+  document.getElementById("repositoryTrustDescription").textContent = !trust
+    ? "Checking the desktop's repository trust is separate from choosing a tool-permission mode."
+    : `${trust.projectName}\n${trust.repositoryPath}\n` + (trust.hasTrustGrant === false
+      ? "The desktop forces Always ask until you explicitly trust this repository. Choosing Approve all cannot override this restriction."
+      : needsReview ? "Review the changed configuration before accepting repository trust."
+      : "The desktop confirms repository trust. Tool permissions are still controlled separately below.");
+  document.getElementById("repositoryTrustReview").hidden = !needsReview;
+  document.getElementById("repositoryTrustSnapshot").textContent = trust
+    ? JSON.stringify({ sha256: trust.sha256, configuration: trust.summary || "No repository configuration reported in this snapshot." }, null, 2)
+    : "";
+  document.getElementById("repositoryTrustDecision").hidden = !trust?.canAccept;
+  const consent = document.getElementById("repositoryTrustConsent");
+  consent.checked = Boolean(view.trustConsent);
+  consent.disabled = view.busy || view.trustLoading;
+  const accept = document.getElementById("acceptRepositoryTrustBtn");
+  accept.disabled = view.busy || view.trustLoading || !view.trustConsent || !trust?.canAccept || state.activePeerId !== view.peer;
+  accept.textContent = view.trusting ? "Waiting for the desktop..." : "Trust repository and future changes";
+  const status = document.getElementById("repositoryTrustStatus");
+  status.textContent = view.trustError || view.trustStatus || (view.trustLoading ? "Checking repository trust..." :
+    needsReview && !trust?.canAccept ? "The desktop cannot accept this snapshot. Review its configuration errors in the desktop app." : "");
+  status.classList.toggle("error", Boolean(view.trustError));
+  document.getElementById("refreshRepositoryTrustBtn").disabled = view.busy || view.trustLoading;
+}
+
+async function refreshRepositoryTrustView(view) {
+  view.trustLoading = true;
+  view.trustConsent = false;
+  view.trustError = "";
+  view.trustStatus = "";
+  const revision = view.trustRevision = (view.trustRevision || 0) + 1;
+  if (permissionModeView === view) renderPermissionModeModal();
+  try {
+    const result = await apiFetch(`/api/sessions/${encodeURIComponent(view.sessionId)}/repository-trust`, { timeoutMs: 50_000 });
+    if (result?.ok !== true || result.repositoryTrust === undefined) throw new Error("The desktop did not return repository trust.");
+    if (revision !== view.trustRevision || state.activePeerId !== view.peer) return;
+    view.repositoryTrust = result.repositoryTrust || null;
+    view.trustLoaded = true;
+  } catch (error) {
+    if (revision !== view.trustRevision) return;
+    view.repositoryTrust = null;
+    view.trustError = `Couldn't review repository trust: ${error.message}`;
+  } finally {
+    if (revision === view.trustRevision) view.trustLoading = false;
+    if (permissionModeView === view) renderPermissionModeModal();
+  }
+}
+
+async function acceptRepositoryTrust() {
+  const view = permissionModeView;
+  if (!view || view.busy || view.trustLoading || !view.trustConsent || !view.repositoryTrust?.canAccept) return;
+  if (state.activePeerId !== view.peer) {
+    view.trustError = "The selected desktop changed. Close and reopen Tools.";
+    renderPermissionModeModal();
+    return;
+  }
+  const trust = view.repositoryTrust;
+  view.busy = true;
+  view.trusting = true;
+  view.trustConsent = false;
+  view.trustError = "";
+  view.trustStatus = "Waiting for the desktop to confirm repository trust...";
+  renderPermissionModeModal();
+  try {
+    const result = await apiFetch(`/api/sessions/${encodeURIComponent(view.sessionId)}/repository-trust`, {
+      method: "POST",
+      body: {
+        projectId: trust.projectId, workspaceId: trust.workspaceId || null, repositoryPath: trust.repositoryPath,
+        sha256: trust.sha256, trustAllFutureChanges: true,
+      },
+      timeoutMs: 120_000,
+    });
+    if (result?.ok !== true || result.repositoryTrust?.hasTrustGrant !== true ||
+        result.repositoryTrust?.trustAllFutureChanges !== true) {
+      throw new Error("The desktop did not confirm repository trust.");
+    }
+    if (state.activePeerId !== view.peer) return;
+    view.repositoryTrust = result.repositoryTrust;
+    view.trustStatus = "Desktop confirmed repository trust. Check the enforced tool permissions below.";
+    await refreshPermissionModeView(view);
+  } catch (error) {
+    await refreshRepositoryTrustView(view);
+    view.trustError = `${error.message} Review the refreshed snapshot before trying again.`;
+  } finally {
+    view.busy = false;
+    view.trusting = false;
+    if (permissionModeView === view) renderPermissionModeModal();
+  }
+}
+
+async function refreshPermissionModeView(view) {
+  view.loading = true;
+  renderPermissionModeModal();
+  try {
+    const result = await apiFetch(`/api/sessions/${encodeURIComponent(view.sessionId)}/permission-mode`);
+    if (state.activePeerId === view.peer) applyPermissionModeConfirmation(view.sessionId, result.permissionMode);
+  } catch (error) {
+    if (permissionModeView === view && !view.busy) {
+      view.status = `Couldn't read the current tool permissions: ${error.message}`;
+      view.error = true;
+    }
+  } finally {
+    view.loading = false;
+    if (permissionModeView === view) renderPermissionModeModal();
+  }
+}
+
+function openPermissionMode() {
+  const session = state.activeSession;
+  const modal = document.getElementById("permissionModeModal");
+  if (!session || !modal) return;
+  if (!modal.classList.contains("open")) {
+    modal.classList.add("open");
+    pushOverlayHistory("permissionModeModal");
+  }
+  document.querySelector(".app-shell")?.setAttribute("inert", "");
+  const view = {
+    sessionId: session.id, peer: state.activePeerId, selected: null, busy: false, loading: false, status: "", error: false,
+    repositoryTrust: null, trustLoading: true, trustLoaded: false, trustConsent: false,
+  };
+  permissionModeView = view;
+  void refreshPermissionModeView(view);
+  void refreshRepositoryTrustView(view);
+  document.getElementById("closePermissionModeBtn")?.focus();
+}
+
+async function applyPermissionMode(event) {
+  event.preventDefault();
+  const view = permissionModeView;
+  if (!view || view.busy || view.loading || view.trustLoading) return;
+  const mode = view.selected;
+  if (!PERMISSION_MODE_INFO[mode]) return;
+  if (state.activePeerId !== view.peer) {
+    permissionModeStatus("The selected desktop changed. Close and reopen Tools.", true);
+    return;
+  }
+  if (mode !== "manual" && repositoryTrustBlocksElevation(view)) {
+    permissionModeStatus("Review repository trust above before changing unattended tool permissions.", true);
+    return;
+  }
+  view.busy = true;
+  permissionModeStatus(`Waiting for the desktop to enforce ${permissionModeLabel(mode)}...`);
+  try {
+    const result = await apiFetch(`/api/sessions/${encodeURIComponent(view.sessionId)}/permission-mode`, {
+      method: "POST", body: { mode }, timeoutMs: 25_000,
+    });
+    if (result?.ok !== true || result.permissionMode?.effective !== mode) {
+      throw new Error("The desktop did not confirm the tool permissions.");
+    }
+    if (state.activePeerId === view.peer) applyPermissionModeConfirmation(view.sessionId, result.permissionMode);
+    if (permissionModeView === view) {
+      view.selected = null;
+      view.status = `Desktop confirmed: ${permissionModeLabel(mode)}.`;
+      view.error = false;
+    }
+    if (view.sessionId === state.activeSessionId && state.activePeerId === view.peer) showToast(`Tool permissions: ${permissionModeLabel(mode)}.`, "ok");
+  } catch (error) {
+    if (error.data?.permissionMode && state.activePeerId === view.peer) {
+      applyPermissionModeConfirmation(view.sessionId, error.data.permissionMode);
+    }
+    if (permissionModeView === view) {
+      view.status = error.message;
+      view.error = true;
+    }
+  } finally {
+    view.busy = false;
+    if (permissionModeView === view) renderPermissionModeModal();
+  }
+}
+
+function renderNewSessionPermissionHelp() {
+  const mode = document.getElementById("newSessionPermissionMode").value;
+  document.getElementById("newSessionPermissionHelp").textContent = PERMISSION_MODE_INFO[mode]?.detail ||
+    "Applies to this session and the sessions and agents it starts. You can change it later from Tools.";
+}
 
 function offersCopilotFusion(catalog = activeModelCatalog()) {
   // Standard still has type "auto"; the whole routing family is branded Copilot Fusion.
-  return (catalog?.autoTiers || []).some((t) => t.kind === "fusion" && t.visible);
+  return catalog?.picker
+    ? catalog.picker.autoLabel === "Copilot Fusion"
+    : (catalog?.autoTiers || []).some((t) => (t.fusionTier || t.kind === "fusion") && t.visible);
 }
 
 function rememberModelSelection(selection) {
@@ -1249,7 +2248,7 @@ function fusionSelection() {
   const preferred = listed ? catalog.picker.defaultAutoTier : catalog?.defaultAutoTier;
   const tier =
     tiers.find((t) => t.id === remembered && t.enabled) ||
-    tiers.find((t) => t.id === preferred && t.enabled && (listed || t.visible)) ||
+    tiers.find((t) => t.id === preferred && t.enabled && (listed ? listed.includes(t.id) : t.visible)) ||
     tiers.find((t) => t.enabled && (listed ? listed.includes(t.id) : t.visible));
   return tier ? { model: "auto", autoTier: tier.id } : { model: "auto" };
 }
@@ -1266,61 +2265,301 @@ function manualFallbackSelection() {
 
 async function loadModelCatalog(force = false) {
   const host = state.activePeerId || "";
-  if (host !== modelCatalogHost) force = true; // Another desktop can have a different account and catalog.
-  if (!force && state.modelCatalog && Date.now() - modelCatalogLoadedAt < 5 * 60_000) return;
-  const before = catalogSignature(activeModelCatalog());
-  try {
-    state.modelCatalog = await apiFetch(`/api/models${force ? "?refresh=1" : ""}`);
-    modelCatalogLoadedAt = Date.now();
-    modelCatalogHost = host;
-  } catch {
-    // Older desktops (and failed requests) fall back to the plain model list in the host status.
-    const plain = state.hostStatus?.availableModels || [];
-    if (plain.length > 0 && (!state.modelCatalog || state.modelCatalog.source === "status" || host !== modelCatalogHost)) {
-      state.modelCatalog = {
-        models: plain.map((m) => ({ id: m.id, name: m.name, enabled: true, efforts: [] })),
-        autoTiers: [],
-        defaultAutoTier: "balance",
-        source: "status",
-      };
-      modelCatalogHost = host;
-    }
+  if (modelCatalogRequest?.host === host) {
+    if (force) modelCatalogRequest.refreshAgain = true;
+    return modelCatalogRequest.promise;
   }
-  // Rebuilding the selects while a native picker is opening can glitch it, so only redraw on change.
-  if (catalogSignature(activeModelCatalog()) !== before) renderModelControls();
+  if (host !== modelCatalogHost) force = true; // Another desktop can have a different account and catalog.
+  if (!force && state.modelCatalog && Date.now() - modelCatalogLoadedAt < MODEL_CATALOG_REFRESH_MS) return;
+  const request = { host, refreshAgain: force, promise: null };
+  modelCatalogRequest = request;
+  request.promise = (async () => {
+    do {
+      const refresh = request.refreshAgain;
+      request.refreshAgain = false;
+      const before = catalogSignature(activeModelCatalog());
+      try {
+        const catalog = await apiFetch(`/api/models${refresh ? "?refresh=1" : ""}`);
+        if (modelCatalogRequest !== request || host !== (state.activePeerId || "")) return;
+        if (request.refreshAgain) continue; // An update arrived while this response was in flight.
+        if (!Array.isArray(catalog?.models)) throw new Error("No model catalog was returned.");
+        state.modelCatalog = catalog;
+        modelCatalogLoadedAt = Date.now();
+        modelCatalogHost = host;
+        modelCatalogError = "";
+      } catch (err) {
+        if (modelCatalogRequest !== request || host !== (state.activePeerId || "")) return;
+        if (request.refreshAgain) continue;
+        modelCatalogError = err.message;
+        console.warn("Couldn't refresh model options:", err.message);
+        if (state.modelCatalog && modelCatalogHost === host) state.modelCatalog = { ...state.modelCatalog, stale: true };
+        modelCatalogLoadedAt = Date.now();
+      }
+      if (catalogSignature(activeModelCatalog()) !== before) renderModelControls();
+    } while (request.refreshAgain && modelCatalogRequest === request && host === (state.activePeerId || ""));
+  })().finally(() => {
+    if (modelCatalogRequest === request) modelCatalogRequest = null;
+    renderModelCatalogStatus();
+  });
+  renderModelCatalogStatus();
+  return request.promise;
 }
 
 let sessionModelCatalogLoading = null;
 async function loadSessionModelCatalog(sessionId, force = false) {
   if (!sessionId) return;
   const host = state.activePeerId || "";
-  const cached = sessionModelCatalog;
-  const fresh = cached && cached.sessionId === sessionId && cached.host === host && Date.now() - cached.loadedAt < 60_000;
-  if (!force && (fresh || sessionModelCatalogLoading === sessionId)) return;
-  sessionModelCatalogLoading = sessionId;
-  const before = catalogSignature(activeModelCatalog());
-  let catalog = null;
-  try {
-    const reply = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/models${force ? "?refresh=1" : ""}`);
-    if (Array.isArray(reply?.models)) catalog = reply;
-  } catch {
-    // Older desktops have no per-session list; the account catalog stands in (cached as a miss).
-  } finally {
-    if (sessionModelCatalogLoading === sessionId) sessionModelCatalogLoading = null;
+  if (sessionModelCatalogLoading?.sessionId === sessionId && sessionModelCatalogLoading.host === host) {
+    if (force) sessionModelCatalogLoading.refreshAgain = true;
+    return sessionModelCatalogLoading.promise;
   }
-  sessionModelCatalog = { sessionId, host, catalog, loadedAt: Date.now() };
-  if (state.activeSessionId === sessionId && catalogSignature(activeModelCatalog()) !== before) renderModelControls();
+  const cached = sessionModelCatalog;
+  const fresh = cached && cached.sessionId === sessionId && cached.host === host &&
+    Date.now() - cached.loadedAt < MODEL_CATALOG_REFRESH_MS;
+  if (!force && fresh) return;
+  const request = { sessionId, host, refreshAgain: force, promise: null };
+  sessionModelCatalogLoading = request;
+  const isCurrent = () => sessionModelCatalogLoading === request && state.activeSessionId === sessionId &&
+    host === (state.activePeerId || "");
+  request.promise = (async () => {
+    do {
+      const refresh = request.refreshAgain;
+      request.refreshAgain = false;
+      const before = catalogSignature(activeModelCatalog());
+      try {
+        const catalog = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/models${refresh ? "?refresh=1" : ""}`);
+        if (!isCurrent()) return;
+        if (request.refreshAgain) continue;
+        if (!Array.isArray(catalog?.models)) throw new Error("No session model catalog was returned.");
+        sessionModelCatalog = { sessionId, host, catalog, loadedAt: Date.now() };
+      } catch (err) {
+        if (!isCurrent()) return;
+        if (request.refreshAgain) continue;
+        console.warn("Couldn't refresh session model options:", err.message);
+        const previous = sessionModelCatalog;
+        const catalog = previous?.sessionId === sessionId && previous.host === host ? previous.catalog : null;
+        sessionModelCatalog = { sessionId, host, catalog: catalog ? { ...catalog, stale: true } : null,
+          error: err.message, loadedAt: Date.now() };
+      }
+      if (catalogSignature(activeModelCatalog()) !== before) renderModelControls();
+    } while (request.refreshAgain && isCurrent());
+  })().finally(() => {
+    if (sessionModelCatalogLoading === request) sessionModelCatalogLoading = null;
+    renderModelCatalogStatus();
+  });
+  renderModelCatalogStatus();
+  return request.promise;
 }
 
 /** The catalog for the open session: its own list once loaded, else the account's. */
 function activeModelCatalog() {
   const sc = sessionModelCatalog;
   if (sc?.catalog && sc.sessionId === state.activeSessionId && sc.host === (state.activePeerId || "")) return sc.catalog;
-  return state.modelCatalog;
+  return modelCatalogHost === (state.activePeerId || "") ? state.modelCatalog : null;
 }
 
 function catalogModel(id) {
-  return (activeModelCatalog()?.models || []).find((m) => m.id === id) || state.modelCatalog?.models?.find((m) => m.id === id) || null;
+  return (activeModelCatalog()?.models || []).find((m) => m.id === id) || null;
+}
+
+function renderModelCatalogStatus() {
+  const el = document.getElementById("sessionModelCatalogStatus");
+  if (!el) return;
+  const host = state.activePeerId || "";
+  const catalog = activeModelCatalog();
+  const sessionError = sessionModelCatalog?.sessionId === state.activeSessionId && sessionModelCatalog.host === host
+    ? sessionModelCatalog.error : "";
+  const loading = modelCatalogRequest?.host === host ||
+    (sessionModelCatalogLoading?.sessionId === state.activeSessionId && sessionModelCatalogLoading?.host === host);
+  const stale = catalog?.stale || sessionError || (modelCatalogHost === host && modelCatalogError);
+  const pending = state.activeSession?.pendingModel;
+  const switching = modelConfigRequests.has(modelControlKey()) || pending?.switching;
+  const compacting = compactingSessions.has(modelControlKey()) || Boolean(pending?.compacting);
+  el.textContent = switching ? "Switching model…" : loading ? "Refreshing options..." : !catalog ? "Options unavailable" : stale ? "Cached options"
+    : compacting ? "Compacting conversation…"
+    : pending?.compactsConversation ? "Next message compacts first"
+    : pending ? (state.activeSession.isRunning === false ? "Waiting for Desktop…" : "Applies after this turn") : "";
+  el.title = switching ? "Waiting for Desktop to load the session and confirm the change." : sessionError || (modelCatalogHost === host && modelCatalogError) ||
+    (stale ? "The desktop hasn't confirmed these options. They'll refresh on reconnect."
+      : compacting
+        ? "Desktop is compacting the conversation. This can take several minutes; the new model and any held messages follow."
+      : pending?.compactsConversation
+        ? "The conversation is too large for this model. Compact now, or your next message compacts it first; then the model changes."
+      : pending && state.activeSession.isRunning === false ? "Waiting for Desktop to apply the queued model."
+      : pending ? "Steering joins the current turn; the new model and level take effect once the turn ends." : "");
+  el.style.display = el.textContent ? "" : "none";
+  const compactNow = document.getElementById("compactNowBtn");
+  if (compactNow) compactNow.hidden = switching || !pending?.compactsConversation || compacting;
+  renderModelRates();
+}
+
+// --- AI credit rates: each model's per-token prices, from the desktop's live Copilot catalog ---
+let modelRatesUnit = (() => {
+  try {
+    return localStorage.getItem("ra_model_rates_unit") === "usd" ? "usd" : "credits";
+  } catch {
+    return "credits";
+  }
+})();
+let modelRatesSignature = "";
+
+/** A rate per 1M tokens: AI credits worded like the desktop's model details, or USD (1 AI credit = $0.01). */
+function formatModelRate(credits, unit = "credits") {
+  if (typeof credits !== "number" || !Number.isFinite(credits)) return "—";
+  if (unit === "usd") {
+    const usd = credits / 100;
+    if (usd > 0 && usd < 0.001) return "<$0.001";
+    const digits = usd === 0 || usd >= 1 ? 2 : usd >= 0.1 ? 3 : 4;
+    return `$${usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: digits })}`;
+  }
+  if (credits > 0 && credits < 0.01) return "<0.01";
+  return credits.toLocaleString(undefined, { maximumFractionDigits: credits >= 100 ? 0 : credits >= 10 ? 1 : 2 });
+}
+
+function tokenCountLabel(tokens) {
+  if (tokens >= 1_000_000) return `${Number((tokens / 1_000_000).toFixed(1))}M`;
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+  return String(tokens);
+}
+
+function modelRateTable(model, unit) {
+  const tiers = model.pricing || [];
+  if (tiers.length === 0) return `<p class="rates-note">Rates not published.</p>`;
+  const columns = [
+    ["input", "Input"],
+    ["cachedInput", "Cached"],
+    ...(tiers.some((t) => t.cacheWrite !== undefined) ? [["cacheWrite", "Cache write"]] : []),
+    ["output", "Output"],
+  ];
+  const rows = tiers
+    .map((t) => {
+      // Long-context rates apply once the prompt passes the threshold.
+      const size = t.threshold
+        ? `${t.id === "long_context" ? ">" : "≤"} ${tokenCountLabel(t.threshold)}`
+        : tiers.length > 1 ? t.label : "Any size";
+      const cells = columns.map(([key]) => `<td>${escapeHtml(formatModelRate(t[key], unit))}</td>`).join("");
+      return `<tr><th scope="row">${escapeHtml(size)}</th>${cells}</tr>`;
+    })
+    .join("");
+  const head = columns.map(([, label]) => `<th scope="col">${label}</th>`).join("");
+  return `<table class="rates-table"><thead><tr><th scope="col">Prompt</th>${head}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function modelRateCard(model, { current, reason, unit }) {
+  const unavailable = model.enabled === false;
+  const tags = [
+    current ? `<span class="rates-tag current">In use</span>` : "",
+    model.badge ? `<span class="rates-tag" title="Premium request multiplier">${escapeHtml(model.badge)}</span>` : "",
+    model.discountPercent ? `<span class="rates-tag deal">${escapeHtml(String(model.discountPercent))}% off</span>` : "",
+    unavailable ? `<span class="rates-tag muted">Not available</span>` : "",
+  ].join("");
+  const why = unavailable ? reason || model.policyTerms : "";
+  return `<article class="rates-card${current ? " current" : ""}${unavailable ? " unavailable" : ""}"${current ? ' id="modelRatesCurrent"' : ""}>
+    <div class="rates-card-head"><strong>${escapeHtml(model.name || model.id)}</strong><span class="rates-tags">${tags}</span></div>
+    ${modelRateTable(model, unit)}${why ? `<p class="rates-note">${escapeHtml(why)}</p>` : ""}
+  </article>`;
+}
+
+/** Auto / Copilot Fusion: no per-token price of its own, only the discounts and offers the catalog lists. */
+function autoRateCard(catalog, selection) {
+  const auto = (catalog.models || []).find((m) => m.id === "auto");
+  if (!auto) return "";
+  const hasFusion = offersCopilotFusion(catalog);
+  const label = catalog.picker?.autoLabel || (hasFusion ? "Copilot Fusion" : "Auto");
+  const current = selection?.model === "auto";
+  const listed = catalog.picker?.autoTiers || (catalog.autoTiers || []).filter((t) => t.visible).map((t) => t.id);
+  const levels = (catalog.autoTiers || []).filter((t) => t.enabled && listed.includes(t.id));
+  const levelHtml = levels
+    .map((t) => {
+      const inUse = current && t.id === selection.autoTier;
+      const deal = t.promo?.discountPercent ? ` <span class="rates-tag deal">${escapeHtml(String(t.promo.discountPercent))}% off</span>` : "";
+      return `<li${inUse ? ' class="current"' : ""}><strong>${escapeHtml(t.name)}</strong>${inUse ? ` <span class="rates-tag current">In use</span>` : ""}${deal}${
+        t.promo?.message ? `<div class="rates-note">${escapeHtml(t.promo.message)}</div>` : ""
+      }</li>`;
+    })
+    .join("");
+  // Like the desktop picker, Fusion shows its levels' offers rather than Auto's own discount.
+  const discount = !hasFusion && auto.discountPercent ? `<span class="rates-tag deal">${escapeHtml(String(auto.discountPercent))}% off</span>` : "";
+  return `<article class="rates-card${current ? " current" : ""}${auto.enabled === false ? " unavailable" : ""}"${current ? ' id="modelRatesCurrent"' : ""}>
+    <div class="rates-card-head"><strong>${escapeHtml(label)}</strong><span class="rates-tags">${current ? `<span class="rates-tag current">In use</span>` : ""}${discount}</span></div>
+    <p class="rates-note">No fixed per-token rate: cost follows the models it chooses for each request.</p>
+    ${levelHtml ? `<ul class="rates-levels">${levelHtml}</ul>` : ""}
+  </article>`;
+}
+
+/** The desktop picker's order: featured models, "More models", then disabled ones. */
+function modelRatesOrder(catalog, currentModel) {
+  const models = (catalog.models || []).filter((m) => m.id !== "auto");
+  const byId = new Map(models.map((m) => [m.id, m]));
+  const picker = catalog.picker;
+  const ids = picker
+    ? [...(picker.featured || []), ...(picker.more || []), ...(picker.disabled || []).map((d) => d.id)]
+    : [...models.filter((m) => m.enabled !== false), ...models.filter((m) => m.enabled === false)].map((m) => m.id);
+  if (currentModel && byId.has(currentModel) && !ids.includes(currentModel)) ids.unshift(currentModel);
+  return [...new Set(ids)].map((id) => byId.get(id)).filter(Boolean);
+}
+
+function renderModelRates({ scrollToCurrent = false } = {}) {
+  const modal = document.getElementById("modelRatesModal");
+  const list = document.getElementById("modelRatesList");
+  const source = document.getElementById("modelRatesSource");
+  if (!modal?.classList.contains("open") || !list || !source) return;
+  const host = state.activePeerId || "";
+  const catalog = activeModelCatalog();
+  const loading = modelCatalogRequest?.host === host ||
+    (sessionModelCatalogLoading?.sessionId === state.activeSessionId && sessionModelCatalogLoading?.host === host);
+  const selection = state.activeSessionId ? state.activeSession?.pendingModel || state.activeSession || null : null;
+  const hostname = state.hostStatus?.hostname || "";
+  const signature = JSON.stringify([catalogSignature(catalog), modelRatesUnit, selection?.model || "", selection?.autoTier || "",
+    loading, modelCatalogHost === host ? modelCatalogError : "", hostname]);
+  if (signature === modelRatesSignature && !scrollToCurrent) return;
+  modelRatesSignature = signature;
+
+  for (const [id, unit] of [["modelRatesUnitCredits", "credits"], ["modelRatesUnitUsd", "usd"]]) {
+    const button = document.getElementById(id);
+    button?.setAttribute("aria-pressed", String(modelRatesUnit === unit));
+    button?.classList.toggle("btn-primary", modelRatesUnit === unit);
+  }
+  if (!catalog) {
+    const error = modelCatalogHost === host ? modelCatalogError : "";
+    source.textContent = loading ? "Loading rates from the desktop..." : error ? `Couldn't load rates: ${error}` : "Rates unavailable.";
+    list.innerHTML = "";
+    return;
+  }
+  const scope = catalog === state.modelCatalog ? "" : " for this session";
+  source.textContent = `${modelRatesUnit === "usd" ? "USD" : "AI credits"} per 1M tokens · 1 AI credit = $0.01 · ` +
+    `From ${hostname ? `${hostname}'s` : "the desktop's"} Copilot catalog${scope}${catalog.stale ? " (cached)" : ""}.`;
+  const reasons = new Map((catalog.picker?.disabled || []).map((d) => [d.id, d.reason]));
+  const cards = modelRatesOrder(catalog, selection?.model).map((m) =>
+    modelRateCard(m, { current: selection?.model === m.id, reason: reasons.get(m.id), unit: modelRatesUnit })
+  );
+  list.innerHTML = autoRateCard(catalog, selection) + cards.join("") ||
+    `<p class="rates-note">The desktop hasn't listed any models.</p>`;
+  if (scrollToCurrent) document.getElementById("modelRatesCurrent")?.scrollIntoView?.({ block: "center" });
+}
+
+function openModelRates() {
+  const modal = document.getElementById("modelRatesModal");
+  if (!modal) return;
+  if (!modal.classList.contains("open")) {
+    modal.classList.add("open");
+    pushOverlayHistory("modelRatesModal");
+  }
+  document.querySelector(".app-shell")?.setAttribute("inert", "");
+  renderModelRates({ scrollToCurrent: true });
+  void loadModelCatalog();
+  if (state.activeSessionId) void loadSessionModelCatalog(state.activeSessionId);
+  document.getElementById("closeModelRatesBtn")?.focus();
+}
+
+function setModelRatesUnit(unit) {
+  modelRatesUnit = unit === "usd" ? "usd" : "credits";
+  try {
+    localStorage.setItem("ra_model_rates_unit", modelRatesUnit);
+  } catch {
+    // Private mode or a full store: the choice just won't be remembered.
+  }
+  renderModelRates();
 }
 
 function defaultEffortFor(model) {
@@ -1372,16 +2611,17 @@ function setModelControlsBusy(busy) {
 function renderModelControls() {
   const modelSel = document.getElementById("sessionModelSelect");
   if (!modelSel) return;
+  renderModelCatalogStatus();
   const s = state.activeSession;
   const catalog = activeModelCatalog();
   const models = catalog?.models || [];
   // A change waiting for the current turn to end is what the session runs next, so show it.
-  const pending = s?.pendingModel || null;
+  const pending = modelConfigRequests.get(modelControlKey()) || s?.pendingModel || null;
   const sel = pending || s || {};
   const currentModel = sel.model || "auto";
   const isAuto = currentModel === "auto";
   const hasFusion = offersCopilotFusion(catalog);
-  const busy = modelConfigRequests.has(modelControlKey());
+  const busy = Boolean(pending?.switching);
   if (!busy) {
     rememberModelSelection(s);
     rememberModelSelection(pending);
@@ -1420,12 +2660,12 @@ function renderModelControls() {
     // Keep the session's model visible even when it isn't listed (not offered, or listed only as a level).
     const known = byId.get(currentModel);
     const label = known ? (currentModel === "auto" ? autoLabel : known.name) : currentModel;
-    html = `<option value="${escapeHtml(currentModel)}">${escapeHtml(label)}${known || !models.length ? "" : " (not offered)"}</option>${html}`;
+    html = `<option value="${escapeHtml(currentModel)}" disabled>${escapeHtml(label)}${known || !catalog ? "" : " (not offered)"}</option>${html}`;
   }
   modelSel.innerHTML = html || `<option value="auto">Auto</option>`;
   modelSel.value = currentModel;
   modelSel.classList.toggle("pending", Boolean(pending));
-  modelSel.title = pending ? "Switches when the current turn ends" : "Model";
+  modelSel.title = pending ? "Pending model change" : "Model";
 
   const model = catalogModel(currentModel);
   const fusionToggle = document.getElementById("sessionFusionToggle");
@@ -1434,10 +2674,12 @@ function renderModelControls() {
     fusionToggle.setAttribute("aria-checked", String(isAuto));
     fusionToggle.classList.toggle("pending", Boolean(pending));
     fusionToggle.title = pending
-      ? "Switches when the current turn ends"
+      ? "Pending model change"
       : isAuto ? "Turn off Copilot Fusion and use a specific model" : "Let Copilot Fusion choose the models";
+    // Sessions that publish no levels still accept plain Copilot Fusion; otherwise a usable level is needed.
+    const tierIds = picker ? picker.autoTiers || [] : (catalog?.autoTiers || []).filter((t) => t.visible).map((t) => t.id);
     const canEnable = models.some((m) => m.id === "auto" && m.enabled) &&
-      (picker ? Boolean(picker.defaultAutoTier) : (catalog?.autoTiers || []).some((t) => t.enabled && t.visible));
+      (tierIds.length === 0 || (catalog?.autoTiers || []).some((t) => t.enabled && tierIds.includes(t.id)));
     fusionToggle.disabled = busy || (!isAuto && !canEnable);
   }
 
@@ -1462,7 +2704,7 @@ function renderModelControls() {
         // The session's level isn't recorded anywhere we can read; don't imply one.
         options = `<option value="" disabled>Level?</option>${options}`;
       } else if (!shown.some((t) => t.id === currentTier)) {
-        options = `<option value="${escapeHtml(currentTier)}">${escapeHtml(currentTier)}</option>${options}`;
+        options = `<option value="${escapeHtml(currentTier)}" disabled>${escapeHtml(currentTier)} (not offered)</option>${options}`;
       }
       tierSel.innerHTML = options;
       tierSel.value = currentTier;
@@ -1504,7 +2746,7 @@ function renderModelControls() {
     const tiers = isAuto ? [] : contextTierOptions(model);
     if (tiers.length > 0) {
       ctxSel.innerHTML = tiers.map((t) => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.text)}</option>`).join("");
-      ctxSel.value = sel.contextTier === "long_context" && tiers.some((t) => t.id === "long_context") ? "long_context" : "default";
+      ctxSel.value = tiers.some((t) => t.id === sel.contextTier) ? sel.contextTier : "default";
       ctxSel.style.display = "";
     } else {
       ctxSel.style.display = "none";
@@ -1576,6 +2818,23 @@ function togglePinSession(sessionId) {
   saveUiPrefsToServer();
 }
 
+function toggleCollapsedParent(sessionId) {
+  const collapsed = (state.uiPrefs.collapsedParentIds || []).filter((id) => id !== sessionId);
+  if (collapsed.length === (state.uiPrefs.collapsedParentIds || []).length) collapsed.unshift(sessionId);
+  state.uiPrefs.collapsedParentIds = collapsed;
+  renderSessionsList();
+  saveUiPrefsToServer();
+}
+
+function setChildSessionsCollapsed(collapse) {
+  const parentIds = [...new Set(state.sessions.map((s) => s.parentSessionId).filter(Boolean))];
+  const affected = new Set(parentIds);
+  const others = (state.uiPrefs.collapsedParentIds || []).filter((id) => !affected.has(id));
+  state.uiPrefs.collapsedParentIds = collapse ? [...parentIds, ...others] : others;
+  renderSessionsList();
+  saveUiPrefsToServer();
+}
+
 function moveSessionInOrder(sessionId, delta, currentIdsList) {
   const isPinned = (state.uiPrefs.pinnedSessionIds || []).includes(sessionId);
   if (isPinned) {
@@ -1608,12 +2867,16 @@ function moveSessionInOrder(sessionId, delta, currentIdsList) {
   saveUiPrefsToServer();
 }
 
-function renderSessionCardHtml(s, isChild = false) {
+function renderSessionCardHtml(s, depth = 0, tree = null) {
+  const isChild = depth > 0;
   const isActive = s.id === state.activeSessionId;
   const isPinned = (state.uiPrefs?.pinnedSessionIds || []).includes(s.id);
   let badgeClass = s.isRunning ? "badge-busy" : "badge-idle";
   let badgeText = s.isRunning ? "Running" : "";
-  if (s.awaitingUserInput) {
+  if (sessionPermissions(s).length) {
+    badgeClass = "badge-alert";
+    badgeText = "Permission";
+  } else if (s.awaitingUserInput) {
     badgeClass = "badge-alert";
     badgeText = "Input";
   } else if (s.awaitingPlanApproval) {
@@ -1624,9 +2887,10 @@ function renderSessionCardHtml(s, isChild = false) {
     badgeText = "Paused";
   }
 
-  const runningAgents = s.counts?.runningSubAgents || 0;
+  const children = state.sessions.filter((x) => x.parentSessionId === s.id);
+  const runningAgents = (s.counts?.runningSubAgents || 0) + children.filter((x) => x.isRunning).length;
   const totalAgents = s.counts?.subAgents || 0;
-  const childCount = state.sessions.filter((x) => x.parentSessionId === s.id).length;
+  const childCount = children.length;
   let subAgentBadgeHtml = "";
   if (runningAgents > 0) {
     subAgentBadgeHtml = `<span class="subagent-badge" title="Active background sub-agents">⚡ ${runningAgents} agent${runningAgents > 1 ? "s" : ""}</span>`;
@@ -1637,12 +2901,31 @@ function renderSessionCardHtml(s, isChild = false) {
     subAgentBadgeHtml = `<span class="subagent-badge" title="Child / Sub-session">Sub-session</span>`;
   }
 
+  // tree.hidden lists every descendant a collapsed parent is currently hiding.
+  let treeToggleHtml = "";
+  let hiddenSummaryHtml = "";
+  let containsActive = false;
+  if (tree) {
+    const hidden = tree.hidden || [];
+    const label = tree.collapsed
+      ? `Show ${hidden.length} sub-session${hidden.length === 1 ? "" : "s"}`
+      : "Hide sub-sessions";
+    treeToggleHtml = `<button class="session-action-btn collapse-children-btn" data-session-id="${escapeHtml(s.id)}" aria-expanded="${tree.collapsed ? "false" : "true"}" title="${label}" aria-label="${label}">${tree.collapsed ? `▸<span class="collapse-children-count">${hidden.length}</span>` : "▾"}</button>`;
+    const waiting = hidden.filter((d) => sessionPermissions(d).length || d.awaitingUserInput || d.awaitingPlanApproval).length;
+    if (waiting) {
+      hiddenSummaryHtml = `<span class="badge badge-alert" title="Hidden sub-sessions waiting for you">⚠ ${waiting}</span>`;
+    }
+    containsActive = hidden.some((d) => d.id === state.activeSessionId);
+  }
+
   return `
-    <div class="session-card ${isActive ? "active" : ""} ${isChild ? "child-session" : ""}" data-session-id="${escapeHtml(s.id)}">
+    <div class="session-card ${isActive ? "active" : ""} ${isChild ? "child-session" : ""} ${containsActive ? "contains-active" : ""}" ${depth > 1 ? `style="margin-left:${14 * Math.min(depth, 4)}px"` : ""} data-session-id="${escapeHtml(s.id)}"${containsActive ? ` title="The open sub-session is inside this collapsed group"` : ""}>
       <div class="session-card-top">
+        ${treeToggleHtml}
         <div class="session-card-title">${isChild ? "↳ " : ""}${escapeHtml(s.title)}</div>
         <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
           ${subAgentBadgeHtml}
+          ${hiddenSummaryHtml}
           ${badgeText ? `<span class="badge ${badgeClass}">${badgeText}</span>` : ""}
         </div>
       </div>
@@ -1702,7 +2985,7 @@ function renderSessionsList() {
   const visibleOrderIds = filtered.map((s) => s.id);
 
   if (searchVal) {
-    listEl.innerHTML = filtered.map((s) => renderSessionCardHtml(s, false)).join("");
+    listEl.innerHTML = filtered.map((s) => renderSessionCardHtml(s)).join("");
   } else {
     const pinnedSet = new Set(pinnedIds);
     const byId = new Map(filtered.map((s) => [s.id, s]));
@@ -1717,32 +3000,32 @@ function renderSessionsList() {
     if (pinnedSessions.length > 0) {
       sectionsHtml.push(
         `<div class="session-group-label" style="color:#58a6ff;">${pinSvg} <span>Pinned (${pinnedSessions.length})</span></div>` +
-          pinnedSessions.map((s) => renderSessionCardHtml(s, false)).join("")
+          pinnedSessions.map((s) => renderSessionCardHtml(s)).join("")
       );
     }
 
     if (groupBy === "flat") {
       sectionsHtml.push(
         `<div class="session-group-label">${folderSvg} <span>All Sessions (${unpinned.length})</span></div>` +
-          unpinned.map((s) => renderSessionCardHtml(s, false)).join("")
+          unpinned.map((s) => renderSessionCardHtml(s)).join("")
       );
     } else if (groupBy === "status") {
       const activeList = unpinned.filter(
-        (s) => s.isRunning || s.awaitingUserInput || s.awaitingPlanApproval
+        (s) => s.isRunning || s.awaitingUserInput || s.awaitingPlanApproval || sessionPermissions(s).length
       );
       const idleList = unpinned.filter(
-        (s) => !(s.isRunning || s.awaitingUserInput || s.awaitingPlanApproval)
+        (s) => !(s.isRunning || s.awaitingUserInput || s.awaitingPlanApproval || sessionPermissions(s).length)
       );
       if (activeList.length > 0) {
         sectionsHtml.push(
           `<div class="session-group-label" style="color:var(--success);"><span>● Active &amp; Waiting (${activeList.length})</span></div>` +
-            activeList.map((s) => renderSessionCardHtml(s, false)).join("")
+            activeList.map((s) => renderSessionCardHtml(s)).join("")
         );
       }
       if (idleList.length > 0) {
         sectionsHtml.push(
           `<div class="session-group-label"><span>Idle Sessions (${idleList.length})</span></div>` +
-            idleList.map((s) => renderSessionCardHtml(s, false)).join("")
+            idleList.map((s) => renderSessionCardHtml(s)).join("")
         );
       }
     } else {
@@ -1757,13 +3040,37 @@ function renderSessionsList() {
         }
       }
 
-      const renderWithChildren = (s) => {
-        const kids = childrenByParent.get(s.id) || [];
+      const rendered = new Set();
+      const collapsedIds = new Set(state.uiPrefs?.collapsedParentIds || []);
+      const descendantsOf = (id, seen) =>
+        (childrenByParent.get(id) || []).flatMap((k) => {
+          if (seen.has(k.id)) return [];
+          seen.add(k.id);
+          return [k, ...descendantsOf(k.id, seen)];
+        });
+      const renderWithChildren = (s, depth = 0) => {
+        if (rendered.has(s.id)) return "";
+        rendered.add(s.id);
+        const kids = (childrenByParent.get(s.id) || []).filter((k) => !rendered.has(k.id));
+        if (!kids.length) return renderSessionCardHtml(s, depth);
+        if (collapsedIds.has(s.id)) {
+          const hidden = descendantsOf(s.id, new Set(rendered));
+          for (const d of hidden) rendered.add(d.id);
+          return renderSessionCardHtml(s, depth, { collapsed: true, hidden });
+        }
         return (
-          renderSessionCardHtml(s, false) +
-          kids.map((k) => renderSessionCardHtml(k, true)).join("")
+          renderSessionCardHtml(s, depth, { collapsed: false }) +
+          kids.map((k) => renderWithChildren(k, depth + 1)).join("")
         );
       };
+
+      const nestedParentIds = [...childrenByParent.keys()];
+      if (nestedParentIds.length > 0) {
+        const allCollapsed = nestedParentIds.every((id) => collapsedIds.has(id));
+        sectionsHtml.unshift(
+          `<div class="session-tree-controls"><button class="session-tree-toggle-all" data-collapse="${allCollapsed ? "0" : "1"}">${allCollapsed ? "▾ Expand all sub-sessions" : "▸ Collapse all sub-sessions"}</button></div>`
+        );
+      }
 
       const topLevel = unpinned.filter((s) => !(s.parentSessionId && unpinnedById.has(s.parentSessionId)));
       const projectGroups = new Map();
@@ -1783,15 +3090,17 @@ function renderSessionsList() {
       for (const [projName, items] of projectGroups.entries()) {
         sectionsHtml.push(
           `<div class="session-group-label">${folderSvg} <span>${escapeHtml(projName)}</span></div>` +
-            items.map(renderWithChildren).join("")
+            items.map((s) => renderWithChildren(s)).join("")
         );
       }
       if (chats.length > 0) {
         sectionsHtml.push(
           `<div class="session-group-label">${chatSvg} <span>Chats</span></div>` +
-            chats.map(renderWithChildren).join("")
+            chats.map((s) => renderWithChildren(s)).join("")
         );
       }
+      // An inconsistent parent cycle has no root; keep its sessions accessible.
+      for (const s of unpinned) if (!rendered.has(s.id)) sectionsHtml.push(renderWithChildren(s));
     }
 
     listEl.innerHTML = sectionsHtml.join("");
@@ -1803,6 +3112,18 @@ function renderSessionsList() {
       const id = btn.getAttribute("data-session-id");
       if (id) togglePinSession(id);
     });
+  });
+
+  listEl.querySelectorAll(".collapse-children-btn").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = btn.getAttribute("data-session-id");
+      if (id) toggleCollapsedParent(id);
+    });
+  });
+
+  listEl.querySelectorAll(".session-tree-toggle-all").forEach((btn) => {
+    btn.addEventListener("click", () => setChildSessionsCollapsed(btn.getAttribute("data-collapse") === "1"));
   });
 
   listEl.querySelectorAll(".move-up-btn").forEach((btn) => {
@@ -1829,6 +3150,15 @@ function renderSessionsList() {
   });
 }
 
+function renderStopControl() {
+  const button = document.getElementById("abortSessionBtn");
+  if (!button) return;
+  const stopping = stoppingSessions.has(modelControlKey());
+  button.style.display = state.activeSession?.isRunning || stopping ? "inline-flex" : "none";
+  button.disabled = stopping;
+  button.textContent = stopping ? "Stopping…" : "Stop";
+}
+
 function renderSessionHeader() {
   const s = state.activeSession;
   if (!s) return;
@@ -1838,7 +3168,10 @@ function renderSessionHeader() {
 
   let badgeClass = "badge badge-idle";
   let badgeText = "IDLE";
-  if (s.awaitingUserInput) {
+  if (sessionPermissions(s).length) {
+    badgeClass = "badge badge-alert";
+    badgeText = "PERMISSION";
+  } else if (s.awaitingUserInput) {
     badgeClass = "badge badge-alert";
     badgeText = "INPUT";
   } else if (s.awaitingPlanApproval) {
@@ -1864,18 +3197,13 @@ function renderSessionHeader() {
       `${state.hostStatus?.hostname || "Desktop"} • Live`;
   }
 
-  const modeSelect = document.getElementById("sessionModeSelect");
-  if (modeSelect && s.mode) {
-    modeSelect.value = s.mode;
-  }
+  renderSessionModeControl();
+  renderWorkspaceStatusBar();
 
   renderModelControls();
   void loadSessionModelCatalog(state.activeSessionId);
 
-  const abortBtn = document.getElementById("abortSessionBtn");
-  if (abortBtn) {
-    abortBtn.style.display = s.isRunning ? "inline-flex" : "none";
-  }
+  renderStopControl();
 
   // Update tab counts (show human-meaningful messages rather than raw tool sub-steps)
   const meaningfulTurns = state.turns.filter((t) => t.role === "user" || Boolean(t.content)).length;
@@ -1898,14 +3226,32 @@ function renderSessionHeader() {
   }
 }
 
+const artifactDateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+function renderArtifactTimestamp(art) {
+  const timestamp = art.publishedAt || art.recordedAt || art.updatedAt;
+  if (!timestamp) return "";
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return "";
+  const label = art.publishedAt ? "Published" : art.recordedAt ? "Recorded" : "Modified";
+  return `<time class="artifact-time" datetime="${date.toISOString()}">${label} ${escapeHtml(artifactDateTime.format(date))}</time>`;
+}
+
 function renderInlineArtifactThumb(art) {
   const authedUrl = withTokenUrl(art.url);
   const ext = art.name.split(".").pop()?.toUpperCase() || "FILE";
+  const caption = `<span class="inline-artifact-label">${escapeHtml(art.name)}</span>${renderArtifactTimestamp(art)}`;
+  if (art.category === "video" || art.category === "audio") {
+    return `<button type="button" class="inline-artifact-card media-card" data-artifact-id="${escapeHtml(art.id)}">
+      <span class="inline-artifact-3d"><span class="media-play-icon">&#9654;</span>${escapeHtml(art.category.toUpperCase())} / ${escapeHtml(ext)}</span>
+      ${caption}
+    </button>`;
+  }
   if (art.category === "image") {
     return `
       <div class="inline-artifact-card" data-artifact-id="${escapeHtml(art.id)}">
         <img class="inline-artifact-thumb" src="${escapeHtml(authedUrl)}" loading="lazy" alt="${escapeHtml(art.name)}" />
-        <div class="inline-artifact-label">${escapeHtml(art.name)}</div>
+        ${caption}
       </div>
     `;
   }
@@ -1916,7 +3262,7 @@ function renderInlineArtifactThumb(art) {
           <span style="font-size: 24px;">🧊</span>
           <span>3D ${escapeHtml(ext)}</span>
         </div>
-        <div class="inline-artifact-label">${escapeHtml(art.name)}</div>
+        ${caption}
       </div>
     `;
   }
@@ -1927,7 +3273,7 @@ function renderInlineArtifactThumb(art) {
           <span style="font-size: 24px;">⬇</span>
           <span>INSTALL ${escapeHtml(ext)}</span>
         </div>
-        <div class="inline-artifact-label">${escapeHtml(art.name)}</div>
+        ${caption}
       </div>
     `;
   }
@@ -1937,7 +3283,7 @@ function renderInlineArtifactThumb(art) {
         <span style="font-size: 22px;">📄</span>
         <span>${escapeHtml(ext)}</span>
       </div>
-      <div class="inline-artifact-label">${escapeHtml(art.name)}</div>
+      ${caption}
     </div>
   `;
 }
@@ -2149,16 +3495,66 @@ function formatNativeThoughtRow(reasoningText) {
   `;
 }
 
+function activityTime(value) {
+  const ms = value ? Date.parse(value) : NaN;
+  return Number.isFinite(ms) ? ms : -Infinity;
+}
+
+// Detail payloads are replaced, not mutated. Reuse this scan across the picker,
+// cards and change fingerprint until the next snapshot arrives.
+const subAgentActivityCache = new WeakMap();
+function subAgentActivity(agent) {
+  if (subAgentActivityCache.has(agent)) return subAgentActivityCache.get(agent);
+  let latest = Math.max(activityTime(agent.updatedAt), activityTime(agent.startedAt), activityTime(agent.completedAt));
+  for (const turn of agent.turns || []) {
+    latest = Math.max(latest, activityTime(turn.timestamp));
+    for (const tool of turn.toolCalls || []) {
+      latest = Math.max(latest, activityTime(tool.startedAt), activityTime(tool.completedAt));
+    }
+  }
+  subAgentActivityCache.set(agent, latest);
+  return latest;
+}
+
+function rankedAgents(sessionId) {
+  if (!sessionId) return [];
+  return [
+    ...state.sessions.filter((s) => s.parentSessionId === sessionId).map((s) => ({
+      kind: "session", id: s.id, name: s.title, running: s.isRunning,
+      time: activityTime(s.updatedAt), item: s,
+    })),
+    ...state.subAgents.map((a) => ({
+      kind: "task", id: a.toolCallId, name: a.name, running: a.status === "running",
+      time: subAgentActivity(a), item: a,
+    })),
+  ].sort((a, b) => b.time - a.time || a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
+}
+
+function openAgentTarget(kind, id) {
+  if (state.activeTab !== "stream") document.querySelector('.view-tab[data-tab="stream"]')?.click();
+  if (kind === "session") {
+    selectSession(id);
+    return;
+  }
+  state.activeSubAgentId = kind === "task" ? id : null;
+  state.activeDetachedShellId = kind === "shell" ? id : null;
+  renderAgentHierarchyBar();
+  renderTurns(kind === "task");
+}
+
 function renderWorkspaceStatusBar() {
   const bar = document.getElementById("workspaceStatusBar");
   if (!bar) return;
   const s = state.activeSession;
   if (!s) {
     bar.innerHTML = "";
+    bar.dataset.rendered = "";
     return;
   }
 
   const pills = [];
+  // Unattended Autopilot fails quietly without tool approval, so that warning leads.
+  if (autopilotRejectsTools(s)) pills.push(toolPermissionPill(s));
   const d = state.diff || s.diffStats;
   if (d && (d.filesChanged > 0 || d.insertions > 0 || d.deletions > 0)) {
     pills.push(
@@ -2191,7 +3587,7 @@ function renderWorkspaceStatusBar() {
       (state.subAgents ? state.subAgents.filter((a) => a.status === "running").length : s.counts?.runningSubAgents || 0) +
       state.sessions.filter((x) => x.parentSessionId === s.id && x.isRunning).length;
     pills.push(
-      `<button class="ws-pill" data-jump-tab="todos" title="View Sub-Agents &amp; Child Sessions">Agents <span style="color:${
+      `<button class="ws-pill" data-jump-tab="todos" data-jump-agents title="View Sub-Agents &amp; Child Sessions">Agents <span style="color:${
         runningCount > 0 ? "#d2a8ff" : "#94a3b8"
       }">${runningCount > 0 ? `${runningCount} active / ` : ""}${subAgentsCount}</span></button>`
     );
@@ -2206,18 +3602,26 @@ function renderWorkspaceStatusBar() {
     );
   }
 
+  if (!autopilotRejectsTools(s)) pills.push(toolPermissionPill(s));
+
   pills.push(
     `<button id="toggleTraceModePill" class="ws-pill" title="Toggle between Auto-grouped historical steps and Full expanded CLI trace">Trace <span style="color:#7dd3fc">${
       state.expandAllTrace ? "Full" : "Smart"
     }</span></button>`
   );
 
-  bar.innerHTML = pills.join("");
+  const html = pills.join("");
+  // Re-rendering on every refresh would swallow taps on the pills.
+  if (bar.dataset.rendered === html) return;
+  bar.dataset.rendered = html;
+  bar.innerHTML = html;
+  document.getElementById("toolPermissionPill")?.addEventListener("click", openPermissionMode);
   bar.querySelectorAll(".ws-pill[data-jump-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const targetTab = btn.getAttribute("data-jump-tab");
       if (targetTab) {
         document.querySelector(`.view-tab[data-tab="${targetTab}"]`)?.click();
+        if (btn.hasAttribute("data-jump-agents")) document.getElementById("subAgentsContainer")?.scrollIntoView({ block: "start" });
       }
     });
   });
@@ -2235,24 +3639,34 @@ function renderAgentHierarchyBar() {
   const s = state.activeSession;
   if (!s) {
     bar.style.display = "none";
-    bar.innerHTML = "";
     return;
   }
 
   const parentSess = s.parentSessionId
     ? state.sessions.find((x) => x.id === s.parentSessionId)
     : null;
-  const childSessions = state.sessions.filter((x) => x.parentSessionId === s.id);
-  const subAgents = state.subAgents || [];
+  const agents = rankedAgents(s.id);
   const detachedShells = state.detachedShells || [];
 
-  if (!parentSess && childSessions.length === 0 && subAgents.length === 0 && detachedShells.length === 0) {
+  if (!parentSess && !agents.length && !detachedShells.length) {
     bar.style.display = "none";
-    bar.innerHTML = "";
     return;
   }
 
   bar.style.display = "flex";
+  const picker = document.getElementById("agentJumpSelect");
+  const running = agents.filter((a) => a.running);
+  const group = (label, items) => items.length ? `<optgroup label="${label}">${items.map((a) =>
+    `<option data-kind="${a.kind}" value="${escapeHtml(a.id)}">${escapeHtml(a.name)} · ${
+      a.kind === "task" ? escapeHtml(a.item.description || "Task") : "Child chat"}</option>`
+  ).join("")}</optgroup>` : "";
+  const options = `<option value="">${running.length ? `Active (${running.length})` : "Jump to agent"}</option>` +
+    group("Active · newest first", running) + group("Other agents · newest first", agents.filter((a) => !a.running));
+  picker.hidden = !agents.length;
+  if (picker.dataset.rendered !== options) {
+    picker.innerHTML = options;
+    picker.dataset.rendered = options;
+  }
   const pills = [];
 
   if (parentSess) {
@@ -2266,13 +3680,14 @@ function renderAgentHierarchyBar() {
     `<button class="hierarchy-node-pill ${isMainActive ? "active" : ""}" data-select-main="1">Main Lead (${state.turns.length})</button>`
   );
 
-  for (const cs of childSessions) {
-    pills.push(
-      `<button class="hierarchy-node-pill ${cs.isRunning ? "running" : ""}" data-jump-session="${escapeHtml(cs.id)}" title="Jump to Child Session">↳ ${escapeHtml(cs.title.slice(0, 22))}</button>`
-    );
-  }
-
-  for (const sa of subAgents) {
+  for (const agent of agents) {
+    if (agent.kind === "session") {
+      pills.push(
+        `<button class="hierarchy-node-pill ${agent.running ? "running" : ""}" data-jump-session="${escapeHtml(agent.id)}" title="${escapeHtml(agent.name)}">↳ ${escapeHtml(agent.name)}</button>`
+      );
+      continue;
+    }
+    const sa = agent.item;
     const isSel = state.activeSubAgentId === sa.toolCallId || state.activeSubAgentId === sa.id;
     const isRun = sa.status === "running";
     const statusIcon = isRun ? "⚡" : sa.status === "failed" ? "✕" : "✓";
@@ -2290,50 +3705,16 @@ function renderAgentHierarchyBar() {
     );
   }
 
-  bar.innerHTML = pills.join("");
-
-  const ensureStreamTabActive = () => {
-    if (state.activeTab !== "stream") {
-      document.querySelector('.view-tab[data-tab="stream"]')?.click();
-    }
-  };
-
-  bar.querySelector("[data-select-main]")?.addEventListener("click", () => {
-    state.activeSubAgentId = null;
-    state.activeDetachedShellId = null;
-    ensureStreamTabActive();
-    renderAgentHierarchyBar();
-    renderTurns(false);
-  });
-
-  bar.querySelectorAll("[data-select-subagent]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.getAttribute("data-select-subagent");
-      state.activeSubAgentId = id;
-      state.activeDetachedShellId = null;
-      ensureStreamTabActive();
-      renderAgentHierarchyBar();
-      renderTurns(true);
-    });
-  });
-
-  bar.querySelectorAll("[data-select-shell]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.getAttribute("data-select-shell");
-      state.activeDetachedShellId = id;
-      state.activeSubAgentId = null;
-      ensureStreamTabActive();
-      renderAgentHierarchyBar();
-      renderTurns(false);
-    });
-  });
-
-  bar.querySelectorAll("[data-jump-session]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.getAttribute("data-jump-session");
-      if (id) selectSession(id);
-    });
-  });
+  const links = document.getElementById("agentHierarchyLinks");
+  const html = pills.join("");
+  if (links.dataset.rendered !== html) {
+    links.innerHTML = html;
+    links.dataset.rendered = html;
+  }
+  if (links.dataset.sessionId !== s.id) {
+    links.scrollLeft = 0;
+    links.dataset.sessionId = s.id;
+  }
 }
 
 function renderTurns(scrollBottom = false) {
@@ -2476,13 +3857,15 @@ function renderTurns(scrollBottom = false) {
 
   sourceTurns.forEach((t, idx) => {
     const isLatestTurn = idx > lastUserIdx;
-    const inlineArtsHtml =
-      t.artifacts && t.artifacts.length > 0
-        ? `<div class="inline-artifacts">${t.artifacts
+    const attachedIds = new Set((t.attachments || []).flatMap((a) => a.files || []).map((a) => a.id));
+    const otherArtifacts = (t.artifacts || []).filter((a) => !attachedIds.has(a.id));
+    const inlineArtsHtml = (t.attachments || []).map(renderSharedContent).join("") +
+      (otherArtifacts.length > 0
+        ? `<div class="inline-artifacts">${otherArtifacts
             .slice(0, 8)
             .map(renderInlineArtifactThumb)
             .join("")}</div>`
-        : "";
+        : "");
 
     if (t.role === "user") {
       flushStepRows();
@@ -2494,6 +3877,16 @@ function renderTurns(scrollBottom = false) {
           ${inlineArtsHtml}
           <div class="bubble-timestamp-drawer">${escapeHtml(formatFullMessageTimestamp(t.timestamp))}</div>
           <span class="bubble-swipe-time">${escapeHtml(formatShortClockTime(t.timestamp))}</span>
+        </div>
+      `);
+      return;
+    }
+
+    if (t.role === "system") {
+      flushStepRows();
+      outBlocks.push(`
+        <div class="turn-divider" role="note" title="${escapeHtml(formatFullMessageTimestamp(t.timestamp))}">
+          <span>${escapeHtml(t.content || "")}</span>
         </div>
       `);
       return;
@@ -2544,10 +3937,13 @@ function renderTurns(scrollBottom = false) {
 
   const pendingHtml = (state.pendingSteering || [])
     .map((item) => {
-      const modeLabel =
-        item.deliveryMode === "enqueue"
-          ? "Queued for next turn"
-          : "Steering · admits at next step";
+      const modeLabel = item.waitsForCompaction
+        ? "Runs once the conversation is compacted"
+        : item.unconfirmed
+          ? "Desktop hasn't confirmed this yet"
+          : item.deliveryMode === "enqueue"
+            ? "Queued for next turn"
+            : "Steering · admits at next step";
       const attThumbs = Array.isArray(item.attachments) && item.attachments.length > 0
         ? `<div class="inline-artifacts">${item.attachments
             .map((a) => {
@@ -2602,7 +3998,7 @@ function renderTurns(scrollBottom = false) {
   container.querySelectorAll(".inline-artifact-card").forEach((el) => {
     el.addEventListener("click", () => {
       const id = el.getAttribute("data-artifact-id");
-      const art = state.artifacts.find((a) => a.id === id);
+      const art = findArtifact(id);
       if (art) openArtifactViewer(art);
     });
   });
@@ -2650,38 +4046,61 @@ function renderTurns(scrollBottom = false) {
   }
 }
 
+function describeLivePhase(phase) {
+  if (!phase) return "";
+  const what = [phase.kind, phase.role].filter(Boolean).join(" · ");
+  const status =
+    phase.status === "completed" ? "done" : phase.status === "failed" ? "failed" : phase.activity === "model_output" ? "writing" : "working";
+  const size = typeof phase.bytes === "number" && phase.bytes > 0 ? ` · ${(phase.bytes / 1024).toFixed(phase.bytes < 10240 ? 1 : 0)} KB` : "";
+  return `Copilot Fusion${what ? ` ${what}` : ""} — ${status}${size}`;
+}
+
 function renderStreamingTurn() {
   const slot = document.getElementById("streamingTurnSlot");
   if (!slot) return;
-  if (!state.streaming || (!state.streaming.content && !state.streaming.reasoning)) {
+  const live = state.streaming;
+  // The live card is the root agent's; sub-agent and shell views have their own streams.
+  if (!live || state.activeSubAgentId || state.activeDetachedShellId) {
+    slot.innerHTML = "";
+    return;
+  }
+  const phaseText = describeLivePhase(live.phase);
+  const status = [live.intent, phaseText].filter(Boolean).join(" • ");
+  if (!live.content && !live.reasoning && !status) {
     slot.innerHTML = "";
     return;
   }
   slot.innerHTML = `
     <div class="native-step-block">
       ${
-        state.streaming.reasoning
+        status && !live.content
+          ? `<div class="native-cli-row live-status">
+              <span class="native-cli-icon">⚡</span>
+              <span class="native-cli-title" style="color:var(--accent);">Working</span>
+              <span class="native-cli-sub">${escapeHtml(status)}</span>
+            </div>`
+          : ""
+      }
+      ${
+        live.reasoning
           ? `<details class="native-cli-row" open>
               <summary>
                 <span class="native-cli-icon thought">💭</span>
                 <span class="native-cli-title" style="color:#7dd3fc;">Thinking...</span>
-                <span class="native-cli-sub">${escapeHtml(
-                  state.streaming.reasoning.replace(/\s+/g, " ").trim().slice(-90)
-                )}</span>
+                <span class="native-cli-sub">${escapeHtml(live.reasoning.replace(/\s+/g, " ").trim().slice(-90))}</span>
               </summary>
-              <div class="reasoning-content" style="padding:6px 4px 2px;">${escapeHtml(
-                state.streaming.reasoning
-              )}</div>
+              <div class="reasoning-content" style="padding:6px 4px 2px;">${escapeHtml(live.reasoning)}</div>
             </details>`
           : ""
       }
       ${
-        state.streaming.content
+        live.content
           ? `<div class="turn-card assistant" style="border-color: var(--accent);">
               <div class="turn-meta">
                 <span class="turn-role">⚡ Copilot Streaming Live...</span>
+                ${status ? `<span>${escapeHtml(status)}</span>` : ""}
               </div>
-              <div class="turn-content">${renderMarkdown(state.streaming.content)}</div>
+              <div class="turn-content">${renderMarkdown(live.content)}</div>
             </div>`
           : ""
       }
@@ -2692,11 +4111,121 @@ function renderStreamingTurn() {
   }
 }
 
+const permissionReplyState = new Map();
+let permissionBannerSignature = "";
+
+function sessionPermissions(session) {
+  return session?.pendingPermissions || (session?.awaitingPermission ? [session.awaitingPermission] : []);
+}
+
+function permissionReplyKey(sessionId, requestId, peer = state.activePeerId) {
+  return JSON.stringify([peer || "", sessionId, requestId]);
+}
+
+async function answerPermission(requestId, approved, scope = "once") {
+  const session = state.activeSession;
+  const request = sessionPermissions(session).find((r) => r.requestId === requestId);
+  if (!request || session.id !== state.activeSessionId || typeof approved !== "boolean") return;
+  const peer = state.activePeerId;
+  const key = permissionReplyKey(session.id, requestId, peer);
+  if (permissionReplyState.get(key)?.busy) return;
+  if (!["once", "session"].includes(scope) ||
+      (scope === "session" && (!approved || request.canApproveWritesForSession !== true))) {
+    permissionReplyState.set(key, { busy: false, error: "This approval scope is not available for the current request." });
+    renderActionBanner();
+    return;
+  }
+  permissionReplyState.set(key, { busy: true });
+  renderActionBanner();
+  try {
+    const response = await apiFetch(`/api/sessions/${encodeURIComponent(session.id)}/respond-permission`, {
+      method: "POST",
+      body: { requestId, approved, ...(scope === "session" ? { scope } : {}) },
+      timeoutMs: 30_000,
+    });
+    if (response?.ok !== true) throw new Error(response?.error || "The desktop did not confirm the permission response.");
+    if (scope === "session" && response.result !== "approved-for-session") {
+      throw new Error("The desktop did not confirm session-wide file-write approval.");
+    }
+    permissionReplyState.delete(key);
+    if (state.activePeerId === peer && state.activeSessionId === session.id) {
+      const remaining = sessionPermissions(state.activeSession).filter((r) => r.requestId !== requestId);
+      state.activeSession.pendingPermissions = remaining;
+      state.activeSession.awaitingPermission = remaining[0] || null;
+      renderSessionHeader();
+    }
+  } catch (error) {
+    permissionReplyState.set(key, { busy: false, error: error.message });
+  }
+  if (state.activePeerId === peer && state.activeSessionId === session.id) {
+    renderActionBanner();
+    scheduleActiveSessionRefresh(200);
+    scheduleSessionsListRefresh(200);
+  }
+}
+
 function renderActionBanner() {
   const banner = document.getElementById("actionBanner");
-  if (!banner || !state.activeSession) return;
+  if (!banner) return;
   const s = state.activeSession;
+  banner.classList.toggle("permission-banner", sessionPermissions(s).length > 0);
+  if (!s) {
+    permissionBannerSignature = "";
+    banner.style.display = "none";
+    banner.innerHTML = "";
+    return;
+  }
 
+  const permissions = sessionPermissions(s);
+  if (permissions.length) {
+    banner.style.display = "flex";
+    const html = `<div class="action-banner-title">Permission required (${permissions.length})</div>
+      <div class="permission-help">Review each requested action. Approve once allows only that request; it does not enable automatic approval.</div>` +
+      permissions.map((request) => {
+        const reply = permissionReplyState.get(permissionReplyKey(s.id, request.requestId));
+        const details = request.request || {};
+        const preview = details.fullCommandText || details.fileName || details.path || details.url ||
+          (details.args ? JSON.stringify(details.args, null, 2) : "");
+        const changes = details.diff || details.newFileContents;
+        return `<section class="permission-card">
+          <strong>${escapeHtml(request.toolName || request.kind || "Tool")}${request.agentId ? " (sub-agent)" : ""}</strong>
+          ${details.intention ? `<div>${escapeHtml(details.intention)}</div>` : ""}
+          ${preview ? `<pre class="permission-details">${escapeHtml(String(preview))}</pre>` : ""}
+          ${typeof changes === "string" ? `<details><summary>Proposed file changes</summary><pre class="permission-details">${escapeHtml(changes)}</pre></details>` : ""}
+          <details><summary>Full permission details</summary><pre class="permission-details">${escapeHtml(JSON.stringify({
+            request: details, prompt: request.prompt,
+          }, null, 2))}</pre></details>
+          <div class="action-choices">
+            <button type="button" class="btn btn-sm btn-primary permission-answer-btn" data-request-id="${escapeHtml(request.requestId)}" data-approved="true"${reply?.busy ? " disabled" : ""}>Approve once</button>
+            <button type="button" class="btn btn-sm btn-danger permission-answer-btn" data-request-id="${escapeHtml(request.requestId)}" data-approved="false"${reply?.busy ? " disabled" : ""}>Deny</button>
+          </div>
+          ${request.canApproveWritesForSession === true ? `<details>
+            <summary>Session-wide file-write approval</summary>
+            <p class="permission-help">Allows native file writes for the rest of this session, not just this file. This rule is not limited to the displayed path or repository. It does not approve shell commands or MCP tools, persist for other sessions, or change the agent mode. Native policy restrictions still apply.</p>
+            <button type="button" class="btn btn-sm permission-answer-btn" data-request-id="${escapeHtml(request.requestId)}" data-approved="true" data-scope="session"${reply?.busy ? " disabled" : ""}>Allow file writes for this session</button>
+          </details>` : ""}
+          ${reply?.busy ? `<div role="status">Waiting for desktop confirmation...</div>` : ""}
+          ${reply?.error ? `<div class="permission-error" role="alert">${escapeHtml(reply.error)} Refresh the session before retrying.</div>` : ""}
+        </section>`;
+      }).join("");
+    const signature = JSON.stringify([state.activePeerId, s.id, html]);
+    if (permissionBannerSignature === signature) return;
+    permissionBannerSignature = signature;
+    const scrollTop = banner.scrollTop;
+    banner.innerHTML = html;
+    banner.scrollTop = scrollTop;
+    const peer = state.activePeerId;
+    banner.querySelectorAll(".permission-answer-btn").forEach((button) => {
+      button.addEventListener("click", () => {
+        if (state.activePeerId !== peer || state.activeSessionId !== s.id) return;
+        return answerPermission(button.getAttribute("data-request-id"), button.getAttribute("data-approved") === "true",
+          button.getAttribute("data-scope") || "once");
+      });
+    });
+    return;
+  }
+
+  permissionBannerSignature = "";
   if (s.awaitingUserInput) {
     const req = s.awaitingUserInput;
     const choicesHtml = (req.choices || [])
@@ -2725,17 +4254,25 @@ function renderActionBanner() {
       banner.style.display = "none";
       banner.innerHTML = "";
       renderSessionHeader();
-      state.pendingSteering.push({
+      const localItem = {
         id: `local-${Date.now()}`,
         prompt: answer,
         deliveryMode: "immediate",
         createdAt: new Date().toISOString(),
-      });
+      };
+      state.pendingSteering.push(localItem);
       renderTurns(true);
-      await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/respond-input`, {
-        method: "POST",
-        body: { requestId: req.requestId, answer, wasFreeform },
-      });
+      try {
+        await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/respond-input`, {
+          method: "POST",
+          body: { requestId: req.requestId, answer, wasFreeform },
+          timeoutMs: 45_000,
+        });
+      } catch (err) {
+        state.pendingSteering = state.pendingSteering.filter((x) => x.id !== localItem.id);
+        renderTurns(false);
+        alert(`Answer not sent: ${err.message}`);
+      }
       scheduleActiveSessionRefresh(350);
     };
 
@@ -2767,21 +4304,24 @@ function renderActionBanner() {
       </div>
     `;
 
-    document.getElementById("approvePlanBtn")?.addEventListener("click", async () => {
-      await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/respond-plan`, {
-        method: "POST",
-        body: { requestId: plan.requestId, approved: true },
-      });
+    const answerPlan = async (body) => {
+      try {
+        await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/respond-plan`, {
+          method: "POST",
+          body: { requestId: plan.requestId, ...body },
+          timeoutMs: 45_000,
+        });
+      } catch (err) {
+        alert(`Plan response not sent: ${err.message}`);
+      }
       scheduleActiveSessionRefresh(200);
-    });
+    };
 
-    document.getElementById("rejectPlanBtn")?.addEventListener("click", async () => {
+    document.getElementById("approvePlanBtn")?.addEventListener("click", () => answerPlan({ approved: true }));
+
+    document.getElementById("rejectPlanBtn")?.addEventListener("click", () => {
       const feedback = document.getElementById("planFeedbackInput")?.value?.trim() || "";
-      await apiFetch(`/api/sessions/${encodeURIComponent(s.id)}/respond-plan`, {
-        method: "POST",
-        body: { requestId: plan.requestId, approved: false, feedback },
-      });
-      scheduleActiveSessionRefresh(200);
+      answerPlan({ approved: false, feedback });
     });
     return;
   }
@@ -2813,6 +4353,8 @@ function renderArtifactsGallery() {
       let previewHtml = "";
       if (a.category === "image") {
         previewHtml = `<img src="${escapeHtml(authedUrl)}" loading="lazy" alt="${escapeHtml(a.name)}" />`;
+      } else if (a.category === "video" || a.category === "audio") {
+        previewHtml = `<div class="artifact-icon-placeholder"><span class="media-play-icon">&#9654;</span><span>${escapeHtml(a.category.toUpperCase())} / ${escapeHtml(ext)}</span></div>`;
       } else if (a.category === "3d") {
         previewHtml = `
           <div class="artifact-icon-placeholder" style="color: #c084fc;">
@@ -2852,6 +4394,7 @@ function renderArtifactsGallery() {
               <span>${formatBytes(a.sizeBytes)}</span>
               <span>${escapeHtml(a.source)}</span>
             </div>
+            ${renderArtifactTimestamp(a)}
           </div>
         </div>
       `;
@@ -2871,14 +4414,510 @@ function openArtifactViewer(art) {
   const ext = art.name.toLowerCase().split(".").pop() || "";
   if (art.category === "image") {
     openImageAnnotationModal(art);
+  } else if (art.category === "video" || art.category === "audio" || ext === "pdf") {
+    openMediaViewer(art);
   } else if (ext === "stl") {
     openStlViewerModal(art);
-  } else if (["pdf", "apk", "aab", "exe", "zip", "3mf", "f3d", "step", "stp"].includes(ext)) {
+  } else if (art.category === "other" || ["obj", "apk", "aab", "exe", "zip", "3mf", "f3d", "step", "stp"].includes(ext)) {
     const dlUrl = `${withTokenUrl(art.url)}&download=1`;
     window.open(dlUrl, "_blank");
   } else {
     openDocViewerModal(art);
   }
+}
+
+function safeContentUrl(value) {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.href : null;
+  } catch { return null; }
+}
+
+function findArtifact(id) {
+  return [...state.artifacts,
+    ...(state.turns || []).flatMap((t) => t.artifacts || []),
+    ...(state.subAgents || []).flatMap((sa) => (sa.turns || []).flatMap((t) => t.artifacts || [])),
+    ...(state.canvases || []).flatMap((c) => c.files || []),
+  ].find((a) => a.id === id);
+}
+
+function renderSharedContent(item) {
+  const url = safeContentUrl(item.url);
+  const localOnly = url && ["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname);
+  const link = url ? (localOnly
+    ? `<p class="content-notice">Desktop-local preview: <code>${escapeHtml(url)}</code>. This address is on the desktop, not your phone. Published screenshots are shown below.</p>`
+    : `<a class="btn btn-sm" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Open ${escapeHtml(item.kind === "canvas" ? "page" : item.kind)}</a>`) : "";
+  return `<article class="shared-content">
+    <strong>${escapeHtml(item.title)}</strong>
+    ${item.description ? `<p>${escapeHtml(item.description)}</p>` : ""}
+    ${link}
+    ${item.files?.length ? `<div class="inline-artifacts">${item.files.map(renderInlineArtifactThumb).join("")}</div>` : ""}
+    ${item.unavailableReason ? `<p class="content-notice">${escapeHtml(item.unavailableReason)}</p>` : ""}
+  </article>`;
+}
+
+function renderPanels() {
+  const container = document.getElementById("panelsContainer");
+  if (!container) return;
+  const canvases = state.canvases || [];
+  const widgets = state.widgets || [];
+  document.getElementById("panelsTabCount").textContent = canvases.length + widgets.length;
+  container.innerHTML = `<article class="shared-content"><strong>Full Desktop view</strong>
+    <p class="content-notice">View the currently displayed Copilot window, including custom canvases, browser previews and terminals. Read-only snapshots; this does not switch Desktop to your selected mobile session or send clicks/keys.</p>
+    <button type="button" id="openDesktopViewBtn" class="btn btn-primary">View Copilot Desktop window</button>
+  </article>` + (state.panelsError ? `<p role="alert">${escapeHtml(state.panelsError)}</p>` : "") +
+    `<p class="content-notice">Desktop canvas files and shared pages. Custom canvas controls and widget editing still run in Desktop.</p>` +
+    canvases.map((c) => `${renderSharedContent(c)}${c.text ? `<div class="panel-text">${renderMarkdown(c.text)}</div>` : ""}`).join("") +
+    widgets.map((w) => {
+      const data = w.data || {};
+      const items = Array.isArray(data.items) ? data.items : Array.isArray(data) ? data : [];
+      return `<article class="shared-content"><strong>${escapeHtml(w.type)}${w.loading ? " (loading)" : ""}</strong>
+        ${items.length ? items.map((item) => `<div class="widget-item">
+          ${item.checked === true ? "&#10003; " : ""}<strong>${escapeHtml(item.title || item.name || "")}</strong>
+          ${item.description ? `<p>${escapeHtml(item.description)}</p>` : ""}
+          ${safeContentUrl(item.url) ? `<a href="${escapeHtml(safeContentUrl(item.url))}" target="_blank" rel="noopener noreferrer">Open</a>` : ""}
+        </div>`).join("") : `<pre class="panel-text">${escapeHtml(JSON.stringify(data, null, 2))}</pre>`}</article>`;
+    }).join("") +
+    (!canvases.length && !widgets.length ? "<p>No open Desktop panels in this session. Shared files are in Artifacts and the Stream.</p>" : "");
+  document.getElementById("openDesktopViewBtn").addEventListener("click", openDesktopView);
+  container.querySelectorAll("[data-artifact-id]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const artifact = findArtifact(el.getAttribute("data-artifact-id"));
+      if (artifact) openArtifactViewer(artifact);
+    });
+  });
+}
+
+function releaseViewer(id) {
+  if (id === "stlModal") {
+    stlRequest?.abort();
+    stlRequest = null;
+    state.stlMesh = null;
+    state.currentStlArtifact = null;
+    stlFrame = null;
+    stlGpu?.release();
+  }
+  if (id === "mediaModal") {
+    if (state.desktopView) {
+      clearTimeout(state.desktopView.timer);
+      state.desktopView.controller?.abort();
+      if (state.desktopView.url) URL.revokeObjectURL(state.desktopView.url);
+      state.desktopView = null;
+    }
+    const container = document.getElementById("mediaModalContent");
+    container?.querySelectorAll("video, audio").forEach((media) => {
+      media.pause();
+      media.removeAttribute("src");
+      media.load();
+    });
+    container?.replaceChildren();
+  }
+  if (id === "docModal") state.currentDocArtifact = null;
+}
+
+function openMediaViewer(art) {
+  releaseViewer("mediaModal");
+  const container = document.getElementById("mediaModalContent");
+  const modal = document.getElementById("mediaModal");
+  const url = withTokenUrl(art.url);
+  document.getElementById("mediaModalTitle").textContent = art.name;
+  document.getElementById("downloadMediaBtn").hidden = false;
+  document.getElementById("downloadMediaBtn").href = `${url}&download=1`;
+  if (art.category === "video" || art.category === "audio") {
+    const media = document.createElement(art.category);
+    media.controls = true;
+    media.preload = "metadata";
+    media.setAttribute("playsinline", "");
+    media.src = url;
+    const notice = document.createElement("p");
+    notice.className = "content-notice";
+    notice.textContent = "Tap Play. If this device cannot decode the file, download it to open in another player.";
+    media.addEventListener("error", () => {
+      notice.textContent = "Playback failed. The file may be unavailable or use an unsupported codec. Download it or retry after reconnecting.";
+      notice.setAttribute("role", "alert");
+    });
+    container.append(media, notice);
+  } else {
+    const frame = document.createElement("iframe");
+    frame.title = art.name;
+    frame.setAttribute("sandbox", "");
+    frame.referrerPolicy = "no-referrer";
+    frame.src = url;
+    const notice = document.createElement("p");
+    notice.className = "content-notice";
+    notice.textContent = "PDF preview depends on your browser. Use Download if the preview is blank.";
+    container.append(frame, notice);
+  }
+  modal.classList.add("open");
+  pushOverlayHistory("mediaModal");
+}
+
+function openDesktopView() {
+  releaseViewer("mediaModal");
+  document.getElementById("mediaModalTitle").textContent = "Copilot Desktop - read only";
+  document.getElementById("downloadMediaBtn").hidden = true;
+  const container = document.getElementById("mediaModalContent");
+  const image = document.createElement("img");
+  image.className = "desktop-window-image";
+  image.alt = "Currently displayed GitHub Copilot Desktop window";
+  const viewport = document.createElement("div");
+  viewport.className = "desktop-window-viewport";
+  viewport.append(image);
+  const zoomControls = document.createElement("div");
+  zoomControls.className = "desktop-window-zoom";
+  let zoom = 1, pinchDistance = 0, pinchZoom = 1;
+  const setZoom = (value) => {
+    zoom = Math.max(1, Math.min(6, value));
+    image.style.width = `${zoom * 100}%`;
+  };
+  for (const [label, delta] of [["Zoom in", 0.5], ["Zoom out", -0.5], ["Fit", 0]]) {
+    const button = document.createElement("button");
+    button.className = "btn btn-sm";
+    button.textContent = label;
+    button.addEventListener("click", () => setZoom(delta ? zoom + delta : 1));
+    zoomControls.append(button);
+  }
+  const distance = (touches) => Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+  viewport.addEventListener("touchstart", (event) => {
+    if (event.touches.length === 2) { pinchDistance = distance(event.touches); pinchZoom = zoom; }
+  }, { passive: true });
+  viewport.addEventListener("touchmove", (event) => {
+    if (event.touches.length === 2 && pinchDistance > 0) {
+      event.preventDefault();
+      setZoom(pinchZoom * distance(event.touches) / pinchDistance);
+    }
+  }, { passive: false });
+  viewport.addEventListener("touchend", () => { pinchDistance = 0; });
+  const notice = document.createElement("p");
+  notice.className = "content-notice";
+  notice.setAttribute("role", "status");
+  notice.textContent = "Connecting. Captures only the Copilot window, never the rest of the screen. Keep Desktop open, not minimized.";
+  const retry = document.createElement("button");
+  retry.className = "btn btn-sm";
+  retry.textContent = "Retry";
+  retry.hidden = true;
+  container.append(viewport, zoomControls, notice, retry);
+  const view = { timer: null, controller: null, url: null };
+  state.desktopView = view;
+  const refresh = async () => {
+    if (state.desktopView !== view) return;
+    if (document.hidden) { view.timer = setTimeout(refresh, 2000); return; }
+    retry.hidden = true;
+    view.controller = new AbortController();
+    const timeout = setTimeout(() => view.controller?.abort(), 10000);
+    try {
+      const response = await fetch(withTokenUrl("/api/desktop-preview"), { signal: view.controller.signal, cache: "no-store" });
+      if (!response.ok) {
+        const body = await response.json();
+        throw new Error(body.error || `HTTP ${response.status}`);
+      }
+      const blob = await response.blob();
+      if (state.desktopView !== view) return;
+      if (view.url) URL.revokeObjectURL(view.url);
+      view.url = URL.createObjectURL(blob);
+      image.src = view.url;
+      notice.textContent = `Live window snapshot (${new Date().toLocaleTimeString()}). Pinch to zoom. This is the session currently visible on Desktop, not necessarily the one selected on your phone.`;
+      view.timer = setTimeout(refresh, 2000);
+    } catch (error) {
+      if (state.desktopView !== view) return;
+      notice.textContent = `Desktop view paused: ${error.message}. No screen-capture fallback is used.`;
+      retry.hidden = false;
+    } finally { clearTimeout(timeout); }
+  };
+  retry.addEventListener("click", refresh);
+  document.getElementById("mediaModal").classList.add("open");
+  pushOverlayHistory("mediaModal");
+  void refresh();
+}
+
+// --- Image press-and-hold: copy, save or share without leaving the app ---
+const IMAGE_LONG_PRESS_MS = 500;
+const IMAGE_PRESS_SLOP_PX = 10;
+// The Android bridge receives base64 text; bigger images are saved through the desktop link instead.
+const MAX_BRIDGE_IMAGE_BYTES = 40 * 1024 * 1024;
+const LONG_PRESS_IMAGE_SELECTOR = [
+  "img.inline-artifact-thumb",
+  ".artifact-preview img",
+  "img.document-image",
+  "img.review-item-thumb",
+  "img.desktop-window-image",
+  "#annotationCanvas",
+].join(", ");
+const IMAGE_EXTENSIONS = {
+  "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp",
+  "image/svg+xml": "svg", "image/bmp": "bmp", "image/avif": "avif",
+};
+const imagePress = { timer: null, target: null, x: 0, y: 0, touching: false, swallowClickUntil: 0 };
+
+function nativeImageBridge(action) {
+  const native = window.AndroidNative;
+  const method = { copy: "copyImage", save: "saveImage", share: "shareImage" }[action];
+  return native && typeof native[method] === "function" ? (...args) => native[method](...args) : null;
+}
+
+function imageNameFromUrl(url) {
+  try {
+    const parsed = new URL(url, window.location.href);
+    if (!["http:", "https:"].includes(parsed.protocol)) return "";
+    const raw = parsed.searchParams.get("relative") || parsed.searchParams.get("path") || decodeURIComponent(parsed.pathname);
+    return raw.split(/[\\/]/).pop() || "";
+  } catch {
+    return "";
+  }
+}
+
+/** What a press on this element would copy or save, or null if it isn't an image the menu handles. */
+function longPressImageSource(el) {
+  if (!el) return null;
+  if (el.id === "annotationCanvas") {
+    // Drawing markup also starts with a held finger, so only the viewer's pan/zoom mode offers the menu.
+    const art = state.currentImageArtifact;
+    const url = document.getElementById("downloadImageLink")?.href;
+    return state.imageMode === "view" && art && url ? { url, name: art.name } : null;
+  }
+  const url = el.currentSrc || el.src;
+  if (!url) return null;
+  if (el.classList.contains("desktop-window-image")) {
+    return { url, name: `copilot-desktop-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}` };
+  }
+  const holder = el.closest("[data-artifact-id]");
+  const art = holder ? findArtifact(holder.getAttribute("data-artifact-id")) : null;
+  return { url, name: art?.name || imageNameFromUrl(url) || el.getAttribute("alt") || "image" };
+}
+
+function imageMimeType(blobType, name) {
+  const type = String(blobType || "").toLowerCase().split(";")[0].trim();
+  if (type.startsWith("image/")) return type;
+  const ext = (String(name).match(/\.([a-z0-9]+)$/i)?.[1] || "").toLowerCase();
+  const fromExt = Object.keys(IMAGE_EXTENSIONS).find((mime) => IMAGE_EXTENSIONS[mime] === (ext === "jpeg" ? "jpg" : ext));
+  return fromExt || "image/png";
+}
+
+function imageFileName(name, mime) {
+  const clean = String(name || "").replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_").trim() || "image";
+  const ext = IMAGE_EXTENSIONS[mime];
+  return !ext || /\.(png|jpe?g|gif|webp|svg|bmp|avif|heic|heif)$/i.test(clean) ? clean : `${clean}.${ext}`;
+}
+
+async function fetchImageBlob(url) {
+  const res = await fetchWithTimeout(url, { cache: "force-cache" }, 30_000);
+  if (!res.ok) throw new Error(`the desktop returned HTTP ${res.status}`);
+  const blob = await res.blob();
+  if (!blob.size) throw new Error("the image is empty");
+  return blob;
+}
+
+async function blobToBase64(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+async function toPngBlob(blob) {
+  if (blob.type === "image/png") return blob;
+  const bitmap = await createImageBitmap(blob);
+  const canvas = document.createElement("canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  canvas.getContext("2d").drawImage(bitmap, 0, 0);
+  bitmap.close?.();
+  return new Promise((resolve, reject) =>
+    canvas.toBlob((png) => (png ? resolve(png) : reject(new Error("the image couldn't be converted"))), "image/png")
+  );
+}
+
+function clickDownloadLink(href, name) {
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = name;
+  link.rel = "noopener";
+  document.body?.append(link);
+  link.click();
+  link.remove?.();
+}
+
+// Older app versions (and Android 9 or earlier) hand desktop file links to Android's downloader.
+function saveImageViaDesktopLink(source) {
+  if (!/^https?:/i.test(source.url)) {
+    throw new Error("update the Copilot Remote app (Android 10 or newer) to save this image");
+  }
+  const url = new URL(source.url, window.location.href);
+  if (/\/artifact$/.test(url.pathname)) url.searchParams.set("download", "1");
+  clickDownloadLink(url.href, imageFileName(source.name, imageMimeType("", source.name)));
+  showToast("Downloading the image…", "info", 2500);
+}
+
+function copyImageWithBrowser(source) {
+  const nav = window.navigator;
+  // The Android WebView clipboard can't hold images, so older app versions must update instead.
+  if (window.AndroidNative || !nav?.clipboard?.write || !window.ClipboardItem) {
+    showToast(window.AndroidNative
+      ? "Update the Copilot Remote app to copy images."
+      : "This browser can't copy images. Use Save image instead.", "warn", 6000);
+    return Promise.resolve();
+  }
+  // Clipboard writes must start during the tap, so the item is created now and filled once the image downloads.
+  const png = fetchImageBlob(source.url).then(toPngBlob);
+  return nav.clipboard.write([new window.ClipboardItem({ "image/png": png })])
+    .then(() => showToast("Image copied", "ok", 2500))
+    .catch((error) => showToast(`Couldn't copy the image: ${error?.message || error}`, "error", 6000));
+}
+
+async function shareImageWithBrowser(blob, name, mime) {
+  const nav = window.navigator;
+  const file = new File([blob], name, { type: mime });
+  if (typeof nav?.share !== "function" || (nav.canShare && !nav.canShare({ files: [file] }))) {
+    throw new Error("sharing images isn't available here");
+  }
+  try {
+    await nav.share({ files: [file], title: name });
+  } catch (error) {
+    if (error?.name !== "AbortError") throw error;
+  }
+}
+
+async function runImageAction(action, source) {
+  if (!source) return;
+  const bridge = nativeImageBridge(action);
+  if (!bridge && action === "copy") return copyImageWithBrowser(source);
+  if (!bridge && action === "save" && window.AndroidNative) {
+    try { return saveImageViaDesktopLink(source); } catch (error) {
+      return showToast(`Couldn't save the image: ${error.message}`, "error", 6000);
+    }
+  }
+  try {
+    const blob = await fetchImageBlob(source.url);
+    const mime = imageMimeType(blob.type, source.name);
+    const name = imageFileName(source.name, mime);
+    if (bridge) {
+      if (blob.size > MAX_BRIDGE_IMAGE_BYTES) {
+        if (action === "save") return saveImageViaDesktopLink(source);
+        throw new Error("it is over 40 MB");
+      }
+      const result = String(bridge(await blobToBase64(blob), name, mime) || "");
+      if (result === "unsupported" && action === "save") return saveImageViaDesktopLink(source);
+      if (!result.startsWith("ok")) throw new Error(result.replace(/^error:\s*/, "") || "the app refused");
+      if (action === "save") showToast(`Saved to ${result.slice(3) || "Pictures"}`, "ok", 4000);
+      // Android 13+ confirms copies itself.
+      if (action === "copy" && result !== "ok:system") showToast("Image copied", "ok", 2500);
+      return;
+    }
+    if (action === "share") return await shareImageWithBrowser(blob, name, mime);
+    const objectUrl = URL.createObjectURL(blob);
+    clickDownloadLink(objectUrl, name);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+  } catch (error) {
+    showToast(`Couldn't ${action} the image: ${error?.message || error}`, "error", 6000);
+  }
+}
+
+function openImageActionSheet(source) {
+  const sheet = document.getElementById("imageActionSheet");
+  if (!sheet) return;
+  state.imageActionSource = source;
+  document.getElementById("imageActionTitle").textContent = source.name;
+  const nav = window.navigator;
+  const available = {
+    copy: Boolean(nativeImageBridge("copy") || (!window.AndroidNative && nav?.clipboard?.write && window.ClipboardItem)),
+    save: true,
+    share: Boolean(nativeImageBridge("share") || typeof nav?.share === "function"),
+  };
+  for (const action of Object.keys(available)) {
+    document.getElementById(`imageAction-${action}`).hidden = !available[action];
+  }
+  const outdatedApp = Boolean(window.AndroidNative && !nativeImageBridge("save"));
+  document.getElementById("imageActionUpdateNote").hidden = !outdatedApp;
+  if (outdatedApp) document.getElementById("imageActionUpdateLink").href = withTokenUrl("/download/RemoteAgent-android.apk");
+  sheet.classList.add("open");
+  pushOverlayHistory("imageActionSheet");
+  try { nav?.vibrate?.(12); } catch {}
+}
+
+function cancelImagePress() {
+  clearTimeout(imagePress.timer);
+  imagePress.timer = null;
+  imagePress.target = null;
+}
+
+function fireImageLongPress() {
+  const target = imagePress.target;
+  cancelImagePress();
+  const source = longPressImageSource(target);
+  if (!source) return;
+  // Lifting the finger may still produce a click on the image; it must not open the viewer behind the menu.
+  // Until the finger lifts any click is that release; handleImagePressEnd then narrows the window.
+  imagePress.swallowClickUntil = Number.POSITIVE_INFINITY;
+  openImageActionSheet(source);
+}
+
+function handleImagePressStart(event) {
+  imagePress.touching = true;
+  imagePress.swallowClickUntil = 0;
+  cancelImagePress();
+  if (event.touches?.length !== 1) return;
+  const target = event.target?.closest?.(LONG_PRESS_IMAGE_SELECTOR);
+  if (!target || !longPressImageSource(target)) return;
+  imagePress.target = target;
+  imagePress.x = event.touches[0].clientX;
+  imagePress.y = event.touches[0].clientY;
+  imagePress.timer = setTimeout(fireImageLongPress, IMAGE_LONG_PRESS_MS);
+}
+
+function handleImagePressMove(event) {
+  if (!imagePress.timer) return;
+  const touch = event.touches?.[0];
+  if (!touch || event.touches.length > 1 ||
+      Math.hypot(touch.clientX - imagePress.x, touch.clientY - imagePress.y) > IMAGE_PRESS_SLOP_PX) {
+    cancelImagePress();
+  }
+}
+
+function handleImagePressEnd(event) {
+  imagePress.touching = (event.touches?.length || 0) > 0;
+  // Android may send no click at all for the release, so later clicks (e.g. on the menu) must go through.
+  if (imagePress.swallowClickUntil === Number.POSITIVE_INFINITY) imagePress.swallowClickUntil = Date.now() + 400;
+  cancelImagePress();
+}
+
+// Android raises contextmenu for a held finger; mouse right-clicks keep the browser's own menu.
+function handleImageContextMenu(event) {
+  if (!imagePress.touching) return;
+  // The menu opens under the finger, so Android's own long press can land on the menu instead of the image.
+  const heldOpenMenu = imagePress.swallowClickUntil === Number.POSITIVE_INFINITY;
+  if (!heldOpenMenu && !event.target?.closest?.(LONG_PRESS_IMAGE_SELECTOR)) return;
+  event.preventDefault();
+  if (imagePress.timer) fireImageLongPress();
+}
+
+function swallowLongPressClick(event) {
+  if (Date.now() > imagePress.swallowClickUntil) return;
+  imagePress.swallowClickUntil = 0;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+function setupImageLongPress() {
+  document.addEventListener("touchstart", handleImagePressStart, { passive: true });
+  document.addEventListener("touchmove", handleImagePressMove, { passive: true });
+  document.addEventListener("touchend", handleImagePressEnd, { passive: true });
+  document.addEventListener("touchcancel", handleImagePressEnd, { passive: true });
+  document.addEventListener("contextmenu", handleImageContextMenu);
+  document.addEventListener("click", swallowLongPressClick, true);
+  const sheet = document.getElementById("imageActionSheet");
+  sheet?.addEventListener("click", (event) => {
+    if (event.target === sheet) closeModalWithHistory("imageActionSheet");
+  });
+  for (const action of ["copy", "save", "share"]) {
+    document.getElementById(`imageAction-${action}`)?.addEventListener("click", () => {
+      const source = state.imageActionSource;
+      closeModalWithHistory("imageActionSheet");
+      void runImageAction(action, source);
+    });
+  }
+  document.getElementById("imageActionCancel")?.addEventListener("click", () => closeModalWithHistory("imageActionSheet"));
 }
 
 // --- Image Lightbox (Pinch-to-Zoom & Pan + Optional Touch Annotation Studio) ---
@@ -3282,196 +5321,297 @@ function setupAnnotationCanvasEvents() {
 }
 
 // --- Interactive 3D STL Mesh Viewer (Binary & ASCII STL Parser + Touch Orbit Renderer) ---
+const MAX_STL_FACETS = 2_000_000;
+const MAX_STL_BYTES = 128 * 1024 * 1024;
+let stlRequest = null;
+let stlFrame = null;
+let stlGpu;
+
 function parseStlBuffer(buffer) {
+  if (buffer.byteLength > MAX_STL_BYTES) throw new Error("This file exceeds the 128 MiB viewer limit.");
   const view = new DataView(buffer);
-  const triangles = [];
-
-  // Check if binary STL: 80-byte header + uint32 count + count * 50 bytes
-  if (buffer.byteLength >= 84) {
-    const triCount = view.getUint32(80, true);
-    const expectedByteLen = 84 + triCount * 50;
-    if (expectedByteLen === buffer.byteLength && triCount > 0 && triCount < 2_000_000) {
-      let offset = 84;
-      for (let i = 0; i < triCount; i++) {
-        const nx = view.getFloat32(offset, true);
-        const ny = view.getFloat32(offset + 4, true);
-        const nz = view.getFloat32(offset + 8, true);
-        const v1 = [
-          view.getFloat32(offset + 12, true),
-          view.getFloat32(offset + 16, true),
-          view.getFloat32(offset + 20, true),
-        ];
-        const v2 = [
-          view.getFloat32(offset + 24, true),
-          view.getFloat32(offset + 28, true),
-          view.getFloat32(offset + 32, true),
-        ];
-        const v3 = [
-          view.getFloat32(offset + 36, true),
-          view.getFloat32(offset + 40, true),
-          view.getFloat32(offset + 44, true),
-        ];
-        triangles.push({ n: [nx, ny, nz], v1, v2, v3 });
-        offset += 50;
+  const count = view.byteLength >= 84 ? view.getUint32(80, true) : 0;
+  const end = 84 + count * 50;
+  let visitVertices;
+  // A binary header may start with "solid". Trust the record layout, including harmless padding.
+  if (count && end <= view.byteLength && new Uint8Array(buffer, end).every((b) => b === 0 || b === 32 || (b >= 9 && b <= 13))) {
+    if (count > MAX_STL_FACETS) throw new Error("STL exceeds the 2 million facet limit.");
+    visitVertices = (visit) => {
+      for (let facet = 84; facet < end; facet += 50) {
+        for (let p = facet + 12; p < facet + 48; p += 12) {
+          visit(view.getFloat32(p, true), view.getFloat32(p + 4, true), view.getFloat32(p + 8, true));
+        }
       }
-      return triangles;
+    };
+  } else {
+    const header = new TextDecoder().decode(buffer.slice(0, 256));
+    if (!/^\s*solid\b/i.test(header) || header.includes("\0")) {
+      if (view.byteLength >= 8 && view.getUint32(0) === 0x89504e47 && view.getUint32(4) === 0x0d0a1a0a) {
+        throw new Error("This file is a PNG image, not an STL mesh.");
+      }
+      if (count > 0 && count <= MAX_STL_FACETS && end > view.byteLength) {
+        throw new Error(`Incomplete binary STL: ${count.toLocaleString()} facets require ${end.toLocaleString()} bytes; received ${view.byteLength.toLocaleString()}.`);
+      }
+      throw new Error("Not a complete binary or ASCII STL.");
     }
+    const text = new TextDecoder().decode(buffer);
+    const num = "[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?";
+    const vertex = `\\s+vertex\\s+(${num})\\s+(${num})\\s+(${num})`;
+    const facet = new RegExp(`\\s*facet\\s+normal(?:\\s+${num}){3}\\s+outer\\s+loop${vertex.repeat(3)}\\s+endloop\\s+endfacet\\b`, "iy");
+    const solidLine = /\s*(?:solid|endsolid)\b[^\r\n]*/iy;
+    visitVertices = (visit) => {
+      let i = 0;
+      while (i < text.length) {
+        facet.lastIndex = i;
+        const m = facet.exec(text);
+        if (m) {
+          for (let j = 1; j <= 7; j += 3) visit(Number(m[j]), Number(m[j + 1]), Number(m[j + 2]));
+          i = facet.lastIndex;
+        } else {
+          solidLine.lastIndex = i;
+          if (solidLine.test(text)) i = solidLine.lastIndex;
+          else if (!text.slice(i).trim()) break;
+          else throw new Error("Malformed or incomplete ASCII STL facet.");
+        }
+      }
+    };
   }
 
-  // Fallback: ASCII STL
-  const text = new TextDecoder().decode(buffer);
-  const vertexRegex = /vertex\s+([-\d.eE+]+)\s+([-\d.eE+]+)\s+([-\d.eE+]+)/g;
-  const verts = [];
-  for (const m of text.matchAll(vertexRegex)) {
-    verts.push([ parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]) ]);
-  }
-  for (let i = 0; i + 2 < verts.length; i += 3) {
-    triangles.push({ n: [0, 0, 1], v1: verts[i], v2: verts[i + 1], v3: verts[i + 2] });
-  }
-  return triangles;
-}
-
-function normalizeStlTriangles(triangles) {
-  if (triangles.length === 0) return [];
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-
-  for (const t of triangles) {
-    for (const v of [t.v1, t.v2, t.v3]) {
-      if (v[0] < minX) minX = v[0];
-      if (v[1] < minY) minY = v[1];
-      if (v[2] < minZ) minZ = v[2];
-      if (v[0] > maxX) maxX = v[0];
-      if (v[1] > maxY) maxY = v[1];
-      if (v[2] > maxZ) maxZ = v[2];
+  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  let vertices = 0;
+  visitVertices((x, y, z) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) throw new Error("STL contains non-finite coordinates.");
+    if (++vertices > MAX_STL_FACETS * 3) throw new Error("STL exceeds the 2 million facet limit.");
+    min[0] = Math.min(min[0], x); max[0] = Math.max(max[0], x);
+    min[1] = Math.min(min[1], y); max[1] = Math.max(max[1], y);
+    min[2] = Math.min(min[2], z); max[2] = Math.max(max[2], z);
+  });
+  if (!vertices) throw new Error("STL has no facets.");
+  const dimensions = max.map((v, i) => v - min[i]);
+  const extent = Math.max(...dimensions);
+  if (!Number.isFinite(extent) || !extent) throw new Error("STL has no usable extent.");
+  const center = min.map((v, i) => v + dimensions[i] / 2);
+  const positions = new Float32Array(vertices * 3);
+  let radiusSquared = 0, i = 0, hasSurface = false;
+  visitVertices((x, y, z) => {
+    x = (x - center[0]) / extent; y = (y - center[1]) / extent; z = (z - center[2]) / extent;
+    positions[i++] = x; positions[i++] = y; positions[i++] = z;
+    radiusSquared = Math.max(radiusSquared, x * x + y * y + z * z);
+    if (!hasSurface && i % 9 === 0) {
+      const ax = positions[i - 6] - positions[i - 9], ay = positions[i - 5] - positions[i - 8], az = positions[i - 4] - positions[i - 7];
+      const bx = positions[i - 3] - positions[i - 9], by = positions[i - 2] - positions[i - 8], bz = positions[i - 1] - positions[i - 7];
+      hasSurface = ax * by !== ay * bx || ax * bz !== az * bx || ay * bz !== az * by;
     }
-  }
-
-  const cx = (minX + maxX) / 2;
-  const cy = (minY + maxY) / 2;
-  const cz = (minZ + maxZ) / 2;
-  const span = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 1e-5);
-  const scale = 2.0 / span;
-
-  // Decimate if very high poly so mobile touch orbit stays 60fps
-  const step = triangles.length > 25000 ? Math.ceil(triangles.length / 25000) : 1;
-  const normalized = [];
-
-  for (let i = 0; i < triangles.length; i += step) {
-    const t = triangles[i];
-    const p1 = [(t.v1[0] - cx) * scale, (t.v1[1] - cy) * scale, (t.v1[2] - cz) * scale];
-    const p2 = [(t.v2[0] - cx) * scale, (t.v2[1] - cy) * scale, (t.v2[2] - cz) * scale];
-    const p3 = [(t.v3[0] - cx) * scale, (t.v3[1] - cy) * scale, (t.v3[2] - cz) * scale];
-
-    // Compute face normal
-    const ux = p2[0] - p1[0], uy = p2[1] - p1[1], uz = p2[2] - p1[2];
-    const vx = p3[0] - p1[0], vy = p3[1] - p1[1], vz = p3[2] - p1[2];
-    let nx = uy * vz - uz * vy;
-    let ny = uz * vx - ux * vz;
-    let nz = ux * vy - uy * vx;
-    const len = Math.hypot(nx, ny, nz) || 1;
-    nx /= len; ny /= len; nz /= len;
-
-    normalized.push({ p1, p2, p3, n: [nx, ny, nz] });
-  }
-
-  return {
-    triangles: normalized,
-    originalCount: triangles.length,
-    dimensions: [+(maxX - minX).toFixed(2), +(maxY - minY).toFixed(2), +(maxZ - minZ).toFixed(2)],
-  };
+  });
+  if (!hasSurface) throw new Error("STL contains only zero-area facets.");
+  return { positions, dimensions, radius: Math.sqrt(radiusSquared) };
 }
 
 async function openStlViewerModal(art) {
-  state.currentStlArtifact = art;
   const modal = document.getElementById("stlModal");
   const titleEl = document.getElementById("stlModalTitle");
   const statsEl = document.getElementById("stlModalStats");
   if (!modal) return;
 
+  releaseViewer("stlModal");
+  state.currentStlArtifact = art;
+  const request = stlRequest = new AbortController();
+  document.getElementById("stlSnapshotAnnotateBtn").disabled = true;
   titleEl.textContent = `🧊 ${art.name}`;
   statsEl.textContent = "Loading 3D STL geometry...";
   modal.classList.add("open");
   pushOverlayHistory("stlModal");
-
   try {
-    const res = await fetch(withTokenUrl(art.url));
-    const buf = await res.arrayBuffer();
-    const rawTris = parseStlBuffer(buf);
-    const norm = normalizeStlTriangles(rawTris);
-    state.stlTriangles = norm.triangles || [];
+    renderStlCanvas();
+    if (art.sizeBytes > MAX_STL_BYTES) throw new Error("This file exceeds the 128 MiB viewer limit.");
+    const res = await fetch(withTokenUrl(art.url), { signal: request.signal });
+    if (!res.ok) throw new Error(`Download failed (HTTP ${res.status}).`);
+    if (Number(res.headers.get("Content-Length")) > MAX_STL_BYTES) {
+      request.abort();
+      throw new Error("This file exceeds the 128 MiB viewer limit.");
+    }
+    const buffer = await res.arrayBuffer();
+    if (request !== stlRequest) return;
+    const mesh = parseStlBuffer(buffer);
+    state.stlMesh = mesh;
     state.stlRotationX = -0.65;
     state.stlRotationZ = 0.6;
     state.stlZoom = 1.0;
     state.stlPanX = 0;
     state.stlPanY = 0;
-    statsEl.textContent = `${norm.originalCount?.toLocaleString() || 0} tris • Size: ${
-      norm.dimensions ? norm.dimensions.join(" × ") : ""
-    } mm`;
+    statsEl.textContent = `${(mesh.positions.length / 9).toLocaleString()} tris • Size: ${
+      mesh.dimensions.map((v) => +v.toPrecision(5)).join(" × ")
+    } (STL units)`;
     renderStlCanvas();
+    document.getElementById("stlSnapshotAnnotateBtn").disabled = false;
   } catch (err) {
+    if (request !== stlRequest) return;
     statsEl.textContent = `Failed to load STL: ${err.message}`;
   }
 }
 
-function renderStlCanvas() {
-  const canvas = document.getElementById("stlCanvas");
-  if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  const w = canvas.width;
-  const h = canvas.height;
-  ctx.fillStyle = "#060911";
-  ctx.fillRect(0, 0, w, h);
-
-  const tris = state.stlTriangles;
-  if (!tris || tris.length === 0) return;
-
-  const cosZ = Math.cos(state.stlRotationZ), sinZ = Math.sin(state.stlRotationZ);
-  const cosX = Math.cos(state.stlRotationX), sinX = Math.sin(state.stlRotationX);
-  const baseScale = Math.min(w, h) * 0.36 * state.stlZoom;
-  const cx = w / 2 + state.stlPanX;
-  const cy = h / 2 + state.stlPanY;
-
-  const rot = (p) => {
-    const x1 = p[0] * cosZ - p[1] * sinZ;
-    const y1 = p[0] * sinZ + p[1] * cosZ;
-    const z1 = p[2];
-    const y2 = y1 * cosX - z1 * sinX;
-    const z2 = y1 * sinX + z1 * cosX;
-    return [x1, y2, z2];
-  };
-
-  const projected = [];
-  for (const t of tris) {
-    const r1 = rot(t.p1);
-    const r2 = rot(t.p2);
-    const r3 = rot(t.p3);
-    const rn = rot(t.n);
-    const depth = (r1[2] + r2[2] + r3[2]) / 3;
-    projected.push({ r1, r2, r3, rn, depth });
-  }
-
-  projected.sort((a, b) => a.depth - b.depth);
-
-  const light = [0.35, -0.45, 0.82];
-  for (const p of projected) {
-    const dot = Math.abs(p.rn[0] * light[0] + p.rn[1] * light[1] + p.rn[2] * light[2]);
-    const shade = Math.round(45 + dot * 175);
-    ctx.beginPath();
-    ctx.moveTo(cx + p.r1[0] * baseScale, cy - p.r1[1] * baseScale);
-    ctx.lineTo(cx + p.r2[0] * baseScale, cy - p.r2[1] * baseScale);
-    ctx.lineTo(cx + p.r3[0] * baseScale, cy - p.r3[1] * baseScale);
-    ctx.closePath();
-
-    if (!state.stlWireframe) {
-      ctx.fillStyle = `rgb(${Math.round(shade * 0.45)}, ${Math.round(shade * 0.78)}, ${shade})`;
-      ctx.fill();
-    } else {
-      ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
-      ctx.lineWidth = 0.8;
-      ctx.stroke();
+// Orthographic projection makes depth affine across each facet. A per-pixel depth
+// test works for concave and intersecting surfaces, including on WebViews without WebGL.
+function drawStlMesh(mesh, camera, w, h, pixelRatio, pixels, depth) {
+  const cz = Math.cos(camera.stlRotationZ), sz = Math.sin(camera.stlRotationZ);
+  const cx = Math.cos(camera.stlRotationX), sx = Math.sin(camera.stlRotationX);
+  const scale = 0.45 * Math.min(w, h) * camera.stlZoom / mesh.radius;
+  const centerX = w / 2 + camera.stlPanX * pixelRatio, centerY = h / 2 + camera.stlPanY * pixelRatio;
+  const p = new Float64Array(9), v = mesh.positions;
+  depth.fill(-Infinity);
+  pixels.fill(0xff110906); // Opaque #060911 in an RGBA ImageData buffer.
+  for (let i = 0; i < v.length; i += 9) {
+    for (let j = 0; j < 9; j += 3) {
+      const x = v[i + j], y = v[i + j + 1], z = v[i + j + 2], y1 = x * sz + y * cz;
+      p[j] = centerX + scale * (x * cz - y * sz);
+      p[j + 1] = centerY - scale * (y1 * cx - z * sx);
+      p[j + 2] = scale * (y1 * sx + z * cx);
+    }
+    const [x0, y0, z0, x1, y1, z1, x2, y2, z2] = p;
+    const minX = Math.max(0, Math.ceil(Math.min(x0, x1, x2) - 0.5));
+    const maxX = Math.min(w - 1, Math.floor(Math.max(x0, x1, x2) - 0.5));
+    const minY = Math.max(0, Math.ceil(Math.min(y0, y1, y2) - 0.5));
+    const maxY = Math.min(h - 1, Math.floor(Math.max(y0, y1, y2) - 0.5));
+    if (minX > maxX || minY > maxY) continue;
+    const ax = x1 - x0, ay = y1 - y0, bx = x2 - x0, by = y2 - y0;
+    const area = ax * by - ay * bx;
+    if (!area) continue;
+    const dzdx = ((z1 - z0) * by - (z2 - z0) * ay) / area;
+    const dzdy = (ax * (z2 - z0) - bx * (z1 - z0)) / area;
+    const light = Math.max(0, (0.35 * dzdx + 0.45 * dzdy + 0.82) / Math.sqrt(1 + dzdx * dzdx + dzdy * dzdy));
+    const shade = Math.round(64 + 175 * light);
+    const color = 0xff000000 | (shade << 16) | (Math.round(shade * 0.78) << 8) | Math.round(shade * 0.45);
+    const wire = camera.stlWireframe, thickness = 0.65 * pixelRatio;
+    const edgeA = wire && thickness * Math.hypot(bx, by), edgeB = wire && thickness * Math.hypot(ax, ay);
+    const edgeC = wire && thickness * Math.hypot(bx - ax, by - ay);
+    const sign = Math.sign(area), magnitude = Math.abs(area);
+    const dx = minX + 0.5 - x0;
+    for (let y = minY; y <= maxY; ++y) {
+      const dy = y + 0.5 - y0;
+      let a = sign * (dx * by - dy * bx), b = sign * (ax * dy - ay * dx);
+      let z = z0 + dzdx * dx + dzdy * dy;
+      let offset = y * w + minX;
+      for (let x = minX; x <= maxX; ++x, ++offset, a += sign * by, b -= sign * ay, z += dzdx) {
+        const c = magnitude - a - b;
+        if (a < -1e-8 || b < -1e-8 || c < -1e-8 || z <= depth[offset]) continue;
+        depth[offset] = z;
+        pixels[offset] = wire && (a <= edgeA || b <= edgeB || c <= edgeC) ? 0xfff8bd38 : color;
+      }
     }
   }
+}
+
+function createStlGpuRenderer() {
+  // Keep the visible canvas snapshot-ready and able to use the software depth buffer
+  // if a mobile WebView has no GPU context or loses it while the viewer is open.
+  const surface = document.createElement("canvas");
+  const gl = surface.getContext("webgl2", { alpha: false, depth: true, antialias: true });
+  if (!gl) return null;
+  const program = gl.createProgram();
+  const attach = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+    gl.deleteShader(shader);
+  };
+  attach(gl.VERTEX_SHADER, `#version 300 es
+    layout(location = 0) in vec3 point;
+    uniform vec4 angles;
+    uniform vec2 scale, pan;
+    out vec3 viewPoint, bary;
+    void main() {
+      float y = dot(point.xy, angles.yx);
+      viewPoint = vec3(point.x * angles.x - point.y * angles.y,
+                       y * angles.z - point.z * angles.w, y * angles.w + point.z * angles.z);
+      gl_Position = vec4(viewPoint.xy * scale + pan, -viewPoint.z, 1.0);
+      int k = gl_VertexID % 3;
+      bary = vec3(k == 0, k == 1, k == 2);
+    }`);
+  attach(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float;
+    in vec3 viewPoint, bary;
+    uniform float wire;
+    out vec4 color;
+    void main() {
+      vec3 normal = normalize(cross(dFdx(viewPoint), dFdy(viewPoint)));
+      float shade = 0.25 + 0.69 * max(0.0, dot(normal, vec3(-0.35, 0.45, 0.82)));
+      vec3 base = shade * vec3(0.45, 0.78, 1.0);
+      vec3 d = bary / max(fwidth(bary), vec3(1e-8));
+      float edge = wire > 0.0 ? 1.0 - smoothstep(0.0, wire, min(d.x, min(d.y, d.z))) : 0.0;
+      color = vec4(mix(base, vec3(0.22, 0.74, 0.97), edge), 1.0);
+    }`);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    console.warn("STL GPU initialization failed; using software depth buffer:", gl.getProgramInfoLog(program));
+    gl.deleteProgram(program);
+    return null;
+  }
+  const angles = gl.getUniformLocation(program, "angles"), scale = gl.getUniformLocation(program, "scale");
+  const pan = gl.getUniformLocation(program, "pan"), wire = gl.getUniformLocation(program, "wire");
+  let buffer, uploaded;
+  function release() {
+    if (buffer) gl.deleteBuffer(buffer);
+    buffer = uploaded = null;
+  }
+  return { release, draw(mesh, camera, w, h, ratio, ctx) {
+    if (gl.isContextLost()) return false;
+    if (surface.width !== w || surface.height !== h) { surface.width = w; surface.height = h; }
+    if (mesh !== uploaded) {
+      release();
+      buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.positions, gl.STATIC_DRAW);
+      if (gl.getError() !== gl.NO_ERROR) {
+        console.warn("STL GPU upload failed; using software depth buffer.");
+        release();
+        stlGpu = null;
+        return false;
+      }
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      uploaded = mesh;
+    }
+    gl.viewport(0, 0, w, h);
+    gl.useProgram(program);
+    gl.enable(gl.DEPTH_TEST);
+    gl.clearColor(6/255, 9/255, 17/255, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const span = Math.min(w, h) * 0.9 * camera.stlZoom / mesh.radius;
+    gl.uniform4f(angles, Math.cos(camera.stlRotationZ), Math.sin(camera.stlRotationZ),
+      Math.cos(camera.stlRotationX), Math.sin(camera.stlRotationX));
+    gl.uniform2f(scale, span / w, span / h);
+    gl.uniform2f(pan, 2 * camera.stlPanX * ratio / w, -2 * camera.stlPanY * ratio / h);
+    gl.uniform1f(wire, camera.stlWireframe ? ratio : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, mesh.positions.length / 3);
+    if (gl.isContextLost()) return false;
+    ctx.drawImage(surface, 0, 0);
+    return true;
+  } };
+}
+
+function renderStlCanvas() {
+  const canvas = document.getElementById("stlCanvas");
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  if (!width || !height) return;
+  const pixelRatio = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(1_500_000 / (width * height)));
+  const w = Math.max(1, Math.round(width * pixelRatio)), h = Math.max(1, Math.round(height * pixelRatio));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  const ctx = canvas.getContext("2d", { alpha: false });
+  if (!ctx) throw new Error("This browser could not initialize the drawing canvas.");
+  if (!state.stlMesh) {
+    ctx.fillStyle = "#060911";
+    ctx.fillRect(0, 0, w, h);
+    return;
+  }
+  if (stlGpu === undefined) stlGpu = createStlGpuRenderer();
+  if (stlGpu?.draw(state.stlMesh, state, w, h, pixelRatio, ctx)) return;
+  if (!stlFrame || stlFrame.image.width !== w || stlFrame.image.height !== h) {
+    const image = ctx.createImageData(w, h);
+    stlFrame = { image, pixels: new Uint32Array(image.data.buffer), depth: new Float32Array(w * h) };
+  }
+  drawStlMesh(state.stlMesh, state, w, h, pixelRatio, stlFrame.pixels, stlFrame.depth);
+  ctx.putImageData(stlFrame.image, 0, 0);
 }
 
 function setupStlCanvasEvents() {
@@ -3481,6 +5621,11 @@ function setupStlCanvasEvents() {
   let lastX = 0;
   let lastY = 0;
   let lastPinchDist = null;
+  let frame = 0;
+  const redraw = () => {
+    if (!frame) frame = requestAnimationFrame(() => { frame = 0; if (state.stlMesh) renderStlCanvas(); });
+  };
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(redraw).observe(canvas);
 
   canvas.addEventListener("mousedown", (e) => {
     dragging = true;
@@ -3495,7 +5640,7 @@ function setupStlCanvasEvents() {
     lastY = e.clientY;
     state.stlRotationZ += dx * 0.01;
     state.stlRotationX += dy * 0.01;
-    renderStlCanvas();
+    redraw();
   });
   window.addEventListener("mouseup", () => {
     dragging = false;
@@ -3505,7 +5650,7 @@ function setupStlCanvasEvents() {
     (e) => {
       e.preventDefault();
       state.stlZoom = Math.max(0.25, Math.min(5.0, state.stlZoom * (e.deltaY < 0 ? 1.12 : 0.9)));
-      renderStlCanvas();
+      redraw();
     },
     { passive: false }
   );
@@ -3520,6 +5665,8 @@ function setupStlCanvasEvents() {
         lastY = e.touches[0].clientY;
       } else if (e.touches.length === 2) {
         dragging = false;
+        lastX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        lastY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
         lastPinchDist = Math.hypot(
           e.touches[0].clientX - e.touches[1].clientX,
           e.touches[0].clientY - e.touches[1].clientY
@@ -3540,7 +5687,7 @@ function setupStlCanvasEvents() {
         lastY = e.touches[0].clientY;
         state.stlRotationZ += dx * 0.012;
         state.stlRotationX += dy * 0.012;
-        renderStlCanvas();
+        redraw();
       } else if (e.touches.length === 2 && lastPinchDist) {
         const dist = Math.hypot(
           e.touches[0].clientX - e.touches[1].clientX,
@@ -3548,17 +5695,25 @@ function setupStlCanvasEvents() {
         );
         const ratio = dist / lastPinchDist;
         lastPinchDist = dist;
+        const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        state.stlPanX += midX - lastX;
+        state.stlPanY += midY - lastY;
+        lastX = midX;
+        lastY = midY;
         state.stlZoom = Math.max(0.25, Math.min(5.0, state.stlZoom * ratio));
-        renderStlCanvas();
+        redraw();
       }
     },
     { passive: false }
   );
 
-  canvas.addEventListener("touchend", () => {
-    dragging = false;
+  canvas.addEventListener("touchend", (e) => {
+    dragging = e.touches.length === 1;
+    if (dragging) { lastX = e.touches[0].clientX; lastY = e.touches[0].clientY; }
     lastPinchDist = null;
   });
+  canvas.addEventListener("touchcancel", () => { dragging = false; lastPinchDist = null; });
 }
 
 // --- Text / Markdown / JSON Artifact Viewer ---
@@ -3570,16 +5725,38 @@ async function openDocViewerModal(art) {
   if (!modal) return;
 
   titleEl.textContent = `📄 ${art.name}`;
+  document.getElementById("downloadDocBtn").href = `${withTokenUrl(art.url)}&download=1`;
   contentEl.textContent = "Loading content...";
   modal.classList.add("open");
   pushOverlayHistory("docModal");
 
   try {
-    const res = await fetch(withTokenUrl(art.url));
+    if (art.sizeBytes === 0) { contentEl.textContent = "(Empty file)"; return; }
+    const res = await fetch(withTokenUrl(art.url), { headers: { Range: "bytes=0-99999" } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const text = await res.text();
-    contentEl.textContent = text.slice(0, 100_000);
+    if (state.currentDocArtifact !== art) return;
+    const ext = art.name.toLowerCase().split(".").pop();
+    if (ext === "md") {
+      contentEl.classList.add("rendered-document");
+      contentEl.innerHTML = renderMarkdown(text.slice(0, 100_000), art);
+    } else if (ext === "html") {
+      const frame = document.createElement("iframe");
+      frame.title = art.name;
+      frame.setAttribute("sandbox", "");
+      frame.srcdoc = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">${text.slice(0, 100_000)}`;
+      contentEl.replaceChildren(frame);
+    } else {
+      contentEl.classList.remove("rendered-document");
+      contentEl.textContent = text.slice(0, 100_000);
+    }
+    if (art.sizeBytes > 100_000) {
+      const note = document.createElement("p");
+      note.textContent = "Preview limited to the first 100 KB. Download for the complete file.";
+      contentEl.append(note);
+    }
   } catch (err) {
-    contentEl.textContent = `Failed to load file: ${err.message}`;
+    if (state.currentDocArtifact === art) contentEl.textContent = `Failed to load file: ${err.message}`;
   }
 }
 
@@ -3738,7 +5915,9 @@ function renderQuotaDrawerCard() {
       <span>Used: <strong>${p.percentUsed}%</strong> (${formatCompactNum(p.used)} / ${formatCompactNum(p.entitlement)})</span>
       <span style="color:#4ade80;font-weight:600;">${p.percentRemaining}% left</span>
     </div>
+    <button id="drawerModelRatesBtn" class="btn btn-sm quota-rates-btn" type="button">AI credit rates per model</button>
   `;
+  document.getElementById("drawerModelRatesBtn")?.addEventListener("click", openModelRates);
 }
 
 function renderTodosAndMcps() {
@@ -3806,7 +5985,18 @@ function renderTodosAndMcps() {
       `
       : "";
 
-    quotaEl.innerHTML = quotaCardHtml + sessionUsageHtml + planDocHtml;
+    const ratesCardHtml = `
+        <div class="turn-card" style="padding: 11px 14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong>🏷️ AI credit rates per model</strong>
+            <button id="openModelRatesFromQuotaBtn" class="btn btn-sm" type="button">View rates</button>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary);">Input, cached, and output prices for every model this desktop offers.</div>
+        </div>
+      `;
+
+    quotaEl.innerHTML = quotaCardHtml + ratesCardHtml + sessionUsageHtml + planDocHtml;
+    document.getElementById("openModelRatesFromQuotaBtn")?.addEventListener("click", openModelRates);
     document.getElementById("openPlanMdBtn")?.addEventListener("click", () => {
       if (planArt) openDocViewerModal(planArt);
     });
@@ -3819,10 +6009,7 @@ function renderTodosAndMcps() {
     const parentSess = s?.parentSessionId
       ? state.sessions.find((x) => x.id === s.parentSessionId)
       : null;
-    const childSessions = s
-      ? state.sessions.filter((x) => x.parentSessionId === s.id)
-      : [];
-    const subAgents = state.subAgents || [];
+    const agents = rankedAgents(s?.id);
 
     const blocks = [];
     if (parentSess) {
@@ -3839,18 +6026,18 @@ function renderTodosAndMcps() {
       `);
     }
 
-    if (childSessions.length > 0) {
-      blocks.push(
-        `<strong>Coordinated Child Sessions (${childSessions.length})</strong>` +
-          childSessions
-            .map(
-              (cs) => `
+    if (agents.length) blocks.push(`<strong>Agents (${agents.filter((a) => a.running).length} active / ${agents.length}) · Most recently updated</strong>`);
+    for (const { kind, item, time } of agents) {
+      const updated = Number.isFinite(time) ? ` · Updated ${formatTimeAgo(time)}` : "";
+      if (kind === "session") {
+        const cs = item;
+        blocks.push(`
               <div class="turn-card" style="padding: 10px 12px;">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                   <div>
                     <div style="font-weight:600;font-size:13px;">↳ ${escapeHtml(cs.title)}</div>
                     <div style="font-size:11.5px;color:var(--text-secondary);">
-                      ${cs.branch ? `#${escapeHtml(cs.branch)} · ` : ""}${escapeHtml(cs.model || "auto")} · ${formatTimeAgo(cs.updatedAt)}
+                      Child chat · ${cs.branch ? `#${escapeHtml(cs.branch)} · ` : ""}${escapeHtml(cs.model || "auto")}${updated}
                     </div>
                   </div>
                   <div style="display:flex;gap:6px;align-items:center;">
@@ -3858,39 +6045,21 @@ function renderTodosAndMcps() {
                     <button class="btn btn-sm jump-session-btn" data-target-session="${escapeHtml(cs.id)}">Open</button>
                   </div>
                 </div>
-              </div>`
-            )
-            .join("")
-      );
-    }
-
-    if (subAgents.length > 0) {
-      const runningCnt = subAgents.filter((a) => a.status === "running").length;
-      blocks.push(
-        `<strong>Background &amp; Sub-Agents (${
-          runningCnt > 0 ? `${runningCnt} running / ` : ""
-        }${subAgents.length} total)</strong>` +
-          subAgents
-            .map((sa) => {
-              const badgeCls =
-                sa.status === "running"
-                  ? "badge-busy"
-                  : sa.status === "failed"
-                  ? "badge-alert"
-                  : "badge-idle";
-              const stats = [];
-              stats.push(sa.mode === "background" ? "Background" : "Sync");
-              stats.push(sa.agentType);
-              if (sa.model) stats.push(sa.model);
-              if (sa.totalToolCalls) stats.push(`${sa.totalToolCalls} tools`);
-              if (sa.totalTokens) stats.push(`${formatCompactNum(sa.totalTokens)} tokens`);
-              if (sa.durationMs) stats.push(`${Math.round(sa.durationMs / 1000)}s`);
-              return `
-                <details class="turn-card" style="padding: 10px 12px;">
+              </div>`);
+      } else {
+        const sa = item;
+        const badgeCls = sa.status === "running" ? "badge-busy" : sa.status === "failed" ? "badge-alert" : "badge-idle";
+        const stats = [sa.mode === "background" ? "Background task" : "Sync task", sa.agentType];
+        if (sa.model) stats.push(sa.model);
+        if (sa.totalToolCalls) stats.push(`${sa.totalToolCalls} tools`);
+        if (sa.totalTokens) stats.push(`${formatCompactNum(sa.totalTokens)} tokens`);
+        if (sa.durationMs) stats.push(`${Math.round(sa.durationMs / 1000)}s`);
+        blocks.push(`
+                <details class="turn-card" data-task-id="${escapeHtml(sa.toolCallId)}" style="padding: 10px 12px;">
                   <summary style="cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                     <div>
                       <div style="font-weight:600;font-size:13px;">[${escapeHtml(sa.name)}] ${escapeHtml(sa.description)}</div>
-                      <div style="font-size:11.5px;color:var(--text-secondary);">${escapeHtml(stats.join(" · "))}</div>
+                      <div style="font-size:11.5px;color:var(--text-secondary);">${escapeHtml(stats.join(" · "))}${updated}</div>
                     </div>
                     <div style="display:flex;gap:6px;align-items:center;">
                       <button class="btn btn-sm inspect-subagent-from-tab-btn" data-subagent-id="${escapeHtml(sa.toolCallId)}">Open Stream →</button>
@@ -3904,20 +6073,17 @@ function renderTodosAndMcps() {
                   ? `Sub-Agent Output:\n${escapeHtml(sa.resultPreview)}`
                   : "No output recorded yet."
               }</div>
-                </details>`;
-            })
-            .join("")
-      );
+                </details>`);
+      }
     }
 
+    const expanded = new Set([...subAgentsEl.querySelectorAll("details[open]")].map((el) => el.dataset.taskId));
     subAgentsEl.innerHTML = blocks.join("");
+    for (const el of subAgentsEl.querySelectorAll("details[data-task-id]")) el.open = expanded.has(el.dataset.taskId);
     subAgentsEl.querySelectorAll(".jump-session-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const targetId = btn.getAttribute("data-target-session");
-        if (targetId) {
-          selectSession(targetId);
-          document.querySelector('.view-tab[data-tab="stream"]')?.click();
-        }
+        if (targetId) openAgentTarget("session", targetId);
       });
     });
     subAgentsEl.querySelectorAll(".inspect-subagent-from-tab-btn").forEach((btn) => {
@@ -3925,13 +6091,7 @@ function renderTodosAndMcps() {
         e.preventDefault();
         e.stopPropagation();
         const targetId = btn.getAttribute("data-subagent-id");
-        if (targetId) {
-          state.activeSubAgentId = targetId;
-          state.activeDetachedShellId = null;
-          document.querySelector('.view-tab[data-tab="stream"]')?.click();
-          renderAgentHierarchyBar();
-          renderTurns(true);
-        }
+        if (targetId) openAgentTarget("task", targetId);
       });
     });
   }
@@ -4227,8 +6387,42 @@ async function openQrModal(isUnauthenticated = false) {
   }
 }
 
+function isComposerSendShortcut(e) {
+  return e.key === "Enter" && Boolean(e.ctrlKey || e.metaKey) && !e.isComposing && e.keyCode !== 229;
+}
+
+function resizeComposer(input = document.getElementById("promptInput")) {
+  if (!input?.style) return;
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 120)}px`;
+}
+
 // --- Event Listeners Setup ---
 function setupEventListeners() {
+  document.getElementById("newSessionBtn").addEventListener("click", openNewSession);
+  document.getElementById("closeNewSessionBtn").addEventListener("click", () => closeModalWithHistory("newSessionModal"));
+  document.getElementById("newSessionKind").addEventListener("change", renderCreationFields);
+  document.getElementById("newProjectSource").addEventListener("change", renderCreationFields);
+  document.getElementById("newSessionForm").addEventListener("submit", submitNewSession);
+  document.getElementById("newSessionPermissionMode").addEventListener("change", renderNewSessionPermissionHelp);
+  document.getElementById("closePermissionModeBtn").addEventListener("click", () => closeModalWithHistory("permissionModeModal"));
+  document.getElementById("permissionModeForm").addEventListener("submit", applyPermissionMode);
+  document.getElementById("repositoryTrustConsent").addEventListener("change", (event) => {
+    if (!permissionModeView || permissionModeView.busy || permissionModeView.trustLoading) return;
+    permissionModeView.trustConsent = event.target.checked;
+    renderPermissionModeModal();
+  });
+  document.getElementById("acceptRepositoryTrustBtn").addEventListener("click", acceptRepositoryTrust);
+  document.getElementById("refreshRepositoryTrustBtn").addEventListener("click", () => {
+    if (permissionModeView && !permissionModeView.busy) void refreshRepositoryTrustView(permissionModeView);
+  });
+  document.getElementById("permissionModeOptions").addEventListener("change", (event) => {
+    if (!permissionModeView || event.target?.name !== "permissionMode") return;
+    permissionModeView.selected = event.target.value;
+    permissionModeView.status = "";
+    permissionModeView.error = false;
+    renderPermissionModeModal();
+  });
   const toggleMobileDrawer = () => {
     const panel = document.getElementById("sessionsPanel");
     if (!panel) return;
@@ -4526,6 +6720,20 @@ function setupEventListeners() {
     scrollStreamToBottomIfSticky(true);
   });
 
+  document.getElementById("agentJumpSelect")?.addEventListener("change", (event) => {
+    const picker = event.currentTarget;
+    const option = picker.selectedOptions[0];
+    picker.selectedIndex = 0;
+    if (option?.dataset.kind) openAgentTarget(option.dataset.kind, option.value);
+  });
+  document.getElementById("agentHierarchyLinks")?.addEventListener("click", (event) => {
+    const data = event.target.closest("button")?.dataset;
+    if (data?.jumpSession) openAgentTarget("session", data.jumpSession);
+    else if (data?.selectSubagent) openAgentTarget("task", data.selectSubagent);
+    else if (data?.selectShell) openAgentTarget("shell", data.selectShell);
+    else if (data?.selectMain) openAgentTarget("main");
+  });
+
   // View Tabs switching
   document.querySelectorAll(".view-tab").forEach((tabBtn) => {
     tabBtn.addEventListener("click", () => {
@@ -4560,88 +6768,105 @@ function setupEventListeners() {
   const updateSessionConfig = async (patch) => {
     if (!state.activeSessionId) return;
     const sessionId = state.activeSessionId;
+    const peer = state.activePeerId;
     const requestKey = modelControlKey();
     const isCurrentSession = () => modelControlKey() === requestKey;
     const s = state.activeSession;
-    const before = s
-      ? { model: s.model, reasoningEffort: s.reasoningEffort, contextTier: s.contextTier, autoTier: s.autoTier, mode: s.mode, pendingModel: s.pendingModel }
-      : null;
-    const isModelChange = ["model", "reasoningEffort", "contextTier", "autoTier"].some((k) => patch[k] !== undefined);
-    if (isModelChange) {
-      if (modelConfigRequests.has(requestKey)) return;
-      rememberModelSelection(s);
-      rememberModelSelection(s?.pendingModel);
-      modelConfigRequests.add(requestKey);
-    }
-    if (s) {
-      Object.assign(s, patch);
-      if (isModelChange && s.pendingModel) s.pendingModel = { ...s.pendingModel, ...patch };
-      renderSessionHeader();
-    }
+    if (modelConfigRequests.has(requestKey) || s?.pendingModel?.switching) return;
+    rememberModelSelection(s);
+    rememberModelSelection(s?.pendingModel);
+    // Keep the requested choice separate from the confirmed session, even if a refresh replaces it.
+    const previous = s?.pendingModel || s;
+    modelConfigRequests.set(requestKey, {
+      model: previous?.model, reasoningEffort: previous?.reasoningEffort, contextTier: previous?.contextTier,
+      autoTier: previous?.autoTier, ...patch, switching: true,
+    });
+    renderModelControls();
     try {
-      // The desktop app validates and applies the switch; wait for its answer. Loading an idle session to
-      // confirm its Auto levels can take a while, and the server gives up well before this.
+      // A slow switch returns a pending selection; Desktop's final answer arrives over the live connection.
       const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/config`, {
         method: "POST",
         body: patch,
         timeoutMs: 90_000,
       });
-      if (isModelChange && state.activeSession && isCurrentSession()) {
+      if (state.activePeerId === peer) {
         const selection = {
-          model: result.model || patch.model || state.activeSession.model,
+          model: result.model || patch.model || previous?.model,
           reasoningEffort: result.reasoningEffort,
           contextTier: result.contextTier || "default",
           autoTier: result.autoTier,
         };
         const adjustments = Array.isArray(result.adjustments) ? result.adjustments : [];
+        const pending = result.queued ? { ...selection } : undefined;
+        if (pending && result.switching) pending.switching = true;
+        if (pending && result.compacting) pending.compacting = true;
+        if (pending && result.compactsConversation) pending.compactsConversation = true;
+        const sessions = [
+          isCurrentSession() ? state.activeSession : null,
+          state.sessions.find((session) => session.id === sessionId),
+          state.sessionCache.get(sessionId)?.session,
+        ];
+        for (const session of sessions) {
+          if (!session) continue;
+          if (!pending) Object.assign(session, selection);
+          session.pendingModel = pending;
+        }
+        if (!isCurrentSession()) return;
         rememberModelSelection(selection);
-        if (result.queued) {
+        if (pending?.switching) {
+          showToast(`Waiting for Desktop to confirm ${describeModelSelection(selection)}.`, "info", 8000);
+        } else if (pending?.compacting) {
+          // The app is already compacting the conversation for this model; it takes over once that's done.
+          showToast(
+            `Desktop is still compacting the conversation for ${describeModelSelection(selection)}. It takes over once that's done.`,
+            "info",
+            8000
+          );
+        } else if (pending?.compactsConversation) {
+          // As in the desktop app: the conversation is too large for the model, so the next message
+          // compacts it first and the model changes after that.
+          showToast(
+            adjustments.length ? adjustments.join(" ")
+              : `Send /compact (or your next message compacts it first), then ${describeModelSelection(selection)} takes over.`,
+            "warn",
+            10000
+          );
+        } else if (pending) {
           // The app applies it when the current turn ends; until then the session keeps its model.
-          Object.assign(state.activeSession, before ? { ...before, mode: state.activeSession.mode } : {});
-          state.activeSession.pendingModel = selection;
-          renderSessionHeader();
           showToast(
             [`${describeModelSelection(selection)} takes over when the current turn ends.`, ...adjustments].join(" "),
             "ok",
             6000
           );
         } else {
-          Object.assign(state.activeSession, selection, { pendingModel: undefined });
-          renderSessionHeader();
           showToast(
-            adjustments.length ? adjustments.join(" ") : `Model: ${describeModelSelection(state.activeSession)}`,
+            adjustments.length ? adjustments.join(" ") : `Model: ${describeModelSelection(selection)}`,
             adjustments.length ? "warn" : "ok"
           );
         }
       }
     } catch (err) {
-      if (state.activeSession && before && isCurrentSession()) {
-        Object.assign(state.activeSession, before);
-        renderSessionHeader();
-      }
-      const what = isModelChange ? "change the model" : "update the session";
-      if (isCurrentSession()) showToast(`Couldn't ${what}: ${err.message}`, "error", 7000);
+      if (state.activePeerId === peer && err.status) clearFailedModelSwitch(sessionId);
+      if (isCurrentSession()) showToast(`Couldn't change the model: ${err.message}`, "error", 7000);
     } finally {
-      if (isModelChange) {
-        modelConfigRequests.delete(requestKey);
-        if (isCurrentSession()) {
-          renderModelControls();
-          // The server now knows (and caches) whether this session really offers Fusion levels.
-          sessionModelCatalog = null;
-          void loadSessionModelCatalog(sessionId);
-        }
+      modelConfigRequests.delete(requestKey);
+      if (state.activePeerId === peer) sessionConfigRevision++;
+      if (isCurrentSession()) {
+        renderSessionHeader();
+        scheduleActiveSessionRefresh(300);
+        // The server now knows (and caches) whether this session really offers Fusion levels.
+        sessionModelCatalog = null;
+        void loadSessionModelCatalog(sessionId);
       }
     }
   };
 
-  document.getElementById("sessionModeSelect")?.addEventListener("change", (e) => {
-    updateSessionConfig({ mode: e.target.value });
-  });
+  document.getElementById("sessionModeSelect")?.addEventListener("change", (e) => updateSessionMode(e.target.value));
 
-  for (const id of ["sessionModelSelect", "sessionFusionToggle", "sessionAutoTierSelect"]) {
+  for (const id of ["sessionModelSelect", "sessionFusionToggle", "sessionAutoTierSelect", "sessionEffortSelect", "sessionContextTierSelect"]) {
     document.getElementById(id)?.addEventListener("focus", () => {
-      void loadModelCatalog();
-      void loadSessionModelCatalog(state.activeSessionId);
+      void loadModelCatalog(true);
+      void loadSessionModelCatalog(state.activeSessionId, true);
     });
   }
 
@@ -4672,12 +6897,32 @@ function setupEventListeners() {
     updateSessionConfig({ contextTier: e.target.value });
   });
 
+  document.getElementById("sessionModelRatesBtn")?.addEventListener("click", openModelRates);
+  document.getElementById("closeModelRatesBtn")?.addEventListener("click", () => closeModalWithHistory("modelRatesModal"));
+  document.getElementById("modelRatesUnitCredits")?.addEventListener("click", () => setModelRatesUnit("credits"));
+  document.getElementById("modelRatesUnitUsd")?.addEventListener("click", () => setModelRatesUnit("usd"));
+
   document.getElementById("abortSessionBtn")?.addEventListener("click", async () => {
-    if (!state.activeSessionId) return;
-    await apiFetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/abort`, {
-      method: "POST",
-    });
-    scheduleActiveSessionRefresh(300);
+    const sessionId = state.activeSessionId;
+    const key = modelControlKey();
+    if (!sessionId || !state.activeSession?.isRunning || stoppingSessions.has(key)) return;
+    stoppingSessions.add(key);
+    renderStopControl();
+    try {
+      const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/abort`, {
+        method: "POST", timeoutMs: 25_000,
+      });
+      if (!result.ok) throw new Error("Desktop didn't accept the stop request.");
+      if (key === modelControlKey()) showToast("Current turn stopped.", "ok");
+    } catch (err) {
+      if (key === modelControlKey()) showToast(`Couldn't confirm Stop: ${err.message}`, "error", 8000);
+    } finally {
+      stoppingSessions.delete(key);
+      if (key === modelControlKey()) {
+        renderStopControl();
+        scheduleActiveSessionRefresh(100);
+      }
+    }
   });
 
   // File / Camera attachment input
@@ -4699,13 +6944,53 @@ function setupEventListeners() {
     const input = document.getElementById("promptInput");
     const rawPrompt = (input?.value || "").trim();
     if ((!rawPrompt && state.stagedAttachments.length === 0) || !state.activeSessionId) return;
+    if (sessionModeRequests.has(modelControlKey())) {
+      showToast("Wait for the desktop to confirm the mode before sending.", "warn");
+      return;
+    }
+    if (modelConfigRequests.has(modelControlKey()) || state.activeSession?.pendingModel?.switching) {
+      showToast("Wait for Desktop to confirm the model change before sending.", "warn");
+      return;
+    }
+    document.getElementById("slashCommandMenu")?.setAttribute("hidden", "");
+
+    // "/name args" runs the session's command of that name, as in the desktop composer. Anything else
+    // starting with "/" (a path, or a command this session doesn't offer) is sent as a message.
+    const slash = state.stagedAttachments.length === 0 ? parseSlashCommand(rawPrompt) : null;
+    if (slash) {
+      const sessionId = state.activeSessionId;
+      const key = modelControlKey();
+      const list = await loadSessionCommands(sessionId);
+      if (modelControlKey() !== key || input.value.trim() !== rawPrompt || state.stagedAttachments.length) return;
+      if (list.error) {
+        renderSlashMenu();
+        showToast(`/${slash.name} didn't run: ${list.error}`, "error", 8000);
+        return;
+      }
+      if (list.commands.some((c) => c.name === slash.name)) {
+        input.value = "";
+        resizeComposer(input);
+        try {
+          await runSessionCommand(sessionId, slash.name, slash.args);
+        } catch (err) {
+          if (modelControlKey() === key && !input.value.trim()) {
+            input.value = rawPrompt;
+            resizeComposer(input);
+          }
+          showToast(`/${slash.name} didn't run: ${err.message}`, "error", 8000);
+        }
+        return;
+      }
+    }
+
     const prompt = rawPrompt || "Attached file";
 
     const deliveryMode = document.getElementById("deliveryModeSelect")?.value || "immediate";
-    const mode = document.getElementById("sessionModeSelect")?.value || undefined;
     const attachments = [...state.stagedAttachments];
+    const sessionId = state.activeSessionId;
 
     input.value = "";
+    resizeComposer(input);
     state.stagedAttachments = [];
     renderStagedAttachments();
 
@@ -4721,24 +7006,107 @@ function setupEventListeners() {
     renderTurns(true);
 
     try {
-      await apiFetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/message`, {
+      const result = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/message`, {
         method: "POST",
-        body: { prompt, deliveryMode, mode, attachments },
-        timeoutMs: attachments.length > 0 ? 180_000 : 30_000,
+        body: { prompt, deliveryMode, attachments },
+        timeoutMs: attachments.length > 0 ? 180_000 : 45_000,
       });
+      if (result && result.compacting) {
+        const item = state.pendingSteering.find((x) => x.id === optimisticItem.id);
+        if (item) item.waitsForCompaction = true;
+        compactingSessions.add(JSON.stringify([state.activePeerId || "", sessionId]));
+        renderModelCatalogStatus();
+        renderTurns(false);
+        showToast("Compacting the conversation for the new model first. This can take several minutes; your message runs once it's done.", "info", 10000);
+      } else if (result && result.confirmed === false) {
+        const item = state.pendingSteering.find((x) => x.id === optimisticItem.id);
+        if (item) {
+          item.unconfirmed = true;
+          renderTurns(false);
+        }
+      }
       scheduleActiveSessionRefresh(300);
     } catch (err) {
       state.pendingSteering = state.pendingSteering.filter((x) => x.id !== optimisticItem.id);
+      // Put the message back so it can be resent instead of retyped.
+      if (state.activeSessionId === sessionId) {
+        if (input && !input.value.trim()) {
+          input.value = rawPrompt;
+          resizeComposer(input);
+        }
+        if (state.stagedAttachments.length === 0) {
+          state.stagedAttachments = attachments;
+          renderStagedAttachments();
+        }
+      }
       renderTurns(false);
-      alert(`Failed to send prompt: ${err.message}`);
+      alert(`Message not sent: ${err.message}`);
     }
   };
 
   document.getElementById("sendPromptBtn")?.addEventListener("click", sendPrompt);
-  document.getElementById("promptInput")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+  const promptInput = document.getElementById("promptInput");
+  promptInput?.addEventListener("keydown", (e) => {
+    const menu = document.getElementById("slashCommandMenu");
+    const items = menu && !menu.hidden ? [...menu.querySelectorAll(".slash-item")] : [];
+    if (items.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      slashMenuIndex = (slashMenuIndex + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length;
+      renderSlashMenu();
+      return;
+    }
+    if (items.length && e.key === "Tab") {
+      e.preventDefault();
+      chooseSlashCommand(items[slashMenuIndex]?.getAttribute("data-command") || "");
+      return;
+    }
+    if (menu && !menu.hidden && e.key === "Escape") {
+      e.preventDefault();
+      menu.hidden = true;
+      return;
+    }
+    if (isComposerSendShortcut(e)) {
       e.preventDefault();
       sendPrompt();
+    }
+  });
+  promptInput?.addEventListener("input", () => {
+    resizeComposer(promptInput);
+    slashMenuIndex = 0;
+    renderSlashMenu();
+  });
+  promptInput?.addEventListener("focus", () => renderSlashMenu());
+  promptInput?.addEventListener("blur", () => {
+    // Let a tap on the menu land first.
+    setTimeout(() => renderSlashMenu(), 150);
+  });
+  const slashMenu = document.getElementById("slashCommandMenu");
+  // pointerdown keeps the keyboard up: the composer doesn't lose focus when a command is tapped.
+  slashMenu?.addEventListener("pointerdown", (e) => {
+    if (e.target.closest("button")) e.preventDefault();
+  });
+  slashMenu?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-retry-commands]")) {
+      void loadSessionCommands(state.activeSessionId, true);
+      renderSlashMenu();
+      return;
+    }
+    const item = e.target.closest(".slash-item");
+    if (item) chooseSlashCommand(item.getAttribute("data-command") || "");
+  });
+  document.getElementById("closeCommandOutputBtn")?.addEventListener("click", () => closeModalWithHistory("commandOutputModal"));
+  const compactNowBtn = document.getElementById("compactNowBtn");
+  compactNowBtn?.addEventListener("click", async () => {
+    const sessionId = state.activeSessionId;
+    if (!sessionId || compactNowBtn.disabled) return;
+    compactNowBtn.disabled = true;
+    try {
+      await runSessionCommand(sessionId, "compact");
+    } catch (err) {
+      showToast(`Couldn't compact the conversation: ${err.message}`, "error", 8000);
+    } finally {
+      compactNowBtn.disabled = false;
+      renderModelCatalogStatus();
     }
   });
 
@@ -4852,13 +7220,16 @@ function setupEventListeners() {
   });
   document.getElementById("stlSnapshotAnnotateBtn")?.addEventListener("click", () => {
     const stlCanvas = document.getElementById("stlCanvas");
-    if (!stlCanvas || !state.currentStlArtifact) return;
+    const art = state.currentStlArtifact;
+    if (!stlCanvas || !art || !state.stlMesh) return;
+    renderStlCanvas();
     const snapUrl = stlCanvas.toDataURL("image/png");
     document.getElementById("stlModal")?.classList.remove("open");
+    releaseViewer("stlModal");
     openImageAnnotationModal(
       {
-        ...state.currentStlArtifact,
-        name: `${state.currentStlArtifact.name}-3d-view.png`,
+        ...art,
+        name: `${art.name}-3d-view.png`,
       },
       snapUrl
     );
@@ -4868,6 +7239,7 @@ function setupEventListeners() {
   document.getElementById("closeDocModalBtn")?.addEventListener("click", () => {
     closeModalWithHistory("docModal");
   });
+  document.getElementById("closeMediaModalBtn")?.addEventListener("click", () => closeModalWithHistory("mediaModal"));
   document.getElementById("commentOnDocBtn")?.addEventListener("click", async () => {
     if (!state.activeSessionId || !state.currentDocArtifact) return;
     const note = window.prompt(`Add review comment on ${state.currentDocArtifact.name}:`);
@@ -4904,6 +7276,7 @@ function setupEventListeners() {
         {
           method: "POST",
           body: { deliveryMode: "immediate" },
+          timeoutMs: 45_000,
         }
       );
       await loadSessionDetail(state.activeSessionId, false);
@@ -5007,6 +7380,7 @@ async function init() {
   setupEventListeners();
   syncArrangeSelects();
   setupAnnotationCanvasEvents();
+  setupImageLongPress();
   setupStlCanvasEvents();
 
   // Frame-1 0ms Hydration from localStorage cache before network completes!

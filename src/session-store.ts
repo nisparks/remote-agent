@@ -6,10 +6,15 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { DETAIL_EVENT_TYPES, EventLogIndexer, JsonlLineScanner, fileIdentity } from "./event-log.js";
+import { applyPermissionEvent } from "./permissions.js";
+import { canvasContent, chatUpdate, pathInside, sharedContent } from "./desktop-content.js";
+import { type CachedImageFile, indexImageFiles, transcriptImageName } from "./transcript-images.js";
 import { modelsFromAppState, type CatalogModel, type DesktopModelPreferences } from "./model-catalog.js";
 import type {
   ArtifactCategory,
   ArtifactItem,
+  CanvasItem,
+  DesktopWidget,
   ConversationTurn,
   CopilotQuotaStatus,
   DetachedShellItem,
@@ -39,6 +44,15 @@ const MCP_CONFIG_PATH = path.join(COPILOT_HOME, "mcp-config.json");
 const REVIEWS_FILE_PATH = path.join(COPILOT_HOME, "remote-agent-reviews.json");
 const PEERS_FILE_PATH = path.join(COPILOT_HOME, "remote-agent-peers.json");
 const UI_PREFS_FILE_PATH = path.join(COPILOT_HOME, "remote-agent-ui-prefs.json");
+// Tests point this elsewhere so they never overwrite the phone's real pins and collapsed groups.
+const uiPrefsFilePath = () => process.env.REMOTE_AGENT_UI_PREFS_FILE || UI_PREFS_FILE_PATH;
+const MAX_COLLAPSED_PARENT_IDS = 500;
+
+// Newest collapses are kept first, so the cap only forgets the oldest choices.
+function collapsedParentIdList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return [...new Set(value.map(String))].slice(0, MAX_COLLAPSED_PARENT_IDS);
+}
 
 // Bounded event-log windows keep request latency predictable even when a session log grows to many GB.
 const DETAIL_REGION_BYTES = 32 * 1024 * 1024;
@@ -49,6 +63,30 @@ const DETAIL_READ_CHUNK_BYTES = 8 * 1024 * 1024;
 const DETAIL_MAX_WINDOWS = 4;
 const DETAIL_MAX_PARSED_SESSIONS = 6;
 const DETAIL_REPARSE_MIN_INTERVAL_MS = 1500;
+const DETAIL_REPARSE_MAX_INTERVAL_MS = 15_000;
+const ARTIFACT_WALK_MAX_AGE_MS = 30_000;
+const LIST_REBUILD_MIN_INTERVAL_MS = 1000;
+const LIST_REBUILD_MAX_INTERVAL_MS = 10_000;
+const QUICK_COUNTS_MIN_INTERVAL_MS = 5000;
+// File watcher events mark counts and logs as changed; these timed rechecks are a safety net only.
+const QUICK_COUNTS_MAX_AGE_MS = 5 * 60_000;
+const LOG_RECHECK_INTERVAL_MS = 15_000;
+const TRANSCRIPT_IMAGE_PASS_INTERVAL_MS = 10_000;
+
+// Requests and file events share one event loop. Changes from a busy session must not trigger
+// back-to-back synchronous rebuilds: space each rebuild by a multiple of what the last one cost.
+function rebuildInterval(costMs: number, minMs: number, maxMs: number): number {
+  return Math.min(maxMs, Math.max(minMs, costMs * 5));
+}
+
+interface QuickFileCounts {
+  artifacts: number;
+  images: number;
+  models3d: number;
+  todos: number;
+  todosDone: number;
+  shellLeases: number;
+}
 
 interface DetailEventWindow {
   fileId: string;
@@ -67,6 +105,17 @@ const EXTENSION_MIME_MAP: Record<string, { category: ArtifactCategory; mime: str
   ".gif": { category: "image", mime: "image/gif" },
   ".svg": { category: "image", mime: "image/svg+xml" },
   ".bmp": { category: "image", mime: "image/bmp" },
+  ".mp4": { category: "video", mime: "video/mp4" },
+  ".m4v": { category: "video", mime: "video/mp4" },
+  ".webm": { category: "video", mime: "video/webm" },
+  ".mov": { category: "video", mime: "video/quicktime" },
+  ".ogv": { category: "video", mime: "video/ogg" },
+  ".mp3": { category: "audio", mime: "audio/mpeg" },
+  ".wav": { category: "audio", mime: "audio/wav" },
+  ".m4a": { category: "audio", mime: "audio/mp4" },
+  ".aac": { category: "audio", mime: "audio/aac" },
+  ".ogg": { category: "audio", mime: "audio/ogg" },
+  ".flac": { category: "audio", mime: "audio/flac" },
   ".stl": { category: "3d", mime: "model/stl" },
   ".obj": { category: "3d", mime: "model/obj" },
   ".step": { category: "3d", mime: "application/step" },
@@ -242,7 +291,7 @@ export function readRecordedModelState(eventsPath: string): RecordedModelState {
           else found.reasoningEffort = true;
         }
         if (!found.contextTier && "contextTier" in data) {
-          state.contextTier = data.contextTier === "long_context" ? "long_context" : "default";
+          state.contextTier = typeof data.contextTier === "string" && data.contextTier ? data.contextTier : "default";
           found.contextTier = true;
         }
         if (!found.reasoningEffort && "reasoningEffort" in data) {
@@ -281,14 +330,27 @@ export class SessionStateStore {
   >();
   private allowedRootsLastUpdated = 0;
   private quotaCache: { data: CopilotQuotaStatus | null; cachedAt: number } | null = null;
-  private sessionsListCache: { list: RemoteSessionSummary[]; cachedAt: number } | null = null;
+  private sessionsListCache: {
+    list: RemoteSessionSummary[]; cachedAt: number; stale: boolean; buildMs: number;
+  } | null = null;
   private recordedModelStates = new Map<string, { key: string; state: RecordedModelState; at: number }>();
   private modelPreferences: { at: number; prefs: DesktopModelPreferences } | null = null;
   private quickCountsCache = new Map<
     string,
-    { counts: RemoteSessionSummary["counts"]; cachedAt: number }
+    { counts: QuickFileCounts; cachedAt: number; maxAge: number; stale: boolean }
   >();
+  private logChecks = new Map<string, number>();
+  // Earliest time a count served stale during the current list build may be rescanned.
+  private staleCountsRetryAt = Infinity;
+  private indexSignatures = new Map<string, string>();
+  private artifactWalks = new Map<string, {
+    items: Array<[string, ArtifactItem]>; cwd?: string; walkedAt: number; walkMs: number; stale: boolean;
+  }>();
   private readonly indexer: EventLogIndexer;
+  private readonly imageDirectories = new Map<string, {
+    stamp: number; pending: boolean; abort: AbortController; files: Map<string, CachedImageFile>;
+    nextPassAt: number; timer: NodeJS.Timeout | null;
+  }>();
   private detailWindows = new Map<string, DetailEventWindow>();
   private sessionDetailCache = new Map<
     string,
@@ -297,9 +359,12 @@ export class SessionStateStore {
       eventsMtimeMs: number;
       indexStamp: string;
       cachedAt: number;
+      buildMs: number;
+      stale: boolean;
       data: {
         turns: ConversationTurn[];
         artifacts: ArtifactItem[];
+        canvases: CanvasItem[];
         subAgents: SubAgentItem[];
         detachedShells: DetachedShellItem[];
         awaitingUserInput: PendingUserInput | null;
@@ -315,25 +380,181 @@ export class SessionStateStore {
   constructor(options: { persistEventIndex?: boolean } = {}) {
     this.indexer = new EventLogIndexer(options.persistEventIndex !== false);
     this.indexer.onIndexed((sessionId) => {
-      this.quickCountsCache.delete(sessionId);
+      // Busy logs are indexed continuously; only announce changes clients actually display.
+      const index = this.indexer.get(sessionId);
+      const signature = index
+        ? `${index.subAgentsStarted}:${index.subAgentsCompleted}:${index.pendingPermissions.map((p) => p.requestId).join(",")}`
+        : "";
+      if (this.indexSignatures.get(sessionId) === signature) return;
+      this.indexSignatures.set(sessionId, signature);
+      if (this.sessionsListCache) this.sessionsListCache.stale = true;
+      this.onPermissionsIndexed?.(sessionId);
     });
   }
 
   /** Called when coalescing served detail data older than the latest event log; retry after retryInMs. */
   onStaleDetailServed: ((sessionId: string, retryInMs: number) => void) | null = null;
+  /** Called when coalescing served a session list older than the latest file events; retry after retryInMs. */
+  onStaleListServed: ((retryInMs: number) => void) | null = null;
+  onPermissionsIndexed: ((sessionId: string) => void) | null = null;
+
+  getSessionPermissions(sessionId: string, indexedOnly = false): PendingPermissionRequest[] {
+    const eventsPath = path.join(SESSION_STATE_DIR, sessionId, "events.jsonl");
+    // The session list asks for every session on each refresh. Only logs reported as changed (or not
+    // checked recently) need the stat that decides whether to index them.
+    const now = Date.now();
+    if (!indexedOnly || !(now - (this.logChecks.get(sessionId) ?? -Infinity) < LOG_RECHECK_INTERVAL_MS)) {
+      this.logChecks.set(sessionId, now);
+      this.indexer.requestScan(sessionId, eventsPath, !indexedOnly);
+    }
+    const index = this.indexer.get(sessionId);
+    if (indexedOnly) return index?.pendingPermissions || [];
+    const window = this.loadDetailWindow(sessionId, eventsPath);
+    if (!window) return [];
+    const validIndex = index?.fileId === window.fileId && index.scannedOffset <= window.endOffset ? index : undefined;
+    const pending = new Map((validIndex?.pendingPermissions || []).map((request) => [request.requestId, request]));
+    for (let i = 0; i < window.lines.length; i++) {
+      if (window.offsets[i] < (validIndex?.scannedOffset || 0)) continue;
+      const line = window.lines[i];
+      if (!/^\s*\{"type":"(?:permission\.(?:requested|completed)|session\.(?:start|shutdown))"/.test(line)) continue;
+      let event: Record<string, unknown>;
+      try { event = JSON.parse(line); } catch { continue; }
+      applyPermissionEvent(pending, event);
+    }
+    return [...pending.values()];
+  }
+
+  async getFreshSessionPermissions(sessionId: string): Promise<PendingPermissionRequest[]> {
+    const index = await this.indexer.refresh(sessionId, path.join(SESSION_STATE_DIR, sessionId, "events.jsonl"));
+    return index.pendingPermissions;
+  }
 
   stopBackgroundWork(): void {
     this.indexer.stop();
+    for (const dir of this.imageDirectories.values()) {
+      dir.abort.abort();
+      if (dir.timer) clearTimeout(dir.timer);
+    }
+    this.imageDirectories.clear();
   }
 
   invalidateSessionCache(sessionId?: string): void {
-    this.sessionsListCache = null;
     if (sessionId) {
-      // Detail data is validated by log size/mtime, so frequent file events do not force full reparses.
-      this.quickCountsCache.delete(sessionId);
+      // File events arrive continuously from busy sessions; mark caches stale so rebuilds are spaced out.
+      if (this.sessionsListCache) this.sessionsListCache.stale = true;
+      const counts = this.quickCountsCache.get(sessionId);
+      if (counts) counts.stale = true;
+      this.logChecks.delete(sessionId);
     } else {
+      this.sessionsListCache = null;
       this.quickCountsCache.clear();
       this.sessionDetailCache.clear();
+      this.artifactWalks.clear();
+      this.logChecks.clear();
+    }
+  }
+
+  /** Records a write under a session's files/ folder; changedPath is the file or folder that changed. */
+  invalidateArtifactCache(sessionId: string, transcriptImagesChanged = true, changedPath?: string): void {
+    const detail = this.sessionDetailCache.get(sessionId);
+    if (detail) detail.stale = true;
+    const walk = this.artifactWalks.get(sessionId);
+    if (walk) walk.stale = true;
+    // Walked files are revalidated by their own stat; this keeps directly referenced files current.
+    if (changedPath) this.artifactPathCache.delete(path.resolve(changedPath).toLowerCase());
+    else this.artifactPathCache.clear();
+    const dir = this.imageDirectories.get(sessionId);
+    if (dir && transcriptImagesChanged) dir.stamp = NaN;
+  }
+
+  private getTranscriptImages(sessionId: string, dir: string) {
+    let stat: fs.Stats | undefined;
+    try { stat = fs.lstatSync(dir, { throwIfNoEntry: false }); }
+    catch (error) {
+      console.warn("Could not check the transcript image directory:", error);
+      return;
+    }
+    if (!stat?.isDirectory()) return;
+    let cached = this.imageDirectories.get(sessionId);
+    if (!cached) {
+      cached = { stamp: NaN, pending: false, abort: new AbortController(), files: new Map(), nextPassAt: 0, timer: null };
+      this.imageDirectories.set(sessionId, cached);
+      if (this.imageDirectories.size > DETAIL_MAX_PARSED_SESSIONS) {
+        const oldest = this.imageDirectories.keys().next().value!;
+        const evicted = this.imageDirectories.get(oldest)!;
+        evicted.abort.abort();
+        if (evicted.timer) clearTimeout(evicted.timer);
+        this.imageDirectories.delete(oldest);
+      }
+    } else {
+      this.imageDirectories.delete(sessionId);
+      this.imageDirectories.set(sessionId, cached);
+    }
+    if (!cached.pending && !cached.timer && cached.stamp !== stat.mtimeMs) {
+      const current = cached;
+      // A session adding images continuously changes this folder every few seconds. Each pass revisits
+      // every image, so later changes wait for the next pass slot.
+      const wait = current.nextPassAt - Date.now();
+      if (wait > 0) {
+        current.timer = setTimeout(() => {
+          current.timer = null;
+          if (!current.abort.signal.aborted) this.getTranscriptImages(sessionId, dir);
+        }, wait);
+        current.timer.unref();
+        return cached.files;
+      }
+      current.stamp = stat.mtimeMs;
+      current.pending = true;
+      void indexImageFiles(dir, current.files, current.abort.signal).then((files) => {
+        if (current.abort.signal.aborted) return;
+        current.files = files;
+        const detail = this.sessionDetailCache.get(sessionId);
+        if (detail) detail.stale = true;
+        this.onStaleDetailServed?.(sessionId, 50);
+      }).catch((error) => {
+        if (!current.abort.signal.aborted) {
+          current.stamp = NaN;
+          console.warn("Could not index transcript image files:", error);
+        }
+      }).finally(() => {
+        current.pending = false;
+        current.nextPassAt = Date.now() + TRANSCRIPT_IMAGE_PASS_INTERVAL_MS;
+      });
+    }
+    return cached.files;
+  }
+
+  getSessionPanels(sessionId: string, cwd: string | undefined, recorded: CanvasItem[] = []): {
+    canvases: CanvasItem[]; widgets: DesktopWidget[]; panelsError?: string;
+  } {
+    if (!fs.existsSync(DATA_DB_PATH)) return { canvases: recorded, widgets: [] };
+    try {
+      const db = new DatabaseSync(DATA_DB_PATH, { readOnly: true });
+      try {
+        const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => row.name));
+        const filesDir = path.join(SESSION_STATE_DIR, sessionId, "files");
+        const context = {
+          sessionId, cwd, filesDir,
+          addFile: (filePath: string): ArtifactItem | null => {
+            const allowed = this.resolveAllowedArtifactFile(sessionId, filePath);
+            if (!allowed || !(pathInside(filesDir, allowed.resolved) || (cwd && pathInside(cwd, allowed.resolved)))) return null;
+            return this.sessionDetailCache.get(sessionId)?.data.artifacts.find((f) => f.fullPath === allowed.resolved)
+              ?? this.buildArtifactItem(sessionId, allowed.resolved, "referenced", filesDir, allowed);
+          },
+        };
+        const canvases = tables.has("session_open_canvases")
+          ? db.prepare("SELECT payload FROM session_open_canvases WHERE session_id=? ORDER BY sort_order LIMIT 100").all(sessionId)
+            .map((row) => canvasContent(JSON.parse(String(row.payload)), context)).filter((item): item is CanvasItem => item !== null)
+          : recorded;
+        const widgets: DesktopWidget[] = tables.has("widget_states")
+          ? db.prepare("SELECT widget_type, loading, data_json FROM widget_states WHERE session_id=? AND active=1 LIMIT 20").all(sessionId)
+            .map((row) => ({ type: String(row.widget_type), loading: Boolean(row.loading), data: JSON.parse(String(row.data_json || "null")) }))
+          : [];
+        return { canvases, widgets };
+      } finally { db.close(); }
+    } catch (error) {
+      console.error("Desktop panels could not be read:", error instanceof Error ? error.message : error);
+      return { canvases: recorded, widgets: [], panelsError: "Desktop panels could not be refreshed. Showing recorded canvases." };
     }
   }
 
@@ -497,9 +718,9 @@ export class SessionStateStore {
     return found;
   }
 
-  private getDetailEventLines(sessionId: string, eventsPath: string): string[] {
+  private getDetailEventLines(sessionId: string, eventsPath: string, backfillImages: boolean): string[] {
     const win = this.loadDetailWindow(sessionId, eventsPath);
-    this.indexer.requestScan(sessionId, eventsPath, true);
+    this.indexer.requestScan(sessionId, eventsPath, true, backfillImages);
     if (!win) return [];
     if (win.startOffset === 0) return win.lines;
 
@@ -519,7 +740,7 @@ export class SessionStateStore {
 
   private getIndexStamp(sessionId: string): string {
     const idx = this.indexer.get(sessionId);
-    return idx ? `${idx.fileId}:${idx.metaLines.length}` : "";
+    return idx ? `${idx.fileId}:${idx.scannedOffset}:${!!idx.imageTimes}` : "";
   }
 
   getGitHubAccounts(): GitHubAccountInfo[] {
@@ -616,19 +837,19 @@ export class SessionStateStore {
   }
 
   /** A session's persisted model selection in data.db, however old the session. Null when it isn't there. */
-  getSessionModelConfig(sessionId: string): { model?: string; reasoningEffort?: string; contextTier?: string } | null {
+  getSessionModelConfig(sessionId: string): { model?: string; reasoningEffort?: string; contextTier?: string; currentTokens?: number } | null {
     try {
       if (!fs.existsSync(DATA_DB_PATH)) return null;
       const db = new DatabaseSync(DATA_DB_PATH, { open: true, readOnly: true });
       try {
-        const row = db
-          .prepare("SELECT model, reasoning_effort, context_tier FROM sessions WHERE id = ?")
-          .get(sessionId) as { model?: string | null; reasoning_effort?: string | null; context_tier?: string | null } | undefined;
+        // Older Desktop schemas don't have context_current_tokens. The model is still usable.
+        const row = db.prepare("SELECT * FROM sessions WHERE id = ?").get(sessionId);
         if (!row) return null;
         return {
-          model: row.model || undefined,
-          reasoningEffort: row.reasoning_effort || undefined,
-          contextTier: row.context_tier || undefined,
+          model: typeof row.model === "string" && row.model || undefined,
+          reasoningEffort: typeof row.reasoning_effort === "string" && row.reasoning_effort || undefined,
+          contextTier: typeof row.context_tier === "string" && row.context_tier || undefined,
+          currentTokens: typeof row.context_current_tokens === "number" ? row.context_current_tokens : undefined,
         };
       } finally {
         db.close();
@@ -687,47 +908,6 @@ export class SessionStateStore {
       // The desktop app's state is optional.
     }
     return values;
-  }
-
-  updateSessionConfigInDb(
-    sessionId: string,
-    cfg: {
-      model?: string;
-      reasoningEffort?: string;
-      contextTier?: string;
-      mode?: SessionMode;
-    }
-  ): boolean {
-    try {
-      if (!fs.existsSync(DATA_DB_PATH)) return false;
-      const db = new DatabaseSync(DATA_DB_PATH, { open: true });
-      try {
-        if (cfg.model) {
-          db.prepare("UPDATE sessions SET model = ? WHERE id = ?").run(cfg.model, sessionId);
-        }
-        if (cfg.reasoningEffort) {
-          db.prepare("UPDATE sessions SET reasoning_effort = ? WHERE id = ?").run(
-            cfg.reasoningEffort,
-            sessionId
-          );
-        }
-        if (cfg.contextTier) {
-          db.prepare("UPDATE sessions SET context_tier = ? WHERE id = ?").run(
-            cfg.contextTier,
-            sessionId
-          );
-        }
-        if (cfg.mode) {
-          db.prepare("UPDATE sessions SET mode = ? WHERE id = ?").run(cfg.mode, sessionId);
-        }
-      } finally {
-        db.close();
-      }
-      this.invalidateSessionCache(sessionId);
-      return true;
-    } catch {
-      return false;
-    }
   }
 
   async getCopilotQuota(forceRefresh = false): Promise<CopilotQuotaStatus | null> {
@@ -841,15 +1021,17 @@ export class SessionStateStore {
     const defaults: UiPreferences = {
       pinnedSessionIds: [],
       sessionOrderIds: [],
+      collapsedParentIds: [],
       groupBy: "project",
       sortBy: "custom",
     };
     try {
-      if (fs.existsSync(UI_PREFS_FILE_PATH)) {
-        const raw = JSON.parse(fs.readFileSync(UI_PREFS_FILE_PATH, "utf8")) as Partial<UiPreferences>;
+      if (fs.existsSync(uiPrefsFilePath())) {
+        const raw = JSON.parse(fs.readFileSync(uiPrefsFilePath(), "utf8")) as Partial<UiPreferences>;
         return {
           pinnedSessionIds: Array.isArray(raw.pinnedSessionIds) ? raw.pinnedSessionIds.map(String) : [],
           sessionOrderIds: Array.isArray(raw.sessionOrderIds) ? raw.sessionOrderIds.map(String) : [],
+          collapsedParentIds: collapsedParentIdList(raw.collapsedParentIds) ?? [],
           groupBy: raw.groupBy === "flat" || raw.groupBy === "status" ? raw.groupBy : "project",
           sortBy: raw.sortBy === "recent" || raw.sortBy === "title" ? raw.sortBy : "custom",
         };
@@ -867,6 +1049,7 @@ export class SessionStateStore {
       sessionOrderIds: Array.isArray(patch.sessionOrderIds)
         ? patch.sessionOrderIds.map(String)
         : current.sessionOrderIds,
+      collapsedParentIds: collapsedParentIdList(patch.collapsedParentIds) ?? current.collapsedParentIds,
       groupBy:
         patch.groupBy === "project" || patch.groupBy === "flat" || patch.groupBy === "status"
           ? patch.groupBy
@@ -877,8 +1060,8 @@ export class SessionStateStore {
           : current.sortBy,
     };
     try {
-      fs.mkdirSync(path.dirname(UI_PREFS_FILE_PATH), { recursive: true });
-      fs.writeFileSync(UI_PREFS_FILE_PATH, JSON.stringify(updated, null, 2), "utf8");
+      fs.mkdirSync(path.dirname(uiPrefsFilePath()), { recursive: true });
+      fs.writeFileSync(uiPrefsFilePath(), JSON.stringify(updated, null, 2), "utf8");
     } catch {}
     return updated;
   }
@@ -1039,7 +1222,8 @@ export class SessionStateStore {
 
   private resolveAllowedArtifactFile(
     sessionId: string,
-    targetPath: string
+    targetPath: string,
+    known?: fs.Stats
   ): { resolved: string; size: number; mtimeMs: number } | null {
     if (!targetPath) return null;
 
@@ -1049,10 +1233,14 @@ export class SessionStateStore {
     }
 
     // Artifact references repeat on every refresh of an active session; cache validated results briefly.
+    // A caller that has just stat'ed the file can reuse the resolution for as long as the file is unchanged.
     const cacheKey = path.resolve(candidate).toLowerCase();
     const now = Date.now();
     const hit = this.artifactPathCache.get(cacheKey);
-    if (hit && now - hit.checkedAt < (hit.resolved ? 30_000 : 10_000)) {
+    const unchanged = known
+      ? hit?.resolved && hit.size === known.size && hit.mtimeMs === known.mtimeMs && this.isAllowedResolvedPath(hit.resolved)
+      : hit && now - hit.checkedAt < (hit.resolved ? 30_000 : 10_000);
+    if (hit && unchanged) {
       return hit.resolved ? { resolved: hit.resolved, size: hit.size, mtimeMs: hit.mtimeMs } : null;
     }
 
@@ -1122,12 +1310,18 @@ export class SessionStateStore {
   }
 
   listSessions(liveWorkspaces?: Map<string, Record<string, unknown>>): RemoteSessionSummary[] {
-    if (
-      this.sessionsListCache &&
-      Date.now() - this.sessionsListCache.cachedAt < 4_000
-    ) {
-      return this.sessionsListCache.list;
+    const cache = this.sessionsListCache;
+    if (cache) {
+      const age = Date.now() - cache.cachedAt;
+      if (!cache.stale && age < 4_000) return cache.list;
+      const minInterval = rebuildInterval(cache.buildMs, LIST_REBUILD_MIN_INTERVAL_MS, LIST_REBUILD_MAX_INTERVAL_MS);
+      if (cache.stale && age < minInterval) {
+        this.onStaleListServed?.(minInterval - age + 50);
+        return cache.list;
+      }
     }
+    const buildStarted = performance.now();
+    this.staleCountsRetryAt = Infinity;
 
     const summariesById = new Map<string, RemoteSessionSummary>();
     const accounts = this.getGitHubAccounts();
@@ -1144,9 +1338,13 @@ export class SessionStateStore {
       if (fs.existsSync(DATA_DB_PATH)) {
         const db = new DatabaseSync(DATA_DB_PATH, { open: true, readOnly: true });
         try {
+          const hasChatLinks = Boolean(db.prepare(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_parent_links'"
+          ).get());
           const rows = db
             .prepare(
               `
+              WITH RECURSIVE visible AS (
               SELECT
                 s.id AS session_id,
                 s.title AS session_title,
@@ -1170,15 +1368,14 @@ export class SessionStateStore {
                 s.context_current_tokens AS context_current_tokens,
                 s.context_input_token_limit AS context_input_token_limit,
                 s.archived_at AS session_archived_at,
-                s.forked_from_session_id AS forked_from_session_id,
+                COALESCE(${hasChatLinks ? "cl.parent_session_id," : ""}
+                  w.coordinating_creator_session_id, w.creator_session_id, s.forked_from_session_id) AS parent_session_id,
                 w.id AS workspace_id,
                 w.name AS workspace_name,
                 w.branch AS workspace_branch,
                 w.project_id AS project_id,
                 w.archived_at AS workspace_archived_at,
                 w.source_path AS workspace_source_path,
-                w.creator_session_id AS creator_session_id,
-                w.coordinating_creator_session_id AS coordinating_creator_session_id,
                 w.last_diff_files_changed AS last_diff_files_changed,
                 w.last_diff_insertions AS last_diff_insertions,
                 w.last_diff_deletions AS last_diff_deletions,
@@ -1191,12 +1388,22 @@ export class SessionStateStore {
                 p.github_account_id AS github_account_id,
                 p.copilot_account_id AS copilot_account_id
               FROM sessions s
+              ${hasChatLinks ? "LEFT JOIN chat_parent_links cl ON cl.session_id = s.id" : ""}
               LEFT JOIN workspaces w ON w.session_id = s.id OR w.id = s.id
               LEFT JOIN worktrees wt ON wt.id = w.worktree_id
               LEFT JOIN projects p ON p.id = w.project_id
               WHERE s.archived_at IS NULL AND (w.archived_at IS NULL OR w.id IS NULL)
-              ORDER BY updated_at DESC
-              LIMIT 80
+              ), recent AS (
+                SELECT session_id FROM visible ORDER BY updated_at DESC LIMIT 80
+              ), family(id) AS (
+                SELECT session_id FROM recent
+                UNION
+                SELECT v.session_id FROM visible v JOIN family f ON v.parent_session_id = f.id
+                UNION
+                SELECT p.session_id FROM family f JOIN visible v ON v.session_id = f.id
+                  JOIN visible p ON p.session_id = v.parent_session_id
+              )
+              SELECT * FROM visible WHERE session_id IN family ORDER BY updated_at DESC
             `
             )
             .all() as Array<Record<string, unknown>>;
@@ -1237,16 +1444,12 @@ export class SessionStateStore {
               (typeof row.main_repo_path === "string" && row.main_repo_path) ||
               undefined;
 
-            const quickStats = this.getQuickSessionCounts(id);
+            const quickStats = this.getQuickSessionCounts(id, hasLock);
 
             const acctId = String(row.copilot_account_id || row.github_account_id || "");
             const accountLogin = accountById.get(acctId) || defaultAccountLogin;
 
-            const parentSessionId =
-              (typeof row.coordinating_creator_session_id === "string" && row.coordinating_creator_session_id) ||
-              (typeof row.creator_session_id === "string" && row.creator_session_id) ||
-              (typeof row.forked_from_session_id === "string" && row.forked_from_session_id) ||
-              undefined;
+            const parentSessionId = typeof row.parent_session_id === "string" ? row.parent_session_id : undefined;
 
             const filesChanged = Number(row.last_diff_files_changed || 0);
             const insertions = Number(row.last_diff_insertions || 0);
@@ -1338,7 +1541,7 @@ export class SessionStateStore {
           if (!fs.existsSync(yamlPath)) continue;
           const meta = parseSimpleYaml(fs.readFileSync(yamlPath, "utf8"));
           const isRunning = this.hasActiveLockFile(folder);
-          const quickStats = this.getQuickSessionCounts(id);
+          const quickStats = this.getQuickSessionCounts(id, isRunning);
 
           if (!isRunning && quickStats.artifacts === 0 && summariesById.size >= 25) {
             continue;
@@ -1371,17 +1574,44 @@ export class SessionStateStore {
       if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
       return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
     });
-    this.sessionsListCache = { list, cachedAt: Date.now() };
+    // Counts changed too recently to rescan keep the list stale, so a trailing refresh shows them.
+    const countsPending = Number.isFinite(this.staleCountsRetryAt);
+    this.sessionsListCache = {
+      list, cachedAt: Date.now(), stale: countsPending, buildMs: performance.now() - buildStarted,
+    };
+    if (countsPending) this.onStaleListServed?.(Math.max(0, this.staleCountsRetryAt - Date.now()) + 50);
     return list;
   }
 
-  private getQuickSessionCounts(sessionId: string): RemoteSessionSummary["counts"] {
-    const cached = this.quickCountsCache.get(sessionId);
-    if (cached && Date.now() - cached.cachedAt < 20_000) {
-      return cached.counts;
-    }
-
+  private getQuickSessionCounts(sessionId: string, running: boolean): RemoteSessionSummary["counts"] {
     const folder = path.join(SESSION_STATE_DIR, sessionId);
+    const eventsPath = path.join(folder, "events.jsonl");
+    const cached = this.quickCountsCache.get(sessionId);
+    const age = cached ? Date.now() - cached.cachedAt : Infinity;
+    if (cached?.stale && age < QUICK_COUNTS_MIN_INTERVAL_MS) {
+      this.staleCountsRetryAt = Math.min(this.staleCountsRetryAt, cached.cachedAt + QUICK_COUNTS_MIN_INTERVAL_MS);
+    }
+    const files = cached && (cached.stale ? age < QUICK_COUNTS_MIN_INTERVAL_MS : age < cached.maxAge)
+      ? cached.counts
+      : this.scanQuickFileCounts(sessionId, folder, eventsPath);
+
+    // Agent counts come from the in-memory event index, so they stay current between file scans.
+    const eventIndex = this.indexer.get(sessionId);
+    const started = eventIndex?.subAgentsStarted ?? 0;
+    const completed = eventIndex?.subAgentsCompleted ?? 0;
+    return {
+      turns: 0,
+      artifacts: files.artifacts,
+      images: files.images,
+      models3d: files.models3d,
+      todos: files.todos,
+      todosDone: files.todosDone,
+      subAgents: started + files.shellLeases,
+      runningSubAgents: running && started > completed ? started - completed : 0,
+    };
+  }
+
+  private scanQuickFileCounts(sessionId: string, folder: string, eventsPath: string): QuickFileCounts {
     const filesDir = path.join(folder, "files");
     let artifacts = 0;
     let images = 0;
@@ -1434,36 +1664,19 @@ export class SessionStateStore {
       }
     }
 
-    let subAgents = 0;
-    let runningSubAgents = 0;
-    const eventsPath = path.join(folder, "events.jsonl");
+    let shellLeases = 0;
     this.indexer.requestScan(sessionId, eventsPath);
-    const eventIndex = this.indexer.get(sessionId);
-    if (eventIndex) {
-      subAgents = eventIndex.subAgentsStarted;
-      if (this.hasActiveLockFile(folder) && eventIndex.subAgentsStarted > eventIndex.subAgentsCompleted) {
-        runningSubAgents = eventIndex.subAgentsStarted - eventIndex.subAgentsCompleted;
-      }
-    }
     const dsDir = path.join(folder, "detached-shells");
     if (fs.existsSync(dsDir)) {
       try {
-        const leases = fs.readdirSync(dsDir).filter((f) => f.endsWith(".lease.json"));
-        subAgents += leases.length;
+        shellLeases = fs.readdirSync(dsDir).filter((f) => f.endsWith(".lease.json")).length;
       } catch {}
     }
 
-    const counts = {
-      turns: 0,
-      artifacts,
-      images,
-      models3d,
-      todos,
-      todosDone,
-      subAgents,
-      runningSubAgents,
-    };
-    this.quickCountsCache.set(sessionId, { counts, cachedAt: Date.now() });
+    const counts = { artifacts, images, models3d, todos, todosDone, shellLeases };
+    // Spread safety rescans out so sessions counted together do not all expire in the same refresh.
+    const maxAge = QUICK_COUNTS_MAX_AGE_MS * (0.75 + Math.random() * 0.5);
+    this.quickCountsCache.set(sessionId, { counts, cachedAt: Date.now(), maxAge, stale: false });
     return counts;
   }
 
@@ -1519,15 +1732,23 @@ export class SessionStateStore {
         ? path.relative(baseDir, fullPath).replace(/\\/g, "/")
         : path.basename(fullPath);
       const id = crypto.createHash("sha1").update(fullPath.toLowerCase()).digest("hex").slice(0, 16);
+      const name = path.basename(fullPath);
+      const sessionFiles = path.join(SESSION_STATE_DIR, sessionId, "files");
+      const transcriptImage = transcriptImageName.test(name) &&
+        path.relative(path.join(sessionFiles, "transcript-images"), fullPath) === name;
+      const image = transcriptImage ? this.imageDirectories.get(sessionId)?.files.get(name) : undefined;
+      const captured = pathInside(path.join(sessionFiles, "published-updates"), fullPath);
       return {
         id,
-        name: path.basename(fullPath),
+        name,
         relativePath,
         fullPath,
         category,
         mimeType,
         sizeBytes: fileInfo.size,
-        updatedAt: new Date(fileInfo.mtimeMs).toISOString(),
+        updatedAt: transcriptImage || captured ? undefined : new Date(fileInfo.mtimeMs).toISOString(),
+        recordedAt: image && image.size === fileInfo.size && image.mtimeMs === fileInfo.mtimeMs
+          ? this.indexer.get(sessionId)?.imageTimes?.[image.digest] : undefined,
         source,
         url: `/api/sessions/${encodeURIComponent(sessionId)}/artifact?path=${encodeURIComponent(fullPath)}`,
       };
@@ -1539,6 +1760,7 @@ export class SessionStateStore {
   getSessionConversationAndArtifacts(sessionId: string, cwd?: string): {
     turns: ConversationTurn[];
     artifacts: ArtifactItem[];
+    canvases: CanvasItem[];
     subAgents: SubAgentItem[];
     detachedShells: DetachedShellItem[];
     awaitingUserInput: PendingUserInput | null;
@@ -1572,19 +1794,22 @@ export class SessionStateStore {
     if (existingCache) {
       const age = Date.now() - existingCache.cachedAt;
       const unchanged =
+        !existingCache.stale &&
         existingCache.eventsSize === eventsSize &&
         existingCache.eventsMtimeMs === eventsMtimeMs &&
         existingCache.indexStamp === indexStamp;
       if (unchanged && age < 180_000) {
         return existingCache.data;
       }
-      // Coalesce bursts of refreshes while an agent is writing events continuously, and request a
-      // trailing refresh so the newest events still reach clients after the burst ends.
-      if (age < DETAIL_REPARSE_MIN_INTERVAL_MS) {
-        this.onStaleDetailServed?.(sessionId, DETAIL_REPARSE_MIN_INTERVAL_MS - age + 50);
+      // Coalesce bursts of refreshes while an agent is writing events or files continuously, and request
+      // a trailing refresh so the newest state still reaches clients after the burst ends.
+      const minInterval = rebuildInterval(existingCache.buildMs, DETAIL_REPARSE_MIN_INTERVAL_MS, DETAIL_REPARSE_MAX_INTERVAL_MS);
+      if (age < minInterval) {
+        this.onStaleDetailServed?.(sessionId, minInterval - age + 50);
         return existingCache.data;
       }
     }
+    const buildStarted = performance.now();
 
     let sessionCwd = cwd;
     if (!sessionCwd && fs.existsSync(yamlPath)) {
@@ -1640,7 +1865,11 @@ export class SessionStateStore {
     };
 
     const artifactsByPath = new Map<string, ArtifactItem>();
-    const addArtifact = (fullPath: string, source: ArtifactItem["source"], baseDir?: string): ArtifactItem | null => {
+    const transcriptDir = path.join(filesDir, "transcript-images");
+    const transcriptFiles = this.getTranscriptImages(sessionId, transcriptDir);
+    const addArtifact = (
+      fullPath: string, source: ArtifactItem["source"], baseDir?: string, known?: fs.Stats
+    ): ArtifactItem | null => {
       const lowerName = path.basename(fullPath).toLowerCase();
       if (IGNORED_ARTIFACT_SUFFIXES.some((sfx) => lowerName.endsWith(sfx))) {
         return null;
@@ -1652,8 +1881,8 @@ export class SessionStateStore {
       if (artifactsByPath.has(normalizedKey)) {
         return artifactsByPath.get(normalizedKey)!;
       }
-      const allowed = this.resolveAllowedArtifactFile(sessionId, fullPath);
-      if (!allowed) return null;
+      const allowed = this.resolveAllowedArtifactFile(sessionId, fullPath, known);
+      if (!allowed || !isPathOwnedBySession(allowed.resolved)) return null;
       const item = this.buildArtifactItem(sessionId, allowed.resolved, source, baseDir, allowed);
       if (item) {
         artifactsByPath.set(normalizedKey, item);
@@ -1665,14 +1894,20 @@ export class SessionStateStore {
     const walkSessionFiles = (dir: string, source: ArtifactItem["source"], baseDir: string, depth = 0) => {
       if (depth > 4 || artifactsByPath.size >= 600 || !fs.existsSync(dir)) return;
       try {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        // Visit newest branches first: a large Library must not crowd out the latest deliverable.
+        const entries = fs.readdirSync(dir, { withFileTypes: true })
+          .filter((entry) => !entry.name.startsWith(".") && !IGNORED_ARTIFACT_DIRS.has(entry.name) && (entry.isFile() || entry.isDirectory()))
+          .filter((entry) => dir !== transcriptDir || !entry.isFile() || !transcriptImageName.test(entry.name))
+          .map((entry) => ({ entry, stat: fs.statSync(path.join(dir, entry.name), { throwIfNoEntry: false }) }))
+          .sort((a, b) => (b.stat?.mtimeMs || 0) - (a.stat?.mtimeMs || 0));
+        for (const { entry, stat } of entries) {
           if (artifactsByPath.size >= 600) break;
           if (entry.name.startsWith(".") || IGNORED_ARTIFACT_DIRS.has(entry.name)) continue;
           const full = path.join(dir, entry.name);
           if (entry.isDirectory()) {
             walkSessionFiles(full, source, baseDir, depth + 1);
           } else if (entry.isFile()) {
-            addArtifact(full, source, baseDir);
+            addArtifact(full, source, baseDir, stat);
           }
         }
       } catch {
@@ -1680,35 +1915,63 @@ export class SessionStateStore {
       }
     };
 
-    walkSessionFiles(filesDir, "session-files", filesDir);
-    walkSessionFiles(checkpointsDir, "checkpoint", checkpointsDir);
+    // Walking a large Library costs thousands of stat calls. Event-only changes reuse the last walk,
+    // and file changes re-walk it at a pace set by what the previous walk cost.
+    const priorWalk = this.artifactWalks.get(sessionId);
+    const walkAge = priorWalk ? Date.now() - priorWalk.walkedAt : Infinity;
+    if (
+      priorWalk && priorWalk.cwd === cwd && walkAge < ARTIFACT_WALK_MAX_AGE_MS &&
+      (!priorWalk.stale || walkAge < rebuildInterval(priorWalk.walkMs, DETAIL_REPARSE_MIN_INTERVAL_MS, ARTIFACT_WALK_MAX_AGE_MS))
+    ) {
+      for (const [key, item] of priorWalk.items) artifactsByPath.set(key, { ...item });
+    } else {
+      const walkStarted = performance.now();
+      walkSessionFiles(filesDir, "session-files", filesDir);
+      walkSessionFiles(checkpointsDir, "checkpoint", checkpointsDir);
 
-    const planMdPath = path.join(folder, "plan.md");
-    if (fs.existsSync(planMdPath)) {
-      addArtifact(planMdPath, "checkpoint", folder);
-    }
+      const planMdPath = path.join(folder, "plan.md");
+      if (fs.existsSync(planMdPath)) {
+        addArtifact(planMdPath, "checkpoint", folder);
+      }
 
-    // Also scan workspace releases/ or build output folders for built APKs, EXEs, STLs, and images
-    if (cwd && fs.existsSync(cwd)) {
-      for (const sub of ["releases", "app/build/outputs/apk", "build/outputs/apk"]) {
-        const subDir = path.join(cwd, sub);
-        if (fs.existsSync(subDir)) {
-          walkSessionFiles(subDir, "workspace", cwd, 1);
+      // Also scan workspace releases/ or build output folders for built APKs, EXEs, STLs, and images
+      if (cwd && fs.existsSync(cwd)) {
+        for (const sub of ["releases", "app/build/outputs/apk", "build/outputs/apk"]) {
+          const subDir = path.join(cwd, sub);
+          if (fs.existsSync(subDir)) {
+            walkSessionFiles(subDir, "workspace", cwd, 1);
+          }
         }
+      }
+      this.artifactWalks.delete(sessionId);
+      this.artifactWalks.set(sessionId, {
+        items: [...artifactsByPath].map(([key, item]) => [key, { ...item }]),
+        cwd,
+        walkedAt: Date.now(),
+        walkMs: performance.now() - walkStarted,
+        stale: false,
+      });
+      while (this.artifactWalks.size > DETAIL_MAX_PARSED_SESSIONS) {
+        this.artifactWalks.delete(this.artifactWalks.keys().next().value!);
       }
     }
 
     const turns: ConversationTurn[] = [];
+    const canvases = new Map<string, CanvasItem>();
+    const contentContext = () => ({
+      sessionId, filesDir, cwd: sessionCwd,
+      addFile: (filePath: string) => addArtifact(filePath, "referenced", sessionCwd),
+    });
     const toolCallsById = new Map<string, ToolCallItem>();
     const toolCallOwnerTurn = new Map<string, ConversationTurn>();
     const subAgentsByCallId = new Map<string, SubAgentItem>();
     const subAgentsByAgentId = new Map<string, SubAgentItem>();
     const subAgentsByName = new Map<string, SubAgentItem>();
+    // Sub-agent turns interleave with root turns, so turn attribution is scoped per agent ("" = root/legacy).
     const parentByTurnKey = new Map<string, string>();
-    let currentTurnParentCallId: string | undefined;
+    const currentTurnParentCallIdByAgent = new Map<string, string>();
     let awaitingUserInput: PendingUserInput | null = null;
     let awaitingPlanApproval: PendingPlanApproval | null = null;
-    let awaitingPermission: PendingPermissionRequest | null = null;
     let selectedModel: string | undefined;
     let reasoningEffort: string | undefined;
     let autoTier: string | undefined;
@@ -1717,7 +1980,7 @@ export class SessionStateStore {
       if (!textOrJson) return [];
       const found: ArtifactItem[] = [];
       const seen = new Set<string>();
-      const regex = /([A-Za-z]:\\(?:\\\\|[^"'\s<>|?*])+?\.(?:png|jpg|jpeg|webp|gif|svg|stl|obj|step|stp|f3d|3mf|apk|aab|exe|zip|pdf|md|json|csv|patch))/gi;
+      const regex = /([A-Za-z]:\\(?:\\\\|[^"'\s<>|?*])+?\.(?:png|jpg|jpeg|webp|gif|svg|stl|obj|step|stp|f3d|3mf|apk|aab|exe|zip|pdf|md|json|csv|patch|mp4|m4v|webm|mov|ogv|mp3|wav|m4a|aac|ogg|flac))(?![\w.])/gi;
       for (const match of textOrJson.matchAll(regex)) {
         const rawPath = match[1].replace(/\\\\/g, "\\");
         const key = rawPath.toLowerCase();
@@ -1728,12 +1991,25 @@ export class SessionStateStore {
           found.push(item);
         }
       }
+      for (const match of textOrJson.matchAll(/!?\[[^\]]*\]\((?:<([^>]+)>|([^\s)]+))\)/g)) {
+        let target = match[1] || match[2];
+        try { target = decodeURIComponent(target); } catch { continue; }
+        if (/^[a-z][a-z\d+.-]*:/i.test(target) && !path.isAbsolute(target)) continue;
+        const candidates = path.isAbsolute(target) ? [target]
+          : [path.resolve(sessionCwd || filesDir, target), path.resolve(filesDir, target)];
+        for (const candidate of candidates) {
+          const item = addArtifact(candidate, "referenced", sessionCwd);
+          if (!item) continue;
+          if (!found.some((a) => a.id === item.id)) found.push(item);
+          break;
+        }
+      }
       return found;
     };
 
     if (fs.existsSync(eventsPath)) {
       try {
-        const lines = this.getDetailEventLines(sessionId, eventsPath);
+        const lines = this.getDetailEventLines(sessionId, eventsPath, !!transcriptFiles);
 
         for (const line of lines) {
           let ev: {
@@ -1762,14 +2038,34 @@ export class SessionStateStore {
             if (ctx && typeof ctx.cwd === "string" && !sessionCwd) {
               sessionCwd = ctx.cwd;
             }
+          } else if (type === "session.canvas.recorded") {
+            const item = canvasContent(data, contentContext());
+            if (item) canvases.set(item.instanceId, item);
+          } else if (type === "session.compaction_complete" && !evAgentId && data.success === true) {
+            const tokens = (n: unknown) => (typeof n === "number" && n > 0 ? `${Math.round(n / 1000)}K` : "");
+            const before = tokens(data.preCompactionTokens);
+            const after = tokens(data.postCompactionTokens);
+            turns.push({
+              id: String(ev.id || data.compactionAttemptId || crypto.randomUUID()),
+              role: "system",
+              content: `Conversation compacted${before && after ? ` · ${before} → ${after} tokens` : ""}`,
+              timestamp,
+              toolCalls: [],
+              artifacts: [],
+            });
           } else if (type === "assistant.turn_start") {
             const pCallId =
               (typeof data.parentToolCallId === "string" && data.parentToolCallId) ||
               (evAgentId ? subAgentsByAgentId.get(evAgentId)?.toolCallId || evAgentId : undefined);
-            currentTurnParentCallId = pCallId;
+            const agentKey = evAgentId || "";
+            if (pCallId) {
+              currentTurnParentCallIdByAgent.set(agentKey, pCallId);
+            } else {
+              currentTurnParentCallIdByAgent.delete(agentKey);
+            }
             if (pCallId) {
               if (data.turnId !== undefined) {
-                parentByTurnKey.set(`${data.interactionId || ""}:${data.turnId}`, pCallId);
+                parentByTurnKey.set(`${agentKey}:${data.interactionId || ""}:${data.turnId}`, pCallId);
               }
               const sa = subAgentsByCallId.get(pCallId) || (evAgentId ? subAgentsByAgentId.get(evAgentId) : undefined);
               if (sa) {
@@ -1777,7 +2073,7 @@ export class SessionStateStore {
               }
             }
           } else if (type === "assistant.turn_end") {
-            currentTurnParentCallId = undefined;
+            currentTurnParentCallIdByAgent.delete(evAgentId || "");
           } else if (type === "user.message") {
             awaitingUserInput = null;
             const rawContent = String(data.content || "");
@@ -1819,12 +2115,13 @@ export class SessionStateStore {
               ? (data.toolRequests as Array<Record<string, unknown>>)
               : [];
 
-            const turnKey = `${data.interactionId || ""}:${data.turnId ?? ""}`;
+            const agentKey = evAgentId || "";
+            const turnKey = `${agentKey}:${data.interactionId || ""}:${data.turnId ?? ""}`;
             const turnParentCallId =
               (typeof data.parentToolCallId === "string" && data.parentToolCallId) ||
               (evAgentId ? subAgentsByAgentId.get(evAgentId)?.toolCallId || evAgentId : undefined) ||
               parentByTurnKey.get(turnKey) ||
-              currentTurnParentCallId ||
+              currentTurnParentCallIdByAgent.get(agentKey) ||
               undefined;
 
             // Preserve each assistant step chronologically so thoughts, tool calls, and messages appear in exact native order
@@ -1982,12 +2279,12 @@ export class SessionStateStore {
               subAgentsByAgentId.set(evAgentId, sa);
               subAgentsByName.set(evAgentId, sa);
             }
-          } else if (type === "subagent.completed") {
+          } else if (type === "subagent.completed" || type === "subagent.failed") {
             const callId = String(data.toolCallId || "");
             const sa =
               subAgentsByCallId.get(callId) || (evAgentId ? subAgentsByAgentId.get(evAgentId) : undefined);
             if (sa) {
-              sa.status = "completed";
+              sa.status = type === "subagent.failed" ? "failed" : "completed";
               sa.completedAt = timestamp;
               if (typeof data.model === "string") sa.model = data.model;
               if (typeof data.totalToolCalls === "number") sa.totalToolCalls = data.totalToolCalls;
@@ -2057,6 +2354,25 @@ export class SessionStateStore {
             const success = data.success !== false;
             const resultObj = (data.result as Record<string, unknown>) || {};
             const resultContent = String(resultObj.content || "");
+            const update = success ? chatUpdate(resultObj) : null;
+            if (update) {
+              const attachments = (Array.isArray(update.attachments) ? update.attachments : [])
+                .map((item, index) => sharedContent(item, `${callId || ev.id}:${index}`, contentContext()));
+              const publishedTurn: ConversationTurn = ownerTurn && !ownerTurn.content && !ownerTurn.attachments?.length ? ownerTurn : {
+                id: `published:${callId || ev.id}`, role: "assistant", content: "", timestamp,
+                toolCalls: [], artifacts: [], parentToolCallId: ownerTurn?.parentToolCallId || evAgentId,
+              };
+              publishedTurn.content = String(update.message);
+              publishedTurn.attachments = attachments;
+              for (const item of attachments) for (const file of item.files) {
+                if (ev.timestamp && Number.isFinite(Date.parse(ev.timestamp)) &&
+                    pathInside(path.join(filesDir, "published-updates"), file.fullPath)) {
+                  file.publishedAt ??= new Date(ev.timestamp).toISOString();
+                }
+                if (!publishedTurn.artifacts.some((a) => a.id === file.id)) publishedTurn.artifacts.push(file);
+              }
+              if (publishedTurn !== ownerTurn) turns.push(publishedTurn);
+            }
 
             if (tc) {
               tc.status = success ? "completed" : "failed";
@@ -2094,7 +2410,7 @@ export class SessionStateStore {
                   tc.subAgent = sa;
                   if (tc.toolName === "read_agent" && resultContent) {
                     sa.resultPreview = resultContent.slice(0, 1000);
-                    sa.status = "completed";
+                    if (sa.status !== "failed") sa.status = "completed";
                     if (!sa.completedAt) sa.completedAt = timestamp;
                   }
                 }
@@ -2180,19 +2496,37 @@ export class SessionStateStore {
       } catch {}
     }
 
-    const allArtifacts = [...artifactsByPath.values()].sort(
-      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-    );
+    // Rank replay-cache files separately before merging: a restart can materialize thousands
+    // of copies at once. They must not exhaust the walk budget for ordinary deliverables.
+    const imageTimes = this.indexer.get(sessionId)?.imageTimes || {};
+    const seenImages = new Set<string>();
+    const rankedImages = [...(transcriptFiles || [])].sort(([a, x], [b, y]) =>
+      (imageTimes[y.digest] || "").localeCompare(imageTimes[x.digest] || "") || a.localeCompare(b));
+    for (const [name, { digest }] of rankedImages) {
+      if (seenImages.has(digest)) continue;
+      if (addArtifact(path.join(transcriptDir, name), "session-files", filesDir)) seenImages.add(digest);
+      if (seenImages.size === 300) break;
+    }
+    seenImages.clear();
+    const allArtifacts = [...artifactsByPath.values()].filter((item) => {
+      const digest = path.dirname(item.fullPath) === transcriptDir && transcriptFiles?.get(item.name)?.digest;
+      if (!digest) return true;
+      if (seenImages.has(digest)) return false;
+      seenImages.add(digest);
+      return true;
+    }).sort((a, b) => (b.publishedAt || b.recordedAt || b.updatedAt || "")
+      .localeCompare(a.publishedAt || a.recordedAt || a.updatedAt || ""));
     const artifacts = allArtifacts.slice(0, 300);
 
     const resultData = {
       turns: (mainTurns.length > 0 ? mainTurns : turns).slice(-250),
       artifacts,
+      canvases: [...canvases.values()],
       subAgents,
       detachedShells,
       awaitingUserInput,
       awaitingPlanApproval,
-      awaitingPermission,
+      awaitingPermission: this.getSessionPermissions(sessionId)[0] || null,
       selectedModel,
       reasoningEffort,
       autoTier,
@@ -2204,6 +2538,8 @@ export class SessionStateStore {
       eventsMtimeMs,
       indexStamp,
       cachedAt: Date.now(),
+      buildMs: performance.now() - buildStarted,
+      stale: false,
       data: resultData,
     });
     while (this.sessionDetailCache.size > DETAIL_MAX_PARSED_SESSIONS) {

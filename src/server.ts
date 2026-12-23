@@ -8,22 +8,45 @@ import path from "node:path";
 import type { TLSSocket } from "node:tls";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { WebSocketServer, type WebSocket as WsClient } from "ws";
 import { AuthManager } from "./auth.js";
-import { DesktopAppBridge } from "./desktop-bridge.js";
+import { serveArtifact } from "./artifact-response.js";
+import { pathInside } from "./desktop-content.js";
+import { DesktopPreview } from "./desktop-preview.js";
+import {
+  DesktopAppBridge,
+  DesktopConflictError,
+  ModelChangeNeedsCompaction,
+  SessionNotLive,
+  type SessionCommandInfo,
+} from "./desktop-bridge.js";
+import { LiveActivityTracker } from "./live-activity.js";
+import { canApproveWritesForSession, PERMISSION_EVENT_TYPES, withPermissionOptions } from "./permissions.js";
 import { describeError, enableFileLogging, getLogFilePath, logEvent } from "./logger.js";
 import {
   applySessionModels,
   buildModelPicker,
+  catalogProviderId,
+  nameModelsIn,
   normalizeDesktopCatalog,
   resolveModelSelection,
   type ModelCatalog,
   type ModelSelection,
 } from "./model-catalog.js";
-import { CopilotSdkEngine } from "./sdk-engine.js";
+import { CopilotSdkEngine, type SdkModelSelection } from "./sdk-engine.js";
 import { SessionStateStore } from "./session-store.js";
+import { CreationError, SessionCreationService } from "./session-creation.js";
 import { TlsManager } from "./tls.js";
-import type { DeliveryMode, DesktopHostStatus, SessionMode } from "./types.js";
+import {
+  isPermissionMode,
+  isSessionMode,
+  type DeliveryMode,
+  type DesktopHostStatus,
+  type SessionMode,
+  type SessionPermissionState,
+} from "./types.js";
 import { WanTunnelManager } from "./wan-tunnel.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -35,13 +58,95 @@ const PUBLIC_DIR = fs.existsSync(path.join(__dirname, "public"))
   ? path.join(__dirname, "public")
   : path.join(PROJECT_ROOT, "src", "public");
 const RELEASES_DIR = path.join(PROJECT_ROOT, "releases");
-const MODEL_CATALOG_TTL_MS = 10 * 60 * 1000;
-const SESSION_MODEL_CATALOG_TTL_MS = 60 * 1000;
+const MODEL_CATALOG_TTL_MS = 30 * 1000;
+const SESSION_MODEL_CATALOG_TTL_MS = 30 * 1000;
 const MODEL_INTENT_TTL_MS = 2 * 60 * 60 * 1000;
+// Even a same-provider switch can cold-load a large session. Release the HTTP request before the
+// phone times out, but keep listening for Desktop's actual verdict, including a compaction offer.
+const SWITCH_HTTP_WAIT_MS = 50_000;
+const MODEL_SWITCH_TIMEOUT_MS = 10 * 60 * 1000;
+const SESSION_COMMANDS_TTL_MS = 60 * 1000;
+// How long a model change whose answer timed out still blocks others, unless the session reports a change.
+const UNANSWERED_MODEL_CHANGE_MS = 10 * 60 * 1000;
+const isDesktopTimeout = (err: unknown) =>
+  err instanceof Error && /^Timed out waiting for Desktop response/i.test(err.message);
+/**
+ * The runtime's own slash commands the phone offers (alongside the session's skills): those the desktop
+ * composer runs through the runtime, plus read-only reports. The others change what the desktop app tracks
+ * itself (model, mode, permissions, name, directories), which both apps change through their own controls.
+ */
+const PHONE_SESSION_COMMANDS = new Set([
+  "compact", "init", "chronicle", "review", "security-review", "blame", "rubber-duck",
+  "context", "usage", "env", "list-dirs",
+]);
+
+/** Terminal colour codes the runtime puts in command replies. */
+function stripAnsi(text: string): string {
+  return text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "");
+}
 const MODEL_CATALOG_CACHE_PATH = path.join(os.homedir(), ".copilot", "remote-agent-cache", "model-catalog.json");
 // Set on a client socket once it carries an HTTP request or WebSocket upgrade.
 const REQUEST_SEEN = Symbol("remoteAgent.requestSeen");
 type MarkedSocket = net.Socket & { [REQUEST_SEEN]?: boolean; _parent?: net.Socket };
+
+// Recent request routes (no query strings, so no tokens) let stall warnings name the likely blocking work.
+const recentRequests: Array<{ at: number; route: string }> = [];
+function noteRequest(req: http.IncomingMessage): void {
+  recentRequests.push({ at: Date.now(), route: `${req.method} ${(req.url || "").split("?")[0].slice(0, 160)}` });
+  if (recentRequests.length > 40) recentRequests.shift();
+}
+function requestsSince(since: number): string[] {
+  return [...new Set(recentRequests.filter((r) => r.at >= since).map((r) => r.route))].slice(-10);
+}
+
+const LIVE_MIN_INTERVAL_MS = 350;
+// A phone this far behind is on a slow link; skip live frames for it rather than queue more.
+const LIVE_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
+/**
+ * Desktop events a phone reacts to. Everything else (token deltas, Fusion activity ticks, shell output,
+ * usage and model telemetry) runs to megabytes a minute and is summarized by session_live instead.
+ */
+const FORWARDED_EVENT_TYPES = new Set([
+  "user.message",
+  "assistant.turn_start",
+  "assistant.turn_end",
+  "assistant.message",
+  "tool.execution_start",
+  "tool.execution_complete",
+  "session.idle",
+  "session.error",
+  "abort",
+  "subagent.started",
+  "subagent.completed",
+  "subagent.failed",
+  "session.title_changed",
+  "session.model_change",
+  "session.compaction_start",
+  "session.compaction_complete",
+  "session.canvas.opened",
+  "session.canvas.recorded",
+  "session.canvas.closed",
+  "session.widget.updated",
+  ...PERMISSION_EVENT_TYPES,
+]);
+
+/** The event's identity plus its short scalar fields; phones refetch details for the full content. */
+function compactEvent(event: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of ["type", "id", "timestamp", "agentId", "parentId"]) {
+    if (event[key] !== undefined) out[key] = event[key];
+  }
+  const data = event.data;
+  if (data && typeof data === "object") {
+    const small: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(data as Record<string, unknown>)) {
+      if (typeof value === "number" || typeof value === "boolean") small[key] = value;
+      else if (typeof value === "string" && value.length <= 200) small[key] = value;
+    }
+    out.data = small;
+  }
+  return out;
+}
 
 /** A model change refused before reaching the desktop app, with the reason to show the user. */
 class ModelChangeRefused extends Error {
@@ -62,6 +167,12 @@ function sameModelSelection(a: ModelSelection, b: ModelSelection): boolean {
     : (a.reasoningEffort || "") === (b.reasoningEffort || "");
 }
 
+/**
+ * `unset`: the desktop knows the session but hasn't applied a model yet. When account policy supplies
+ * the model, the app leaves a new session's model empty and the runtime picks Auto with the first
+ * message. Until then the session shows Auto, and any choice is sent as is.
+ */
+type AppliedModelSelection = ModelSelection & { model: string; unset?: true; currentTokens?: number };
 /** HTTP status and body for a model switch that was refused or failed. */
 function describeModelSwitchError(
   sessionId: string,
@@ -93,6 +204,7 @@ export interface RemoteAgentServerOptions {
   enableWanAutoStart?: boolean;
   /** WAN access log path; null disables. Defaults to ~/.copilot/remote-agent-access.log unless port is 0 (tests). */
   accessLogPath?: string | null;
+  creationStateDir?: string;
 }
 
 export class RemoteAgentServer {
@@ -103,6 +215,7 @@ export class RemoteAgentServer {
   private auth: AuthManager;
   private store: SessionStateStore;
   private bridge: DesktopAppBridge;
+  private creation: SessionCreationService;
   private sdk: CopilotSdkEngine;
   private wan: WanTunnelManager;
   private clients = new Set<WsClient>();
@@ -114,15 +227,31 @@ export class RemoteAgentServer {
       deliveryMode: DeliveryMode;
       attachments?: Array<{ name: string; url: string }>;
       createdAt: string;
+      /** The desktop app didn't confirm taking the message in time; it may still arrive. */
+      unconfirmed?: boolean;
+      /** The app holds the message while it compacts the conversation for a model change. */
+      waitsForCompaction?: boolean;
     }>
   >();
   private resolvedRequestIds = new Set<string>();
+  private permissionResponses = new Set<string>();
+  private completedPermissions = new Set<string>();
+  /** Last time each session's tool-permission mode was asked for, so detail polls don't flood the desktop. */
+  private permissionModeQueries = new Map<string, number>();
   private stateWatcher: fs.FSWatcher | null = null;
   private publicWatcher: fs.FSWatcher | null = null;
   private wsAlive = new WeakMap<WsClient, boolean>();
   private wsHeartbeatTimer: NodeJS.Timeout | null = null;
   private pendingFileBroadcasts = new Map<string, NodeJS.Timeout>();
   private lastFileBroadcastAt = new Map<string, number>();
+  private readonly live = new LiveActivityTracker();
+  private readonly desktopPreview = new DesktopPreview();
+  /** Session each phone has open. Phones that never said get every session's events (older UIs). */
+  private clientWatch = new WeakMap<WsClient, string>();
+  private liveTimers = new Map<string, NodeJS.Timeout>();
+  private lastLiveSentAt = new Map<string, number>();
+  private lastLiveTextSeq = new Map<string, number>();
+  private sessionsUpdatedTimer: NodeJS.Timeout | null = null;
   private readonly startedAt = new Date().toISOString();
   private port: number;
   private host: string;
@@ -132,13 +261,35 @@ export class RemoteAgentServer {
   private modelCatalog: ModelCatalog | null = null;
   private modelCatalogStale = false;
   private modelCatalogRequest: Promise<ModelCatalog> | null = null;
+  private modelCatalogRevision = 0;
   private sessionModelCatalogs = new Map<string, { catalog: ModelCatalog; expiresAt: number }>();
   /**
    * Model choices made while a change was still waiting for the session's turn to end. The newest choice
    * wins and is applied once the session is idle, so steps never reach the runtime out of order.
    */
-  private modelIntents = new Map<string, { selection: ModelSelection & { model: string }; expiresAt: number }>();
+  private modelIntents = new Map<string, { selection: ModelSelection & { model: string }; expiresAt: number; checking?: boolean }>();
   private modelIntentTimer: NodeJS.Timeout | null = null;
+  /**
+   * Model changes the app refused because the conversation is too large for the model. As in the desktop
+   * picker, the session's next message sends the change again with the app's offer to compact the
+   * conversation first accepted.
+   */
+  private compactingModelChoices = new Map<
+    string,
+    { selection: ModelSelection & { model: string }; fromModel: string; catalog: ModelCatalog; expiresAt: number }
+  >();
+  /**
+   * Model changes sent to the desktop app that it hasn't answered yet (compacting a large conversation for
+   * one takes minutes). The app runs changes sent meanwhile back to back after it, and one that reloads the
+   * session then drops the message the first change released, so nothing else is sent until it answers.
+   * A timed-out compaction still counts until the session reports a model change, or for a while.
+   */
+  private modelChangesInFlight = new Map<
+    string,
+    { selection: ModelSelection & { model: string }; compacting: boolean; expiresAt?: number }
+  >();
+  private sessionCommands = new Map<string, { commands: SessionCommandInfo[]; expiresAt: number }>();
+  private sessionCommandRequests = new Map<string, Promise<SessionCommandInfo[]>>();
 
   constructor(options: RemoteAgentServerOptions = {}) {
     this.port = options.port ?? Number(process.env.PORT || 4321);
@@ -156,7 +307,16 @@ export class RemoteAgentServer {
     this.store = new SessionStateStore({ persistEventIndex: !options.customToken });
     this.store.onStaleDetailServed = (sessionId, retryInMs) =>
       this.scheduleSessionFileUpdate(sessionId, "events.jsonl", retryInMs);
+    this.store.onStaleListServed = (retryInMs) => this.scheduleSessionsUpdated(retryInMs);
+    this.store.onPermissionsIndexed = (sessionId) => {
+      this.scheduleSessionsUpdated();
+      this.scheduleSessionFileUpdate(sessionId, "events.jsonl", 100);
+    };
     this.bridge = new DesktopAppBridge();
+    this.creation = new SessionCreationService(this.bridge, () => {
+      this.store.invalidateSessionsList();
+      this.scheduleSessionsUpdated();
+    }, options.creationStateDir);
     this.sdk = new CopilotSdkEngine();
     this.wan = new WanTunnelManager();
 
@@ -169,11 +329,17 @@ export class RemoteAgentServer {
 
     const reqHandler = (req: http.IncomingMessage, res: http.ServerResponse) => {
       (req.socket as MarkedSocket)[REQUEST_SEEN] = true;
+      noteRequest(req);
+      const started = performance.now();
       this.handleHttpRequest(req, res).catch((err) => {
         logEvent("warn", "request failed", { path: (req.url || "").split("?")[0], ...describeError(err) });
         if (!res.headersSent) {
           this.sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
         }
+      }).finally(() => {
+        // Identifies which request held the event loop when a stall is logged.
+        const ms = Math.round(performance.now() - started);
+        if (ms >= 1000) logEvent("warn", "slow request", { method: req.method, path: (req.url || "").split("?")[0], ms });
       });
     };
 
@@ -395,6 +561,11 @@ export class RemoteAgentServer {
             const parsed = JSON.parse(String(raw));
             if (parsed?.type === "ping") {
               ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+            } else if (parsed?.type === "watch") {
+              const sessionId = typeof parsed.sessionId === "string" ? parsed.sessionId.slice(0, 200) : "";
+              this.clientWatch.set(ws, sessionId);
+              // Catch the phone up on anything already in flight for the session it just opened.
+              if (sessionId) ws.send(JSON.stringify(this.livePayload(sessionId, true)));
             }
           } catch {}
         });
@@ -433,8 +604,31 @@ export class RemoteAgentServer {
     this.wsHeartbeatTimer.unref();
   }
 
+  /** Learns a session's enforced tool-permission mode in the background; the answer is broadcast. */
+  private refreshPermissionMode(sessionId: string): void {
+    if (!this.bridge.isConnected()) return;
+    const now = Date.now();
+    if (now - (this.permissionModeQueries.get(sessionId) ?? 0) < 30_000) return;
+    this.permissionModeQueries.set(sessionId, now);
+    void this.bridge.getSessionPermissionMode(sessionId).catch((error) => {
+      logEvent("info", "session permission mode unavailable", { sessionId, ...describeError(error) });
+    });
+  }
+
   private setupBridgeListeners(): void {
+    this.bridge.on("mode_changed", ({ sessionId, mode }: { sessionId: string; mode: SessionMode }) => {
+      this.store.invalidateSessionsList();
+      this.broadcast({ type: "session_mode_updated", sessionId, mode });
+      this.scheduleSessionsUpdated();
+    });
+    this.bridge.on(
+      "permission_mode_changed",
+      ({ sessionId, permissionMode }: { sessionId: string; permissionMode: SessionPermissionState }) => {
+        this.broadcast({ type: "session_permission_updated", sessionId, permissionMode });
+      }
+    );
     this.bridge.on("status", (status) => {
+      this.permissionModeQueries.clear();
       this.broadcast({
         type: "desktop_status",
         ...status,
@@ -444,11 +638,13 @@ export class RemoteAgentServer {
         this.modelCatalogStale = true;
         this.sessionModelCatalogs.clear();
         void this.getModelCatalog();
-      } else if (this.modelIntents.size > 0) {
+      } else if (this.modelIntents.size > 0 || this.compactingModelChoices.size > 0) {
         // A restarted app starts its sessions over, so choices waiting for a turn to end are dropped.
         this.modelIntents.clear();
+        this.compactingModelChoices.clear();
         this.afterModelChange();
       }
+      if (!(status as { connected?: boolean }).connected) this.clearAllLive();
     });
 
     this.bridge.on("workspaces_updated", () => {
@@ -458,17 +654,53 @@ export class RemoteAgentServer {
       });
     });
 
-    this.bridge.on("external_model_change", ({ sessionId }: { sessionId: string }) => {
-      // A newer choice made in the desktop app wins over one still waiting here.
-      if (this.modelIntents.delete(sessionId)) this.afterModelChange();
+    this.bridge.on("chats_updated", () => {
+      this.store.invalidateSessionsList();
+      this.scheduleSessionsUpdated();
+    });
+
+    this.bridge.on("busy_changed", () => {
+      this.store.invalidateSessionsList();
+      this.scheduleSessionsUpdated();
+    });
+
+    this.bridge.on("external_model_change", ({ sessionId, model }: { sessionId: string; model?: string }) => {
+      // A newer choice made in the desktop app wins over one still waiting here. After refusing a change
+      // the app may report the session's own model again; only another model replaces a compacting change.
+      let dropped = this.modelIntents.delete(sessionId);
+      const compacting = this.compactingModelChoices.get(sessionId);
+      if (compacting && (!model || model !== compacting.fromModel)) {
+        this.compactingModelChoices.delete(sessionId);
+        dropped = true;
+      }
+      if (dropped) this.afterModelChange();
     });
 
     this.bridge.on("catalog_changed", (raw: Record<string, unknown>) => this.onCatalogPushed(raw));
 
     this.bridge.on("session_event", ({ sessionId, event }) => {
+      if (PERMISSION_EVENT_TYPES.has(event?.type)) {
+        if (event.type === "permission.completed" && typeof event.data?.requestId === "string") {
+          this.completedPermissions.add(`${sessionId}:${event.data.requestId}`);
+          if (this.completedPermissions.size > 1000) {
+            this.completedPermissions.delete(this.completedPermissions.values().next().value!);
+          }
+        }
+        this.scheduleSessionsUpdated();
+        this.scheduleSessionFileUpdate(sessionId, "events.jsonl", 100);
+      }
       // Sub-agents report their own events; only the session's own idle means its turn has ended.
       if (event?.type === "session.idle" && !event.agentId && sessionId) {
         this.runModelIntent(sessionId);
+      }
+      // A smaller conversation may now fit the model that was waiting for it.
+      if (event?.type === "session.compaction_complete" && !event.agentId && sessionId && event.data?.success === true) {
+        this.retryCompactingModelChoice(sessionId);
+      }
+      // A change whose answer timed out has evidently been applied.
+      if (event?.type === "session.model_change" && !event.agentId && sessionId) {
+        const change = this.modelChangesInFlight.get(sessionId);
+        if (change?.expiresAt) this.endModelChange(sessionId, change, false);
       }
       if (event && event.type === "user.message" && sessionId) {
         const content = String((event.data as Record<string, unknown>)?.content || "");
@@ -480,11 +712,7 @@ export class RemoteAgentServer {
           );
         }
       }
-      this.broadcast({
-        type: "session_event",
-        sessionId,
-        event,
-      });
+      this.forwardSessionEvent(sessionId, event);
     });
 
     this.bridge.on("desktop_notification", (msg) => {
@@ -493,6 +721,23 @@ export class RemoteAgentServer {
         notification: msg,
       });
     });
+
+    this.bridge.on(
+      "session_command",
+      (command: { sessionId: string; commandName: string; phase: "started" | "complete"; outcome?: string }) => {
+        this.broadcast({ type: "session_command", ...command });
+      }
+    );
+  }
+
+  /** Forgets a message the desktop app refused and tells phones to take it off the pending list. */
+  private dropSteeringItem(sessionId: string, steeringItemId: string, error: string): void {
+    const list = this.pendingSteering.get(sessionId) || [];
+    this.pendingSteering.set(
+      sessionId,
+      list.filter((item) => item.id !== steeringItemId)
+    );
+    this.broadcast({ type: "steering_failed", sessionId, steeringItemId, error });
   }
 
   private getUiVersion(): string {
@@ -548,6 +793,11 @@ export class RemoteAgentServer {
           normalized.includes("/files/")
         ) {
           this.store.invalidateSessionCache(sessionId);
+          if (normalized.includes("/files/") || normalized === `${sessionId}/plan.md`) {
+            this.store.invalidateArtifactCache(
+              sessionId, normalized.includes("/files/transcript-images/"), path.join(stateDir, filename)
+            );
+          }
           this.scheduleSessionFileUpdate(sessionId, normalized);
         }
       });
@@ -589,16 +839,117 @@ export class RemoteAgentServer {
     }
   }
 
+  /** Sends to phones viewing this session, plus any that never declared what they view. */
+  private broadcastToWatchers(sessionId: string, payload: Record<string, unknown>, maxBuffered = Infinity): void {
+    let raw: string | null = null;
+    for (const client of this.clients) {
+      if (client.readyState !== 1) continue;
+      const watching = this.clientWatch.get(client);
+      if (watching !== undefined && watching !== sessionId) continue;
+      if ((client as unknown as { bufferedAmount?: number }).bufferedAmount! > maxBuffered) continue;
+      try {
+        client.send((raw ??= JSON.stringify(payload)));
+      } catch {
+        // Ignore send error
+      }
+    }
+  }
+
+  /**
+   * Relays one desktop event to phones. Only the events a phone acts on are sent, trimmed to small
+   * fields, and only to phones viewing that session; streaming text goes out as throttled session_live.
+   */
+  private forwardSessionEvent(sessionId: string, event: Record<string, unknown> | null | undefined): void {
+    if (!sessionId || !event) return;
+    if (this.live.apply(sessionId, event)) this.scheduleLiveBroadcast(sessionId);
+    const type = String(event.type || "");
+    if (!FORWARDED_EVENT_TYPES.has(type)) return;
+    this.broadcastToWatchers(sessionId, {
+      type: "session_event",
+      sessionId,
+      event: compactEvent(event),
+    });
+  }
+
+  private livePayload(sessionId: string, withText: boolean): Record<string, unknown> {
+    const state = this.live.get(sessionId);
+    if (!state) return { type: "session_live", sessionId, seq: this.live.seqOf(sessionId), live: null };
+    const live: Record<string, unknown> = {
+      intent: state.intent,
+      phase: state.phase,
+      updatedAt: state.updatedAt,
+      textSeq: state.textSeq,
+    };
+    if (withText) {
+      live.content = state.content;
+      live.reasoning = state.reasoning;
+    }
+    return { type: "session_live", sessionId, seq: this.live.seqOf(sessionId), live };
+  }
+
+  // At most one session_live per session every ~350ms, with a guaranteed trailing send.
+  private scheduleLiveBroadcast(sessionId: string): void {
+    if (this.liveTimers.has(sessionId)) return;
+    const sinceLast = Date.now() - (this.lastLiveSentAt.get(sessionId) || 0);
+    const delay = sinceLast >= LIVE_MIN_INTERVAL_MS ? 0 : LIVE_MIN_INTERVAL_MS - sinceLast;
+    const timer = setTimeout(() => {
+      this.liveTimers.delete(sessionId);
+      this.lastLiveSentAt.set(sessionId, Date.now());
+      const state = this.live.get(sessionId);
+      const textSeq = state?.textSeq ?? 0;
+      const withText = textSeq !== this.lastLiveTextSeq.get(sessionId);
+      this.lastLiveTextSeq.set(sessionId, textSeq);
+      if (!state) {
+        this.lastLiveSentAt.delete(sessionId);
+        this.lastLiveTextSeq.delete(sessionId);
+      }
+      this.broadcastToWatchers(sessionId, this.livePayload(sessionId, withText), LIVE_MAX_BUFFERED_BYTES);
+    }, delay);
+    timer.unref();
+    this.liveTimers.set(sessionId, timer);
+  }
+
+  private clearAllLive(): void {
+    const ids = this.live.clearAll();
+    for (const id of ids) this.scheduleLiveBroadcast(id);
+  }
+
+  // Busy flips can come in bursts across sessions; coalesce into one list refresh.
+  private scheduleSessionsUpdated(delayMs = 250): void {
+    if (this.sessionsUpdatedTimer) return;
+    this.sessionsUpdatedTimer = setTimeout(() => {
+      this.sessionsUpdatedTimer = null;
+      this.broadcast({ type: "sessions_updated", timestamp: new Date().toISOString() });
+    }, delayMs);
+    this.sessionsUpdatedTimer.unref();
+  }
+
   private sendJson(res: http.ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
     const data = JSON.stringify(body);
-    res.writeHead(status, {
+    const headers: Record<string, string | number> = {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Robots-Tag": "noindex, nofollow",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       ...extraHeaders,
-    });
+    };
+    const acceptEncoding = String((res as { req?: http.IncomingMessage }).req?.headers["accept-encoding"] || "");
+    if (data.length > 8 * 1024 && /\bgzip\b/.test(acceptEncoding) && !headers["Content-Encoding"]) {
+      // Session details run to megabytes; over a phone's WAN link that's most of the wait.
+      zlib.gzip(Buffer.from(data, "utf8"), { level: 4 }, (err, gz) => {
+        if (res.headersSent || res.destroyed) return;
+        if (err) {
+          res.writeHead(status, headers);
+          res.end(data);
+          return;
+        }
+        res.writeHead(status, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding", "Content-Length": gz.length });
+        res.end(gz);
+      });
+      return;
+    }
+    res.writeHead(status, headers);
     res.end(data);
   }
 
@@ -747,7 +1098,7 @@ export class RemoteAgentServer {
   }
 
   /**
-   * The account's model catalog, asked from the desktop app (`list_models`) and cached for a few minutes.
+   * The account's model catalog, asked from the desktop app (`list_models`) and cached briefly.
    * When the app can't be reached, the last good copy on disk and then the app's own cached list are used.
    */
   private async getModelCatalog(forceRefresh = false): Promise<ModelCatalog> {
@@ -758,24 +1109,21 @@ export class RemoteAgentServer {
       Date.now() - Date.parse(cached.fetchedAt) < MODEL_CATALOG_TTL_MS;
     if (cached && fresh && !forceRefresh) return cached;
     if (this.modelCatalogRequest) return this.modelCatalogRequest;
+    const revision = this.modelCatalogRevision;
     this.modelCatalogRequest = (async () => {
       if (this.bridge.isConnected()) {
         try {
           const raw = await this.bridge.listModels();
-          const catalog = normalizeDesktopCatalog(raw, "desktop");
-          if (catalog.models.length > 0) {
-            this.modelCatalog = catalog;
-            this.modelCatalogStale = false;
-            this.saveModelCatalog(raw);
-            return catalog;
-          }
+          if (revision !== this.modelCatalogRevision && this.modelCatalog) return this.modelCatalog;
+          if (!Array.isArray(raw.models)) throw new Error("The desktop returned no model catalog.");
+          this.onCatalogPushed({ ...raw, type: "models_list" });
+          if (this.modelCatalog) return this.modelCatalog;
         } catch (err) {
           logEvent("warn", "model catalog request failed", describeError(err));
         }
       }
       const fallback = this.modelCatalog ?? this.loadSavedModelCatalog() ?? this.appStateModelCatalog();
-      this.modelCatalog = fallback;
-      return fallback;
+      return { ...fallback, source: fallback.source === "desktop" ? "cache" : fallback.source, stale: true };
     })().finally(() => {
       this.modelCatalogRequest = null;
     });
@@ -826,22 +1174,41 @@ export class RemoteAgentServer {
   private async getSessionModelCatalog(
     sessionId: string,
     forceRefresh = false,
-    refreshAccount = forceRefresh
+    refreshAccount = forceRefresh,
+    retryOnCatalogChange = true
   ): Promise<ModelCatalog> {
     const account = await this.getModelCatalog(refreshAccount);
     const cached = this.sessionModelCatalogs.get(sessionId);
+    if (!this.bridge.isConnected()) {
+      return cached ? { ...cached.catalog, source: "cache", stale: true } : { ...account, autoTiers: [], sessionId, stale: true };
+    }
     if (cached && !forceRefresh && Date.now() < cached.expiresAt) return cached.catalog;
-    if (!this.bridge.isConnected()) return { ...account, autoTiers: [], sessionId };
+    const revision = this.modelCatalogRevision;
     try {
       const raw = await this.bridge.listSessionModels(sessionId);
-      return this.cacheSessionModelCatalog(sessionId, applySessionModels(account, raw, sessionId), SESSION_MODEL_CATALOG_TTL_MS);
+      const pushed = this.sessionModelCatalogs.get(sessionId);
+      if (pushed && pushed !== cached) return pushed.catalog;
+      if (revision !== this.modelCatalogRevision && retryOnCatalogChange) {
+        return this.getSessionModelCatalog(sessionId, true, false, false);
+      }
+      if (!Array.isArray(raw.models)) throw new Error("The desktop returned no session model catalog.");
+      const latestAccount = revision === this.modelCatalogRevision ? account : (this.modelCatalog ?? account);
+      return this.cacheSessionModelCatalog(
+        sessionId, applySessionModels(latestAccount, raw, sessionId), SESSION_MODEL_CATALOG_TTL_MS
+      );
     } catch (err) {
+      const pushed = this.sessionModelCatalogs.get(sessionId);
+      if (pushed && pushed !== cached) return pushed.catalog;
       const message = err instanceof Error ? err.message : String(err);
-      const catalog: ModelCatalog = { ...account, autoTiers: [], sessionId };
-      // The app's wording for a session whose runtime isn't loaded right now.
-      if (/after the cloud session is connected/i.test(message) && account.autoTiers.length > 0) {
-        catalog.autoTiers = account.autoTiers;
-        catalog.autoTiersUnverified = true;
+      const catalog: ModelCatalog = { ...account, autoTiers: [], sessionId, stale: true };
+      // The app's wording for a session whose runtime isn't loaded right now. That's a known state, not a
+      // failure: the account's fresh catalog applies, and Auto levels are confirmed by loading the session.
+      if (/after the cloud session is connected/i.test(message)) {
+        catalog.stale = account.stale;
+        if (account.autoTiers.length > 0) {
+          catalog.autoTiers = account.autoTiers;
+          catalog.autoTiersUnverified = true;
+        }
       } else {
         logEvent("info", "session model list unavailable", { sessionId, error: message });
       }
@@ -855,7 +1222,7 @@ export class RemoteAgentServer {
    * (an unconfirmed model change); other load failures leave plain Auto only.
    */
   private async getVerifiedSessionModelCatalog(sessionId: string): Promise<ModelCatalog> {
-    let catalog = await this.getSessionModelCatalog(sessionId, true, false);
+    let catalog = await this.getSessionModelCatalog(sessionId, true);
     if (!catalog.autoTiersUnverified) return catalog;
     // Bounded well inside the phone's request timeout.
     const deadline = Date.now() + 25_000;
@@ -890,26 +1257,27 @@ export class RemoteAgentServer {
    * replaces the cached copy, and phones are told to reload their pickers when anything differs.
    */
   private onCatalogPushed(raw: Record<string, unknown>): void {
+    if (!Array.isArray(raw.models)) return;
     const signature = (c: ModelCatalog | null | undefined) =>
       c ? JSON.stringify([c.models, c.autoTiers, c.defaultAutoTier]) : "";
     const notify = (sessionId?: string) =>
       this.broadcast({ type: "models_updated", sessionId, timestamp: new Date().toISOString() });
     if (raw.type === "models_list") {
       const catalog = normalizeDesktopCatalog(raw, "desktop");
-      if (catalog.models.length === 0) return;
       const changed = signature(this.modelCatalog) !== signature(catalog);
       this.modelCatalog = catalog;
       this.modelCatalogStale = false;
       if (!changed) return;
+      this.modelCatalogRevision += 1;
       this.saveModelCatalog(raw);
       this.sessionModelCatalogs.clear();
       notify();
       return;
     }
     const sessionId = typeof raw.session_id === "string" ? raw.session_id : "";
-    if (!sessionId || !this.modelCatalog) return;
+    if (!sessionId) return;
     const previous = this.sessionModelCatalogs.get(sessionId)?.catalog;
-    const catalog = applySessionModels(this.modelCatalog, raw, sessionId);
+    const catalog = applySessionModels(this.modelCatalog ?? this.appStateModelCatalog(), raw, sessionId);
     this.cacheSessionModelCatalog(sessionId, catalog, SESSION_MODEL_CATALOG_TTL_MS);
     if (signature(previous) !== signature(catalog)) notify(sessionId);
   }
@@ -932,43 +1300,227 @@ export class RemoteAgentServer {
   }
 
   /** A choice still waiting for the session's turn to end, if any. */
-  private activeModelIntent(sessionId: string): (ModelSelection & { model: string }) | undefined {
+  private activeModelIntent(sessionId: string) {
     const intent = this.modelIntents.get(sessionId);
     if (intent && Date.now() > intent.expiresAt) this.modelIntents.delete(sessionId);
-    return this.modelIntents.get(sessionId)?.selection;
+    return this.modelIntents.get(sessionId);
   }
 
-  /** What the session will run next: a held choice, a change the app is holding, or what it runs now. */
-  private currentModelChoice(sessionId: string): ModelSelection | null {
-    return this.activeModelIntent(sessionId) ?? this.bridge.getQueuedSelection(sessionId) ?? this.appliedModelSelection(sessionId);
+  /** A change waiting for the session's next message to compact the conversation, if any. */
+  private compactingModelChoice(sessionId: string) {
+    const choice = this.compactingModelChoices.get(sessionId);
+    if (choice && Date.now() > choice.expiresAt) this.compactingModelChoices.delete(sessionId);
+    return this.compactingModelChoices.get(sessionId);
+  }
+
+  /**
+   * What the session will run next: a held choice, one waiting to compact the conversation, one the app is
+   * still working on, a change the app is holding, or what it runs now.
+   */
+  private currentModelChoice(sessionId: string): ModelSelection | AppliedModelSelection | null {
+    return (
+      this.activeModelIntent(sessionId)?.selection ??
+      this.compactingModelChoice(sessionId)?.selection ??
+      this.modelChangeInFlight(sessionId)?.selection ??
+      this.bridge.getQueuedSelection(sessionId) ??
+      this.appliedModelSelection(sessionId)
+    );
+  }
+
+  /** A change the desktop app is still working on (e.g. compacting the conversation for it), if any. */
+  private modelChangeInFlight(sessionId: string) {
+    const change = this.modelChangesInFlight.get(sessionId);
+    if (change?.expiresAt && Date.now() > change.expiresAt) this.modelChangesInFlight.delete(sessionId);
+    return this.modelChangesInFlight.get(sessionId);
+  }
+
+  private beginModelChange(sessionId: string, selection: ModelSelection & { model: string }, compacting = false) {
+    const change: { selection: ModelSelection & { model: string }; compacting: boolean; expiresAt?: number } = {
+      selection,
+      compacting,
+    };
+    this.modelChangesInFlight.set(sessionId, change);
+    return change;
+  }
+
+  /**
+   * Ends a change once the app has answered. An answer that timed out leaves the app possibly still at
+   * work, so it keeps counting until the session reports a model change. A choice held meanwhile runs next.
+   */
+  private endModelChange(sessionId: string, change: { expiresAt?: number }, timedOut: boolean): void {
+    if (this.modelChangesInFlight.get(sessionId) !== change) return;
+    if (timedOut) {
+      change.expiresAt = Date.now() + UNANSWERED_MODEL_CHANGE_MS;
+      return;
+    }
+    this.modelChangesInFlight.delete(sessionId);
+    if (this.modelIntents.has(sessionId)) setImmediate(() => this.runModelIntent(sessionId));
+  }
+
+  /**
+   * Sends a change waiting for compaction just before the session's next message, as the desktop picker
+   * does: the app compacts the conversation, changes the model, then runs the message. Sent at once, so it
+   * reaches the app ahead of the message; its answer can take minutes and is reported when it comes.
+   * Returns whether it was sent.
+   */
+  private startCompactingModelChange(sessionId: string): boolean {
+    const choice = this.compactingModelChoice(sessionId);
+    if (!choice || this.modelChangeInFlight(sessionId)) return false;
+    this.compactingModelChoices.delete(sessionId);
+    const { selection, catalog } = choice;
+    logEvent("info", "compacting conversation for model change", { sessionId, model: selection.model });
+    const change = this.beginModelChange(sessionId, selection, true);
+    let timedOut = false;
+    let notice: { message: string; applied: boolean } | null = null;
+    this.bridge
+      .setSessionModel(sessionId, selection, {
+        providerId: catalogProviderId(catalog, selection.model),
+        compactConversation: true,
+        timeoutMs: MODEL_SWITCH_TIMEOUT_MS,
+      })
+      .then((outcome) => {
+        logEvent("info", "model changed after compaction", { sessionId, model: outcome.model, queued: outcome.queued });
+        const name = catalog.models.find((m) => m.id === selection.model)?.name || selection.model;
+        notice = outcome.queued
+          ? { message: `The conversation was compacted. ${name} takes over when the current turn ends.`, applied: false }
+          : { message: `The conversation was compacted, and ${name} now runs this session.`, applied: true };
+      })
+      .catch((err) => {
+        if (isDesktopTimeout(err)) {
+          timedOut = true;
+          logEvent("warn", "compacting model change unconfirmed", { sessionId, model: selection.model });
+          return;
+        }
+        const [, body] = describeModelSwitchError(sessionId, selection.model, err);
+        this.broadcast({ type: "model_switch_failed", sessionId, error: nameModelsIn(body.error, catalog) });
+      })
+      .finally(() => {
+        this.endModelChange(sessionId, change, timedOut);
+        if (notice) this.broadcast({ type: "model_switch_notice", sessionId, ...notice });
+        this.afterModelChange();
+      });
+    return true;
+  }
+
+  /**
+   * After the conversation was compacted (e.g. with /compact), tries a change that was waiting for that
+   * again: it applies now if the conversation fits, and keeps waiting if it still doesn't.
+   */
+  private retryCompactingModelChoice(sessionId: string): void {
+    const choice = this.compactingModelChoice(sessionId);
+    if (!choice) return;
+    this.compactingModelChoices.delete(sessionId);
+    const { selection } = choice;
+    let catalog = choice.catalog;
+    void (async () => {
+      catalog = await this.getSessionModelCatalog(sessionId, true).catch(() => choice.catalog);
+      return this.applyModelSelection(sessionId, selection, catalog);
+    })()
+      .then((outcome) => {
+        const name = catalog.models.find((m) => m.id === selection.model)?.name || selection.model;
+        logEvent("info", "model change retried after compaction", {
+          sessionId, model: selection.model, queued: outcome.queued, stillTooLarge: Boolean(outcome.compactsConversation),
+        });
+        const message = outcome.compactsConversation
+          ? `The conversation is still too large for ${name}. ${outcome.notes.join(" ")}`
+          : outcome.queued
+            ? `The conversation was compacted. ${name} takes over when the current turn ends.`
+            : `The conversation was compacted, and ${name} now runs this session.`;
+        this.broadcast({ type: "model_switch_notice", sessionId, message, applied: !outcome.queued });
+      })
+      .catch((err) => {
+        const [, body] = describeModelSwitchError(sessionId, selection.model, err);
+        this.broadcast({ type: "model_switch_failed", sessionId, error: nameModelsIn(body.error, catalog) });
+      })
+      .finally(() => this.afterModelChange());
+  }
+
+  /** The session's slash commands the phone offers, cached briefly since the menu asks often. */
+  private async getSessionCommands(sessionId: string, refresh = false): Promise<SessionCommandInfo[]> {
+    const cached = this.sessionCommands.get(sessionId);
+    if (!refresh && cached && cached.expiresAt > Date.now()) return cached.commands;
+    const running = this.sessionCommandRequests.get(sessionId);
+    if (running) return running;
+    const request = this.listLiveSessionCommands(sessionId)
+      .then((listed) => {
+        const commands = listed.filter((command) => command.kind === "skill" || PHONE_SESSION_COMMANDS.has(command.name));
+        this.sessionCommands.set(sessionId, { commands, expiresAt: Date.now() + SESSION_COMMANDS_TTL_MS });
+        if (this.sessionCommands.size > 200) this.sessionCommands.delete(this.sessionCommands.keys().next().value!);
+        return commands;
+      })
+      .finally(() => this.sessionCommandRequests.delete(sessionId));
+    this.sessionCommandRequests.set(sessionId, request);
+    return request;
+  }
+
+  /**
+   * The app lists commands only for a loaded session, so an unloaded one is loaded first, as opening it in
+   * the desktop app would, and asked again until its runtime answers.
+   */
+  private async listLiveSessionCommands(sessionId: string): Promise<SessionCommandInfo[]> {
+    try {
+      return await this.bridge.listSessionCommands(sessionId);
+    } catch (err) {
+      if (!(err instanceof SessionNotLive)) throw err;
+    }
+    await this.bridge.resumeSession(sessionId);
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      try {
+        return await this.bridge.listSessionCommands(sessionId);
+      } catch (err) {
+        if (!(err instanceof SessionNotLive) || Date.now() > deadline) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 750));
+      }
+    }
+  }
+
+  /**
+   * Why the session's commands couldn't be listed. A session waiting for a permission answer (such as the
+   * one an extension asks for as the session loads) doesn't list its commands until it gets one.
+   */
+  private async sessionCommandsError(sessionId: string, err: unknown): Promise<[number, { error: string }]> {
+    // The session may have raised the request moments ago, as it loaded, so read the log's latest events.
+    const requests = await this.store.getFreshSessionPermissions(sessionId)
+      .catch(() => this.store.getSessionPermissions(sessionId, true));
+    const waiting = requests.some((request) => !this.completedPermissions.has(`${sessionId}:${request.requestId}`));
+    if (waiting) {
+      return [409, { error: "This session is waiting for you to answer a permission request. Answer it, then try again." }];
+    }
+    return [502, { error: err instanceof Error ? err.message : String(err) }];
   }
 
   /**
    * Whether the session is mid-turn. Its own turn events are exact; before one has been seen (e.g. after
-   * a restart mid-turn), the session list's running state stands in.
+   * a restart mid-turn), the session list's running state stands in. That state also counts recent log
+   * writes, which a new session makes before its first message, so a session without turns is idle.
    */
   private isSessionBusy(sessionId: string): boolean {
     const known = this.bridge.isSessionBusy(sessionId);
     if (known !== undefined) return known;
-    return Boolean(this.store.listSessions(this.bridge.getLiveWorkspaces()).find((s) => s.id === sessionId)?.isRunning);
+    const summary = this.store.listSessions(this.bridge.getLiveWorkspaces()).find((s) => s.id === sessionId);
+    if (!summary?.isRunning) return false;
+    return this.store.getSessionConversationAndArtifacts(sessionId, summary.cwd).turns.length > 0;
   }
 
   /**
    * The selection the session runs: its persisted selection in data.db, with the runtime's own record
    * filling in sessions that never changed model, and the Auto level (known only to the bridge and the
-   * event log). Null when the session is unknown. data.db already shows changes the app is holding for
-   * the end of a turn, so this is only trustworthy while nothing is queued.
+   * event log). Null when the session is unknown; `unset` before a new session has applied a model.
+   * data.db already shows changes the app is holding for the end of a turn, so this is only trustworthy
+   * while nothing is queued.
    */
-  private appliedModelSelection(sessionId: string, maxStaleMs = 0): ModelSelection | null {
+  private appliedModelSelection(sessionId: string, maxStaleMs = 0): AppliedModelSelection | null {
     const row = this.store.getSessionModelConfig(sessionId);
     const recorded = this.store.getRecordedModelState(sessionId, maxStaleMs);
     const model = row?.model ?? recorded.model;
-    if (!model) return null;
+    if (!model) return row ? { model: "auto", contextTier: "default", unset: true } : null;
     const fromRow = Boolean(row?.model);
-    const selection: ModelSelection = {
+    const selection: AppliedModelSelection = {
       model,
       reasoningEffort: fromRow ? row?.reasoningEffort : recorded.reasoningEffort,
-      contextTier: (fromRow ? row?.contextTier : recorded.contextTier) === "long_context" ? "long_context" : "default",
+      contextTier: (fromRow ? row?.contextTier : recorded.contextTier) || "default",
+      currentTokens: row?.currentTokens,
     };
     if (model === "auto") {
       selection.reasoningEffort = undefined;
@@ -988,31 +1540,39 @@ export class RemoteAgentServer {
     sessionId: string,
     sel: ModelSelection & { model: string },
     catalog: ModelCatalog
-  ): Promise<{ selection: ModelSelection; queued: boolean; notes: string[] }> {
+  ): Promise<{ selection: ModelSelection; queued: boolean; notes: string[]; compactsConversation?: true }> {
     const hold = () => {
       this.modelIntents.set(sessionId, { selection: sel, expiresAt: Date.now() + MODEL_INTENT_TTL_MS });
       this.watchModelIntents();
       return { selection: sel, queued: true, notes: [] as string[] };
     };
-    if (this.activeModelIntent(sessionId) || this.bridge.getQueuedSelection(sessionId) || this.isSessionBusy(sessionId)) {
+    if (
+      this.activeModelIntent(sessionId) ||
+      this.modelChangeInFlight(sessionId) ||
+      this.bridge.getQueuedSelection(sessionId) ||
+      this.isSessionBusy(sessionId)
+    ) {
       return hold();
     }
     const applied = this.appliedModelSelection(sessionId);
     if (!applied?.model) {
       throw new ModelChangeRefused("The desktop Copilot app has no model recorded for this session.", 404);
     }
+    // Nothing is applied before a new session's first turn (no Auto level, no long context), so the
+    // choice needs no staging and is sent even when it matches the Auto shown until then.
+    const fresh = applied.unset === true;
     // data.db changes when a change is queued and the event log when the runtime applies it; if either
     // says long context (or Auto), treat it as on.
     const runtime = this.store.getRecordedModelState(sessionId);
-    const longContextOn = applied.contextTier === "long_context" || runtime.contextTier === "long_context";
-    const onAuto = applied.model === "auto" || runtime.model === "auto";
+    const longContextOn = !fresh && [applied.contextTier, runtime.contextTier].some((tier) => tier && tier !== "default");
+    const onAuto = !fresh && (applied.model === "auto" || runtime.model === "auto");
     const notes: string[] = [];
     const runtimeAgrees =
       (!runtime.model || runtime.model === applied.model) &&
       (!runtime.contextTier || runtime.contextTier === applied.contextTier);
     // E.g. a held change cancelled by choosing the current model again: nothing to send. (Auto levels are
     // re-sent, since a remembered level can be stale and re-sending one is harmless.)
-    if (sel.model !== "auto" && sameModelSelection(applied, sel) && runtimeAgrees) {
+    if (!fresh && sel.model !== "auto" && sameModelSelection(applied, sel) && runtimeAgrees) {
       return { selection: applied, queued: false, notes };
     }
     let firstStep: (ModelSelection & { model: string }) | null = null;
@@ -1032,14 +1592,50 @@ export class RemoteAgentServer {
       }
       firstStep = { ...reset.selection, contextTier: "default" };
       notes.push("Long context was turned off first, since Auto doesn't use it.");
-    } else if (sel.model !== "auto" && onAuto && sel.contextTier === "long_context") {
+    } else if (sel.model !== "auto" && onAuto && sel.contextTier && sel.contextTier !== "default") {
       firstStep = { ...sel, contextTier: "default" };
     }
-    if (firstStep) {
-      const first = await this.bridge.setSessionModel(sessionId, firstStep);
-      if (first.queued) return hold();
+    // Models are sent as the desktop picker sends them, naming a custom provider's model by provider.
+    let fromModel = applied.model;
+    let sending = { step: sel, fromModel };
+    const send = (step: ModelSelection & { model: string }) => {
+      sending = { step, fromModel };
+      fromModel = step.model;
+      return this.bridge.setSessionModel(sessionId, step, {
+        providerId: catalogProviderId(catalog, step.model),
+        timeoutMs: MODEL_SWITCH_TIMEOUT_MS,
+      });
+    };
+    let result: Awaited<ReturnType<DesktopAppBridge["setSessionModel"]>>;
+    const change = this.beginModelChange(sessionId, sel);
+    try {
+      if (firstStep) {
+        const first = await send(firstStep);
+        if (first.queued) return hold();
+      }
+      result = await send(sel);
+    } catch (err) {
+      if (err instanceof ModelChangeNeedsCompaction) {
+        // As in the desktop picker: the change waits for the next message, which compacts first.
+        const { step } = sending;
+        this.compactingModelChoices.set(sessionId, {
+          selection: step,
+          fromModel: sending.fromModel,
+          catalog,
+          expiresAt: Date.now() + MODEL_INTENT_TTL_MS,
+        });
+        logEvent("info", "model change waits for compaction", { sessionId, model: step.model, reason: err.message });
+        const name = catalog.models.find((m) => m.id === step.model)?.name || step.model;
+        const why = nameModelsIn(err.message, catalog).replace(/\s*Use \/compact\b[\s\S]*$/i, "").trim();
+        notes.push(...(why ? [why] : []), `Send /compact (or your next message compacts it first), then ${name} takes over.`);
+        return { selection: step, queued: true, notes, compactsConversation: true };
+      }
+      if (err instanceof Error && !(err instanceof ModelChangeRefused)) err.message = nameModelsIn(err.message, catalog);
+      throw err;
+    } finally {
+      // The request already covered the entire unanswered-change window. Don't suppress a fresh retry.
+      this.endModelChange(sessionId, change, false);
     }
-    const result = await this.bridge.setSessionModel(sessionId, sel);
     if (result.notice) notes.push(result.notice);
     return {
       selection: {
@@ -1055,18 +1651,33 @@ export class RemoteAgentServer {
 
   /** Applies the session's held choice once it is idle; otherwise keeps holding it. */
   private runModelIntent(sessionId: string): void {
-    const intent = this.activeModelIntent(sessionId);
-    if (!intent || !this.bridge.isConnected()) return;
-    if (this.bridge.getQueuedSelection(sessionId) || this.isSessionBusy(sessionId)) return;
-    this.modelIntents.delete(sessionId);
+    const held = this.activeModelIntent(sessionId);
+    if (!held || held.checking || !this.bridge.isConnected()) return;
+    if (this.modelChangeInFlight(sessionId) || this.bridge.getQueuedSelection(sessionId) || this.isSessionBusy(sessionId)) return;
+    // Keep the pending choice visible across the asynchronous capability check after Stop.
+    held.checking = true;
+    const intent = held.selection;
     void (async () => {
-      const catalog = await this.getSessionModelCatalog(sessionId);
-      return this.applyModelSelection(sessionId, intent, catalog);
+      const catalog = intent.model === "auto"
+        ? await this.getVerifiedSessionModelCatalog(sessionId)
+        : await this.getSessionModelCatalog(sessionId, true);
+      if (this.modelIntents.get(sessionId) !== held) return;
+      this.modelIntents.delete(sessionId);
+      const resolved = resolveModelSelection(catalog, this.appliedModelSelection(sessionId) ?? {}, intent);
+      if (!resolved.ok) throw new ModelChangeRefused(resolved.error);
+      return this.applyModelSelection(sessionId, resolved.selection, catalog);
     })()
-      .then((outcome) =>
-        logEvent("info", "pending model change applied", { sessionId, model: intent.model, queued: outcome.queued })
-      )
+      .then((outcome) => {
+        if (!outcome) return;
+        logEvent("info", "pending model change applied", { sessionId, model: intent.model, queued: outcome.queued });
+        if (outcome.compactsConversation) {
+          this.broadcast({ type: "model_switch_notice", sessionId, message: outcome.notes.join(" ") });
+        } else if (!outcome.queued) {
+          this.broadcast({ type: "model_switch_notice", sessionId, applied: true, message: "Queued model change applied." });
+        }
+      })
       .catch((err) => {
+        if (this.modelIntents.get(sessionId) === held) this.modelIntents.delete(sessionId);
         const [, body] = describeModelSwitchError(sessionId, intent.model, err);
         this.broadcast({ type: "model_switch_failed", sessionId, error: body.error });
       })
@@ -1452,6 +2063,7 @@ export class RemoteAgentServer {
         const body = await this.readJsonBody<{
           pinnedSessionIds?: string[];
           sessionOrderIds?: string[];
+          collapsedParentIds?: string[];
           groupBy?: "project" | "flat" | "status";
           sortBy?: "custom" | "recent" | "title";
         }>(req, 64 * 1024);
@@ -1488,6 +2100,10 @@ export class RemoteAgentServer {
           if (req.headers["content-type"]) {
             headers["Content-Type"] = String(req.headers["content-type"]);
           }
+          for (const name of ["range", "if-range"]) {
+            if (req.headers[name]) headers[name] = String(req.headers[name]);
+          }
+          headers["Accept-Encoding"] = "identity";
 
           let rawBody: Buffer | undefined;
           if (method !== "GET" && method !== "HEAD") {
@@ -1498,21 +2114,30 @@ export class RemoteAgentServer {
             rawBody = Buffer.concat(chunks);
           }
 
+          const abort = new AbortController();
+          res.on("close", () => abort.abort());
           const upstreamRes = await fetch(targetUrl, {
             method,
             headers,
             body: rawBody ? (rawBody as any) : undefined,
+            signal: abort.signal,
           });
 
           const contentType = upstreamRes.headers.get("content-type") || "application/json";
-          const buf = Buffer.from(await upstreamRes.arrayBuffer());
-          res.writeHead(upstreamRes.status, {
+          const responseHeaders: Record<string, string> = {
             "Content-Type": contentType,
-            "Content-Length": buf.length,
             "Cache-Control": "no-cache",
-          });
-          res.end(buf);
+          };
+          for (const name of ["content-length", "accept-ranges", "content-range", "content-disposition", "content-security-policy", "x-content-type-options", "referrer-policy"]) {
+            const value = upstreamRes.headers.get(name);
+            if (value) responseHeaders[name] = value;
+          }
+          res.writeHead(upstreamRes.status, responseHeaders);
+          if (upstreamRes.body && method !== "HEAD") {
+            await pipeline(Readable.fromWeb(upstreamRes.body), res);
+          } else res.end();
         } catch (err) {
+          if (res.headersSent || res.destroyed) { res.destroy(); return; }
           this.sendJson(res, 502, {
             error: `Failed to reach peer desktop '${peer.name}' at ${baseTarget}: ${err instanceof Error ? err.message : String(err)}`,
           });
@@ -1528,6 +2153,22 @@ export class RemoteAgentServer {
         }
         const result = this.store.launchDesktopApp(body.app);
         this.sendJson(res, result.ok ? 200 : 404, result);
+        return;
+      }
+
+      if (pathname === "/api/desktop-preview" && method === "GET") {
+        const pid = this.bridge.getPid();
+        if (!this.bridge.isConnected() || !pid) {
+          this.sendJson(res, 503, { error: "The Copilot Desktop app is not connected." });
+          return;
+        }
+        try {
+          const image = await this.desktopPreview.capture(pid, path.join(RELEASES_DIR, "desktop-app", "RemoteAgentDesktop.exe"));
+          res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": image.length, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+          res.end(image);
+        } catch (error) {
+          this.sendJson(res, 503, { error: error instanceof Error ? error.message : "Desktop capture failed." });
+        }
         return;
       }
 
@@ -1633,8 +2274,46 @@ export class RemoteAgentServer {
       }
 
       if (pathname === "/api/sessions" && method === "GET") {
-        const sessions = this.store.listSessions(this.bridge.getLiveWorkspaces());
+        const sessions = this.store.listSessions(this.bridge.getLiveWorkspaces()).map((session) => {
+          const pendingPermissions = this.store.getSessionPermissions(session.id, true)
+            .filter((request) => !this.completedPermissions.has(`${session.id}:${request.requestId}`))
+            .map(withPermissionOptions);
+          const isRunning = this.bridge.isSessionBusy(session.id) ?? session.isRunning;
+          return { ...session, isRunning, activityStatus: isRunning ? "busy" : "idle",
+            mode: this.bridge.getSessionMode(session.id) ?? session.mode,
+            permissionMode: this.bridge.getSessionPermissionState(session.id) ?? null,
+            awaitingPermission: pendingPermissions[0] || null, pendingPermissions };
+        });
         this.sendJson(res, 200, { sessions });
+        return;
+      }
+
+      if (pathname === "/api/creation-options" && method === "GET") {
+        if (!this.bridge.isConnected()) {
+          this.sendJson(res, 503, { error: "Open GitHub Copilot on the selected desktop before creating a session." });
+          return;
+        }
+        const [projects, storagePath] = await Promise.all([this.bridge.listProjects(), this.bridge.getStorageLocation()]);
+        this.sendJson(res, 200, { projects, storagePath, accounts: this.store.getGitHubAccounts() });
+        return;
+      }
+
+      const creationMatch = pathname.match(/^\/api\/session-creations(?:\/([^/]+))?$/);
+      if (creationMatch && (method === "GET" || method === "POST")) {
+        try {
+          if (method === "POST" && !creationMatch[1]) {
+            const operation = this.creation.start(await this.readJsonBody(req, 16 * 1024));
+            this.sendJson(res, operation.status === "running" ? 202 : 200, { operation });
+          } else if (method === "GET" && creationMatch[1]) {
+            const operation = this.creation.get(decodeURIComponent(creationMatch[1]));
+            this.sendJson(res, operation ? 200 : 404, operation ? { operation } : { error: "Creation request not found." });
+          } else {
+            this.sendJson(res, 405, { error: "Unsupported creation request." });
+          }
+        } catch (error) {
+          if (!(error instanceof CreationError)) throw error;
+          this.sendJson(res, error.status, { error: error.message });
+        }
         return;
       }
 
@@ -1645,7 +2324,8 @@ export class RemoteAgentServer {
 
         if (!subRoute && method === "GET") {
           const allSessions = this.store.listSessions(this.bridge.getLiveWorkspaces());
-          const summary = allSessions.find((s) => s.id === sessionId) || {
+          const listed = allSessions.find((s) => s.id === sessionId);
+          const summary = listed ? { ...listed } : {
             id: sessionId,
             workspaceId: sessionId,
             title: `Session ${sessionId.slice(0, 8)}`,
@@ -1660,10 +2340,16 @@ export class RemoteAgentServer {
             counts: { turns: 0, artifacts: 0, images: 0, models3d: 0, todos: 0, todosDone: 0 },
           };
 
+          summary.isRunning = this.bridge.isSessionBusy(sessionId) ?? summary.isRunning;
+          summary.activityStatus = summary.isRunning ? "busy" : "idle";
+          summary.mode = this.bridge.getSessionMode(sessionId) ?? summary.mode;
+          summary.permissionMode = this.bridge.getSessionPermissionState(sessionId) ?? null;
+          if (!summary.permissionMode) this.refreshPermissionMode(sessionId);
           const details = this.store.getSessionConversationAndArtifacts(sessionId, summary.cwd);
           const todos = this.store.getSessionTodos(sessionId);
           const reviews = this.store.listReviewComments(sessionId);
-          const streaming = this.bridge.getStreamingState(sessionId);
+          const streaming = this.live.get(sessionId);
+          const liveSeq = this.live.seqOf(sessionId);
 
           // Reconcile pending steering messages against admitted user turns in events.jsonl
           const userTurns = details.turns.filter((t) => t.role === "user");
@@ -1696,14 +2382,17 @@ export class RemoteAgentServer {
             !this.resolvedRequestIds.has(details.awaitingPlanApproval.requestId)
               ? details.awaitingPlanApproval
               : null;
-          summary.awaitingPermission = details.awaitingPermission;
+          summary.pendingPermissions = this.store.getSessionPermissions(sessionId)
+            .filter((request) => !this.completedPermissions.has(`${sessionId}:${request.requestId}`))
+            .map(withPermissionOptions);
+          summary.awaitingPermission = summary.pendingPermissions[0] || null;
           // Sessions without a listed model (never switched, or older than the list) use what the
           // runtime recorded; "auto" can be a real selection, so listed models are kept. The event log is
           // only read when needed, and display may reuse a recent read since busy logs change constantly.
           const liveTier = summary.model === "auto" ? this.bridge.getSessionAutoTier(sessionId) : undefined;
           if (summary.modelUnset || (summary.model === "auto" && !liveTier)) {
             const applied = this.appliedModelSelection(sessionId, 15_000);
-            if (summary.modelUnset && applied?.model) {
+            if (summary.modelUnset && applied?.model && !applied.unset) {
               summary.model = applied.model;
               summary.reasoningEffort = applied.reasoningEffort;
               summary.contextTier = applied.contextTier;
@@ -1714,8 +2403,16 @@ export class RemoteAgentServer {
           } else if (liveTier) {
             summary.autoTier = liveTier;
           }
-          // The newest choice still waiting for the session's turn to end is what it runs next.
-          const pendingModel = this.activeModelIntent(sessionId) ?? this.bridge.getQueuedSelection(sessionId);
+          // The newest choice still waiting for the session's turn to end (or its next message) is what it runs
+          // next, as is one the app is compacting the conversation for.
+          const compacting = this.compactingModelChoice(sessionId);
+          const inFlight = this.modelChangeInFlight(sessionId);
+          const intent = this.activeModelIntent(sessionId);
+          const pendingModel =
+            (intent?.checking ? { ...intent.selection, switching: true } : intent?.selection) ??
+            (compacting ? { ...compacting.selection, compactsConversation: true } : undefined) ??
+            (inFlight ? { ...inFlight.selection, ...(inFlight.compacting ? { compacting: true } : { switching: true }) } : undefined) ??
+            this.bridge.getQueuedSelection(sessionId);
           if (pendingModel) summary.pendingModel = pendingModel;
           if (details.sessionCwd && !summary.cwd) {
             summary.cwd = details.sessionCwd;
@@ -1735,11 +2432,13 @@ export class RemoteAgentServer {
             session: summary,
             turns: details.turns,
             artifacts: details.artifacts,
+            ...this.store.getSessionPanels(sessionId, summary.cwd || details.sessionCwd, details.canvases),
             subAgents: details.subAgents,
             detachedShells: details.detachedShells,
             todos,
             reviews,
             streaming,
+            liveSeq,
             pendingSteering: currentSteering,
           });
           return;
@@ -1754,57 +2453,31 @@ export class RemoteAgentServer {
           return;
         }
 
-        if (subRoute === "artifact" && method === "GET") {
+        if (subRoute === "artifact" && (method === "GET" || method === "HEAD")) {
           const targetPath = parsedUrl.searchParams.get("path") || "";
-          const allowedPath = this.store.resolveAllowedArtifactPath(sessionId, targetPath);
+          let allowedPath = this.store.resolveAllowedArtifactPath(sessionId, targetPath);
+          const relative = parsedUrl.searchParams.get("relative");
+          if (allowedPath && relative) {
+            const directory = path.dirname(allowedPath);
+            const candidate = path.resolve(directory, relative);
+            const resolved = pathInside(directory, candidate) ? this.store.resolveAllowedArtifactPath(sessionId, candidate) : null;
+            allowedPath = resolved && pathInside(directory, resolved) ? resolved : null;
+          }
           if (!allowedPath) {
             this.sendJson(res, 404, { error: "Artifact not found or outside allowed workspace paths" });
             return;
           }
 
-          const stat = fs.statSync(allowedPath);
-          const ext = path.extname(allowedPath).toLowerCase();
-          const mimeMap: Record<string, string> = {
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".webp": "image/webp",
-            ".gif": "image/gif",
-            ".svg": "image/svg+xml",
-            ".bmp": "image/bmp",
-            ".stl": "model/stl",
-            ".obj": "model/obj",
-            ".apk": "application/vnd.android.package-archive",
-            ".exe": "application/vnd.microsoft.portable-executable",
-            ".zip": "application/zip",
-            ".pdf": "application/pdf",
-            ".md": "text/markdown; charset=utf-8",
-            ".json": "application/json; charset=utf-8",
-            ".txt": "text/plain; charset=utf-8",
-            ".log": "text/plain; charset=utf-8",
-            ".csv": "text/csv; charset=utf-8",
-            ".py": "text/plain; charset=utf-8",
-            ".ts": "text/plain; charset=utf-8",
-            ".js": "text/plain; charset=utf-8",
-            ".patch": "text/plain; charset=utf-8",
-          };
-          const contentType = mimeMap[ext] || "application/octet-stream";
-          const isDownloadableBinary = [".apk", ".aab", ".exe", ".zip", ".f3d", ".3mf", ".step", ".stp"].includes(ext) || parsedUrl.searchParams.get("download") === "1";
-          const headers: Record<string, string | number> = {
-            "Content-Type": contentType,
-            "Content-Length": stat.size,
-            "Cache-Control": "no-cache",
-          };
-          if (isDownloadableBinary) {
-            headers["Content-Disposition"] = `attachment; filename="${path.basename(allowedPath)}"`;
-          }
-
-          res.writeHead(200, headers);
-          fs.createReadStream(allowedPath).pipe(res);
+          serveArtifact(req, res, allowedPath, parsedUrl.searchParams.get("download") === "1");
           return;
         }
 
         if (subRoute === "message" && method === "POST") {
+          const switching = this.modelChangeInFlight(sessionId);
+          if ((switching && !switching.compacting) || this.activeModelIntent(sessionId)?.checking) {
+            this.sendJson(res, 409, { error: "Wait for Desktop to confirm the model change before sending." });
+            return;
+          }
           const body = await this.readJsonBody<{
             prompt?: string;
             deliveryMode?: DeliveryMode;
@@ -1816,6 +2489,10 @@ export class RemoteAgentServer {
           const prompt = (body.prompt || "").trim();
           if (!prompt) {
             this.sendJson(res, 400, { error: "Prompt is required" });
+            return;
+          }
+          if (body.mode !== undefined && !isSessionMode(body.mode)) {
+            this.sendJson(res, 400, { error: "Invalid mode" });
             return;
           }
 
@@ -1838,7 +2515,15 @@ export class RemoteAgentServer {
             }
           }
 
-          const steeringItem = {
+          const steeringItem: {
+            id: string;
+            prompt: string;
+            deliveryMode: DeliveryMode;
+            attachments?: Array<{ name: string; url: string }>;
+            createdAt: string;
+            unconfirmed?: boolean;
+            waitsForCompaction?: boolean;
+          } = {
             id: `steer-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             prompt,
             deliveryMode: (body.deliveryMode || "immediate") as DeliveryMode,
@@ -1855,16 +2540,40 @@ export class RemoteAgentServer {
           });
 
           if (this.bridge.isConnected()) {
-            const result = await this.bridge.sendMessage({
-              sessionId,
-              prompt,
-              deliveryMode: body.deliveryMode || "immediate",
-              mode: body.mode,
-              attachmentPaths,
-            });
+            // A model change waiting for compaction goes ahead of the message that starts it.
+            if (!this.isSessionBusy(sessionId)) this.startCompactingModelChange(sessionId);
+            let result: Awaited<ReturnType<DesktopAppBridge["sendMessage"]>>;
+            try {
+              result = await this.bridge.sendMessage({
+                sessionId,
+                prompt,
+                deliveryMode: body.deliveryMode || "immediate",
+                mode: body.mode,
+                attachmentPaths,
+              });
+            } catch (err) {
+              const error = err instanceof Error ? err.message : String(err);
+              logEvent("warn", "message not delivered", { sessionId, error });
+              this.dropSteeringItem(sessionId, steeringItem.id, error);
+              this.sendJson(res, 502, { error: `The desktop app didn't take the message: ${error}` });
+              return;
+            }
+            if (!result.confirmed && this.modelChangeInFlight(sessionId)?.compacting) {
+              // The app holds messages while it compacts the conversation, and runs them once the model changes.
+              logEvent("info", "message held until the conversation is compacted", { sessionId });
+              steeringItem.waitsForCompaction = true;
+              this.broadcast({ type: "steering_held", sessionId, steeringItemId: steeringItem.id });
+            } else if (!result.confirmed) {
+              logEvent("warn", "message delivery unconfirmed", { sessionId });
+              steeringItem.unconfirmed = true;
+              this.broadcast({ type: "steering_unconfirmed", sessionId, steeringItemId: steeringItem.id });
+            }
             this.sendJson(res, 200, {
               ok: true,
               method: result.method,
+              confirmed: result.confirmed,
+              compacting: steeringItem.waitsForCompaction,
+              messageId: result.messageId,
               attachmentPaths,
               steeringItem,
             });
@@ -1880,11 +2589,7 @@ export class RemoteAgentServer {
             cwd: summary?.cwd,
             attachmentPaths,
             onEvent: (event) => {
-              this.broadcast({
-                type: "session_event",
-                sessionId,
-                event,
-              });
+              this.forwardSessionEvent(sessionId, event as Record<string, unknown>);
             },
           });
 
@@ -1937,11 +2642,19 @@ export class RemoteAgentServer {
           // If the session was interrupted/idle when ask_user was left open, respond_to_user_input
           // alone won't wake a dead CLI turn — also dispatch send_message so the session resumes with the answer!
           if (!summary?.isRunning && this.bridge.isConnected()) {
-            await this.bridge.sendMessage({
-              sessionId,
-              prompt: body.answer,
-              deliveryMode: "immediate",
-            });
+            try {
+              await this.bridge.sendMessage({
+                sessionId,
+                prompt: body.answer,
+                deliveryMode: "immediate",
+              });
+            } catch (err) {
+              const error = err instanceof Error ? err.message : String(err);
+              logEvent("warn", "input answer not delivered", { sessionId, error });
+              this.dropSteeringItem(sessionId, steeringItem.id, error);
+              this.sendJson(res, 502, { error: `The desktop app didn't take the answer: ${error}` });
+              return;
+            }
             ok = true;
           }
 
@@ -1992,13 +2705,69 @@ export class RemoteAgentServer {
           const body = await this.readJsonBody<{
             requestId: string;
             approved: boolean;
+            scope?: "once" | "session";
           }>(req);
-          const ok = this.bridge.respondToPermission({
-            sessionId,
-            requestId: body.requestId,
-            approved: Boolean(body.approved),
-          });
-          this.sendJson(res, 200, { ok });
+          if (!body || typeof body.requestId !== "string" || !body.requestId.trim() || typeof body.approved !== "boolean") {
+            this.sendJson(res, 400, { error: "requestId and approved boolean are required" });
+            return;
+          }
+          if (Object.keys(body).some((key) => !["requestId", "approved", "scope"].includes(key)) ||
+              (body.scope !== undefined && body.scope !== "once" && body.scope !== "session") ||
+              (body.scope === "session" && !body.approved)) {
+            this.sendJson(res, 400, { error: "Only requestId, approved and scope (once or session) are accepted; session scope requires approval." });
+            return;
+          }
+          if (!this.bridge.isConnected()) {
+            this.sendJson(res, 503, { error: "Reconnect the desktop app before answering a permission request." });
+            return;
+          }
+          const session = this.store.listSessions(this.bridge.getLiveWorkspaces()).find((s) => s.id === sessionId);
+          if (!session) {
+            this.sendJson(res, 404, { error: "Session not found on this desktop." });
+            return;
+          }
+          const key = `${sessionId}:${body.requestId}`;
+          if (this.permissionResponses.has(key)) {
+            this.sendJson(res, 409, { error: "A response to this permission request is already awaiting confirmation." });
+            return;
+          }
+          this.permissionResponses.add(key);
+          let dispatching = false;
+          try {
+            const requests = await this.store.getFreshSessionPermissions(sessionId);
+            const request = requests.find((r) => r.requestId === body.requestId);
+            if (!request || this.completedPermissions.has(key)) {
+              this.sendJson(res, 409, { error: "This permission request is no longer pending. Refresh the session." });
+              return;
+            }
+            if (body.scope === "session" && !canApproveWritesForSession(request)) {
+              this.sendJson(res, 409, { error: "This native request does not offer session-wide file-write approval. Refresh the session or choose Approve once." });
+              return;
+            }
+            dispatching = true;
+            const result = await this.bridge.respondToPermission({
+              sessionId, requestId: body.requestId, approved: body.approved,
+              ...(body.scope === "session" ? { sessionApproval: { kind: "write" as const } } : {}),
+            });
+            this.completedPermissions.add(key);
+            this.scheduleSessionFileUpdate(sessionId, "events.jsonl", 100);
+            this.scheduleSessionsUpdated();
+            // A different client may have decided it first; never label its denial as our approval.
+            const expected = body.approved
+              ? (body.scope === "session" ? "approved-for-session" : "approved")
+              : "denied-interactively-by-user";
+            this.sendJson(res, result === expected ? 200 : 409, result === expected
+              ? { ok: true, result }
+              : { error: `The desktop resolved this request as "${result}". Refresh the session.`, result });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            logEvent("warn", "permission response not confirmed", { sessionId, requestId: body.requestId, error: message });
+            this.sendJson(res, dispatching ? 502 : 503, {
+              error: `${dispatching ? "Permission response not confirmed" : "Couldn't refresh permission history"}: ${message}`,
+            });
+          } finally {
+            this.permissionResponses.delete(key);
+          }
           return;
         }
 
@@ -2008,31 +2777,181 @@ export class RemoteAgentServer {
           return;
         }
 
-        if (subRoute === "mode" && method === "POST") {
-          const body = await this.readJsonBody<{ mode: SessionMode }>(req);
-          if (!["interactive", "plan", "autopilot"].includes(body.mode)) {
-            this.sendJson(res, 400, { error: "Invalid mode" });
+        if (subRoute === "commands" && (method === "GET" || method === "POST")) {
+          if (!this.bridge.isConnected()) {
+            this.sendJson(res, 503, { error: "Reconnect the desktop app to use slash commands." });
             return;
           }
-          const ok = this.bridge.setSessionMode(sessionId, body.mode);
-          this.store.updateSessionConfigInDb(sessionId, { mode: body.mode });
-          this.store.invalidateSessionsList();
-          this.broadcast({ type: "sessions_updated", timestamp: new Date().toISOString() });
-          this.sendJson(res, 200, { ok, mode: body.mode });
+          if (method === "GET") {
+            try {
+              const commands = await this.getSessionCommands(sessionId, parsedUrl.searchParams.get("refresh") === "1");
+              this.sendJson(res, 200, { commands });
+            } catch (err) {
+              this.sendJson(res, ...(await this.sessionCommandsError(sessionId, err)));
+            }
+            return;
+          }
+          const body = await this.readJsonBody<{ name?: unknown; args?: unknown }>(req, 64 * 1024);
+          const name = typeof body?.name === "string" ? body.name.trim().replace(/^\//, "") : "";
+          if (!name || /\s/.test(name) || (body.args !== undefined && typeof body.args !== "string")) {
+            this.sendJson(res, 400, { error: "Send the command's name and, optionally, its args as text." });
+            return;
+          }
+          let command: SessionCommandInfo | undefined;
+          try {
+            command = (await this.getSessionCommands(sessionId)).find((c) => c.name === name) ??
+              (await this.getSessionCommands(sessionId, true)).find((c) => c.name === name);
+          } catch (err) {
+            this.sendJson(res, ...(await this.sessionCommandsError(sessionId, err)));
+            return;
+          }
+          if (!command) {
+            this.sendJson(res, 404, { error: `/${name} isn't a command this session offers here.` });
+            return;
+          }
+          const args = typeof body.args === "string" ? body.args : "";
+          try {
+            // Like the desktop composer: mid-turn, a command waits for the turn to end.
+            const result = await this.bridge.executeSessionCommand(sessionId, {
+              name,
+              args,
+              skill: command.kind === "skill",
+              deliveryMode: this.isSessionBusy(sessionId) ? "enqueue" : "immediate",
+            });
+            logEvent("info", "session command run", { sessionId, command: name, outcome: result.outcome });
+            this.scheduleSessionFileUpdate(sessionId, "events.jsonl", 300);
+            this.sendJson(res, 200, { ok: true, command: name, outcome: result.outcome, output: stripAnsi(result.output) });
+          } catch (err) {
+            const message = stripAnsi(err instanceof Error ? err.message : String(err));
+            logEvent("warn", "session command failed", { sessionId, command: name, error: message });
+            this.sendJson(res, 502, { error: message });
+          }
           return;
         }
 
-        if (subRoute === "config" && method === "POST") {
+        if (subRoute === "repository-trust" && (method === "GET" || method === "POST")) {
+          let decision: { sha256: string; projectId: string; workspaceId: string | null; repositoryPath: string } | undefined;
+          if (method === "POST") {
+            const body = await this.readJsonBody<Record<string, unknown>>(req, 1024);
+            if (!body || typeof body !== "object" || Array.isArray(body) ||
+                Object.keys(body).some((key) => !["sha256", "projectId", "workspaceId", "repositoryPath", "trustAllFutureChanges"].includes(key)) ||
+                typeof body.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(body.sha256) ||
+                typeof body.projectId !== "string" || !body.projectId ||
+                (body.workspaceId !== null && typeof body.workspaceId !== "string") ||
+                typeof body.repositoryPath !== "string" || !body.repositoryPath ||
+                body.trustAllFutureChanges !== true) {
+              this.sendJson(res, 400, { error: "Send the reviewed projectId, workspaceId, repositoryPath, sha256 and explicit trustAllFutureChanges: true consent." });
+              return;
+            }
+            decision = {
+              sha256: body.sha256, projectId: body.projectId,
+              workspaceId: body.workspaceId, repositoryPath: body.repositoryPath,
+            };
+          }
+          if (!this.bridge.isConnected()) {
+            this.sendJson(res, 503, { error: "Reconnect the desktop before reviewing repository trust." });
+            return;
+          }
+          const session = this.store.listSessions(this.bridge.getLiveWorkspaces()).find((s) => s.id === sessionId);
+          if (!session) {
+            this.sendJson(res, 404, { error: "Session not found on this desktop." });
+            return;
+          }
+          if (!session.projectId) {
+            this.sendJson(res, method === "GET" ? 200 : 400, method === "GET"
+              ? { ok: true, repositoryTrust: null }
+              : { error: "This session is not associated with a repository." });
+            return;
+          }
+          if (decision && (decision.projectId !== session.projectId || decision.workspaceId !== (session.workspaceId ?? null))) {
+            this.sendJson(res, 409, { error: "This session's repository changed. Close and reopen Tools to review it." });
+            return;
+          }
+          try {
+            const repositoryTrust = decision
+              ? await this.bridge.acceptRepositoryTrust(sessionId, session.projectId, session.workspaceId, decision.sha256, decision.repositoryPath)
+              : await this.bridge.getRepositoryTrust(session.projectId, session.workspaceId);
+            if (decision) logEvent("info", "repository trust confirmed", { sessionId, projectId: session.projectId });
+            this.sendJson(res, 200, { ok: true, repositoryTrust });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            logEvent("warn", "repository trust not confirmed", { sessionId, error: message });
+            this.sendJson(res, error instanceof DesktopConflictError ? 409 : 502, {
+              error: `Repository trust not confirmed: ${message}`,
+            });
+          }
+          return;
+        }
+
+        if (subRoute === "permission-mode" && (method === "GET" || method === "POST")) {
+          let mode: unknown;
+          if (method === "POST") {
+            const body = await this.readJsonBody<Record<string, unknown>>(req, 1024);
+            if (!body || typeof body !== "object" || Array.isArray(body) ||
+                Object.keys(body).some((key) => key !== "mode") || !isPermissionMode(body.mode)) {
+              this.sendJson(res, 400, { error: "Send { mode } with manual, assisted or allow-all." });
+              return;
+            }
+            mode = body.mode;
+          }
+          if (!this.bridge.isConnected()) {
+            this.sendJson(res, 503, { error: "Reconnect the desktop app before checking tool permissions." });
+            return;
+          }
+          if (!this.store.listSessions(this.bridge.getLiveWorkspaces()).some((session) => session.id === sessionId)) {
+            this.sendJson(res, 404, { error: "Session not found on this desktop." });
+            return;
+          }
+          try {
+            const permissionMode = isPermissionMode(mode)
+              ? await this.bridge.setSessionPermissionMode(sessionId, mode)
+              : await this.bridge.getSessionPermissionMode(sessionId);
+            if (isPermissionMode(mode)) logEvent("info", "session tool permissions changed", { sessionId, mode });
+            this.sendJson(res, 200, { ok: true, permissionMode });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (isPermissionMode(mode)) logEvent("warn", "session tool permissions not confirmed", { sessionId, mode, error: message });
+            this.sendJson(res, error instanceof DesktopConflictError ? 409 : 502, {
+              error: isPermissionMode(mode) ? `Tool permissions not confirmed: ${message}` : message,
+              permissionMode: this.bridge.getSessionPermissionState(sessionId) ?? null,
+            });
+          }
+          return;
+        }
+
+        if ((subRoute === "config" || subRoute === "mode") && method === "POST") {
           const body = await this.readJsonBody<
             ModelSelection & {
               mode?: SessionMode;
             }
           >(req);
-
-          if (body.mode && ["interactive", "plan", "autopilot"].includes(body.mode)) {
-            this.bridge.setSessionMode(sessionId, body.mode);
-            this.store.updateSessionConfigInDb(sessionId, { mode: body.mode });
-            this.store.invalidateSessionsList();
+          if (!body || typeof body !== "object" || Array.isArray(body) ||
+              ((subRoute === "mode" || body.mode !== undefined) && !isSessionMode(body.mode))) {
+            this.sendJson(res, 400, { error: "Invalid mode or configuration" });
+            return;
+          }
+          if (body.mode !== undefined) {
+            if (!this.bridge.isConnected()) {
+              this.sendJson(res, 503, { error: "Reconnect the desktop app before changing session mode." });
+              return;
+            }
+            if (!this.store.listSessions(this.bridge.getLiveWorkspaces()).some((session) => session.id === sessionId)) {
+              this.sendJson(res, 404, { error: "Session not found on this desktop." });
+              return;
+            }
+            try {
+              await this.bridge.setSessionMode(sessionId, body.mode);
+              this.store.invalidateSessionsList();
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              logEvent("warn", "session mode not confirmed", { sessionId, mode: body.mode, error: message });
+              this.sendJson(res, 502, { error: `Session mode not confirmed: ${message}` });
+              return;
+            }
+          }
+          if (subRoute === "mode") {
+            this.sendJson(res, 200, { ok: true, mode: body.mode });
+            return;
           }
 
           const patch: ModelSelection = {
@@ -2047,9 +2966,63 @@ export class RemoteAgentServer {
             return;
           }
           if (!this.bridge.isConnected()) {
-            this.sendJson(res, 503, {
-              error: "The desktop Copilot app isn't connected, so the model can't be changed right now.",
-            });
+            const current = this.currentModelChoice(sessionId);
+            const model = patch.model || current?.model;
+            if (!model) {
+              this.sendJson(res, 404, {
+                error: "No model is recorded for this session yet, so it can't be changed from here.",
+              });
+              return;
+            }
+            const selection: SdkModelSelection = model === "auto"
+              ? {
+                  model: "auto",
+                  autoTier: patch.autoTier || (current?.model === "auto" ? current.autoTier : undefined),
+                }
+              : {
+                  model,
+                  reasoningEffort:
+                    patch.reasoningEffort !== undefined
+                      ? patch.reasoningEffort
+                      : current?.model === model
+                        ? current.reasoningEffort
+                        : undefined,
+                  contextTier:
+                    patch.contextTier !== undefined
+                      ? patch.contextTier
+                      : current?.model === model
+                        ? current.contextTier
+                        : "default",
+                };
+            const summary = this.store.listSessions().find((session) => session.id === sessionId);
+            try {
+              const applied = await this.sdk.setSessionModel({
+                sessionId,
+                selection,
+                cwd: summary?.cwd,
+                onEvent: (event) => this.forwardSessionEvent(sessionId, event as Record<string, unknown>),
+              });
+              this.afterModelChange();
+              this.sendJson(res, 200, {
+                ok: true,
+                model: applied.model,
+                reasoningEffort: applied.reasoningEffort,
+                contextTier: applied.contextTier,
+                autoTier: applied.autoTier,
+                queued: false,
+                adjustments: [
+                  "Changed through standalone SDK fallback because the desktop app is disconnected.",
+                ],
+                mode: body.mode,
+                method: applied.method,
+              });
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              logEvent("warn", "sdk model switch failed", { sessionId, model: selection.model, error: message });
+              this.sendJson(res, 502, {
+                error: `The standalone SDK couldn't change the model: ${message}`,
+              });
+            }
             return;
           }
 
@@ -2066,7 +3039,7 @@ export class RemoteAgentServer {
             catalog =
               (patch.model || before.model) === "auto"
                 ? await this.getVerifiedSessionModelCatalog(sessionId)
-                : await this.getSessionModelCatalog(sessionId);
+                : await this.getSessionModelCatalog(sessionId, true);
           } catch (err) {
             this.sendJson(res, ...describeModelSwitchError(sessionId, patch.model || "auto", err));
             return;
@@ -2080,41 +3053,78 @@ export class RemoteAgentServer {
             return;
           }
 
-          // Skip no-ops: they would only add a model change to the session's history.
+          // Skip no-ops: they would only add a model change to the session's history. A session without
+          // an applied model only shows Auto, so choosing Auto there is still sent.
           const sel = resolved.selection;
-          if (sameModelSelection(current, sel)) {
+          const intent = this.activeModelIntent(sessionId);
+          const compacting = intent ? undefined : this.compactingModelChoice(sessionId);
+          const inFlight = this.modelChangeInFlight(sessionId);
+          if (!("unset" in current && current.unset) && sameModelSelection(current, sel)) {
             this.sendJson(res, 200, {
               ok: true,
               ...sel,
               adjustments: resolved.adjustments,
               unchanged: true,
-              queued: Boolean(this.activeModelIntent(sessionId) || this.bridge.getQueuedSelection(sessionId)),
+              queued: Boolean(intent || compacting || inFlight || this.bridge.getQueuedSelection(sessionId)),
+              compactsConversation: compacting ? true : undefined,
+              compacting: !intent && inFlight?.compacting ? true : undefined,
+              switching: intent?.checking || (!intent && inFlight && !inFlight.compacting) ? true : undefined,
               mode: body.mode,
             });
             return;
           }
 
+          // Another choice replaces one waiting to compact the conversation.
+          this.compactingModelChoices.delete(sessionId);
+          const pending = setTimeout(() => {
+            if (!res.destroyed) this.sendJson(res, 202, { ok: true, ...sel, queued: true, switching: true });
+          }, SWITCH_HTTP_WAIT_MS);
           try {
             // The desktop app validates, applies, and persists the selection, or explains why it can't.
             const outcome = await this.applyModelSelection(sessionId, sel, catalog);
-            this.afterModelChange();
+            const adjustments = [...resolved.adjustments, ...outcome.notes];
+            if (res.writableEnded || res.destroyed) {
+              const model = outcome.selection.model ?? sel.model;
+              const name = catalog.models.find((m) => m.id === model)?.name || model;
+              const message = outcome.queued ? `${name} is queued.` : `Model: ${name}.`;
+              this.broadcast({
+                type: "model_switch_notice", sessionId, applied: !outcome.queued,
+                message: outcome.compactsConversation ? adjustments.join(" ") : [message, ...adjustments].join(" "),
+              });
+              return;
+            }
             this.sendJson(res, 200, {
               ok: true,
               ...outcome.selection,
               queued: outcome.queued,
-              adjustments: [...resolved.adjustments, ...outcome.notes],
+              compactsConversation: outcome.compactsConversation,
+              adjustments,
               mode: body.mode,
             });
           } catch (err) {
+            const [status, body] = describeModelSwitchError(sessionId, sel.model, err);
+            if (res.writableEnded || res.destroyed) {
+              this.broadcast({ type: "model_switch_failed", sessionId, error: body.error });
+            } else {
+              this.sendJson(res, status, body);
+            }
+          } finally {
+            clearTimeout(pending);
             this.afterModelChange();
-            this.sendJson(res, ...describeModelSwitchError(sessionId, sel.model, err));
           }
           return;
         }
 
         if (subRoute === "abort" && method === "POST") {
-          const ok = this.bridge.abortSession(sessionId);
-          this.sendJson(res, 200, { ok });
+          try {
+            await this.bridge.abortSession(sessionId);
+            this.sendJson(res, 200, { ok: true });
+          } catch (err) {
+            const error = isDesktopTimeout(err)
+              ? "Desktop hasn't confirmed the turn stopped. Check its status before trying again."
+              : err instanceof Error ? err.message : String(err);
+            this.sendJson(res, isDesktopTimeout(err) ? 504 : 502, { error });
+          }
           return;
         }
 
@@ -2210,13 +3220,14 @@ export class RemoteAgentServer {
 
           const combinedPrompt = lines.join("\n");
 
+          let confirmed = true;
           if (this.bridge.isConnected()) {
-            await this.bridge.sendMessage({
+            ({ confirmed } = await this.bridge.sendMessage({
               sessionId,
               prompt: combinedPrompt,
               deliveryMode: body.deliveryMode || "immediate",
               attachmentPaths,
-            });
+            }));
           } else {
             const allSessions = this.store.listSessions();
             const summary = allSessions.find((s) => s.id === sessionId);
@@ -2235,6 +3246,7 @@ export class RemoteAgentServer {
 
           this.sendJson(res, 200, {
             ok: true,
+            confirmed,
             dispatchedCount: queued.length,
             prompt: combinedPrompt,
           });
@@ -2418,14 +3430,16 @@ if (isMain) {
       setInterval(() => {
         const now = Date.now();
         const lag = now - lastTick - 1000;
+        if (lag > 1500) logEvent("warn", "event loop stalled", { lagMs: lag, recentRequests: requestsSince(lastTick - 5000) });
         lastTick = now;
-        if (lag > 1500) logEvent("warn", "event loop stalled", { lagMs: lag });
       }, 1000).unref();
       setInterval(() => {
         const mem = process.memoryUsage();
         logEvent("info", "health", {
           rssMB: Math.round(mem.rss / 1048576),
           heapMB: Math.round(mem.heapUsed / 1048576),
+          externalMB: Math.round(mem.external / 1048576),
+          arrayBuffersMB: Math.round(mem.arrayBuffers / 1048576),
         });
       }, 10 * 60_000).unref();
 

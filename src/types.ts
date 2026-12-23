@@ -1,7 +1,37 @@
 export type SessionMode = "interactive" | "plan" | "autopilot";
+export function isSessionMode(value: unknown): value is SessionMode {
+  return value === "interactive" || value === "plan" || value === "autopilot";
+}
 export type DeliveryMode = "immediate" | "enqueue";
 
-export type ArtifactCategory = "image" | "3d" | "document" | "data" | "code" | "other";
+/** Native tool-permission mode. Independent of agent mode: Autopilot with "manual" denies unapproved tools. */
+export type PermissionMode = "manual" | "assisted" | "allow-all";
+export const PERMISSION_MODES: readonly PermissionMode[] = ["manual", "assisted", "allow-all"];
+export function isPermissionMode(value: unknown): value is PermissionMode {
+  return value === "manual" || value === "assisted" || value === "allow-all";
+}
+
+export interface SessionPermissionState {
+  /** What the runtime enforces; the only value that decides whether tools are denied. */
+  effective: PermissionMode;
+  requested?: PermissionMode;
+  available: PermissionMode[];
+}
+
+export interface RepositoryTrustSnapshot {
+  projectId: string;
+  projectName: string;
+  repositoryPath: string;
+  workspaceId?: string;
+  status: "repository_untrusted" | "untrusted" | "trusted" | "absent";
+  hasTrustGrant: boolean;
+  trustAllFutureChanges: boolean;
+  sha256?: string;
+  summary?: Record<string, unknown>;
+  canAccept: boolean;
+}
+
+export type ArtifactCategory = "image" | "video" | "audio" | "3d" | "document" | "data" | "code" | "other";
 
 export interface ArtifactItem {
   id: string;
@@ -11,9 +41,33 @@ export interface ArtifactItem {
   category: ArtifactCategory;
   mimeType: string;
   sizeBytes: number;
-  updatedAt: string;
+  updatedAt?: string;
+  recordedAt?: string;
+  publishedAt?: string;
   source: "session-files" | "checkpoint" | "referenced" | "workspace";
   url: string;
+}
+
+export interface SharedContentItem {
+  id: string;
+  kind: string;
+  title: string;
+  description?: string;
+  files: ArtifactItem[];
+  url?: string;
+  unavailableReason?: string;
+}
+
+export interface CanvasItem extends SharedContentItem {
+  canvasId: string;
+  instanceId: string;
+  text?: string;
+}
+
+export interface DesktopWidget {
+  type: string;
+  loading: boolean;
+  data: unknown;
 }
 
 export interface PendingUserInput {
@@ -34,9 +88,15 @@ export interface PendingPlanApproval {
 
 export interface PendingPermissionRequest {
   requestId: string;
+  kind: string;
   toolName: string;
-  serverName?: string;
-  arguments?: unknown;
+  toolCallId?: string;
+  ownerSessionId?: string;
+  ownerAgentId?: string;
+  agentId?: string;
+  request: Record<string, unknown>;
+  prompt?: Record<string, unknown>;
+  canApproveWritesForSession?: boolean;
   timestamp: string;
 }
 
@@ -73,6 +133,7 @@ export interface DetachedShellItem {
 export interface UiPreferences {
   pinnedSessionIds: string[];
   sessionOrderIds: string[];
+  collapsedParentIds: string[];
   groupBy: "project" | "flat" | "status";
   sortBy: "custom" | "recent" | "title";
 }
@@ -106,6 +167,7 @@ export interface ConversationTurn {
   isStreaming?: boolean;
   toolCalls: ToolCallItem[];
   artifacts: ArtifactItem[];
+  attachments?: SharedContentItem[];
 }
 
 export interface SessionTodoItem {
@@ -149,8 +211,21 @@ export interface RemoteSessionSummary {
   contextTier?: string;
   /** Auto routing tier, when the session uses the Auto model and its tier is known. */
   autoTier?: string;
-  /** A model change waiting for the session's current turn to end. */
-  pendingModel?: { model: string; reasoningEffort?: string; contextTier?: string; autoTier?: string };
+  /**
+   * A model change waiting for the session's current turn to end, or (`compactsConversation`) for its next
+   * message, which compacts the conversation first because it is too large for the model.
+   */
+  pendingModel?: {
+    model: string;
+    reasoningEffort?: string;
+    contextTier?: string;
+    autoTier?: string;
+    compactsConversation?: boolean;
+    /** Desktop is still loading or applying the selection; this isn't a mid-turn queue. */
+    switching?: boolean;
+    /** The app is compacting the conversation for this change now; held messages run once it applies. */
+    compacting?: boolean;
+  };
   projectId?: string;
   projectName?: string;
   repository?: string;
@@ -182,6 +257,9 @@ export interface RemoteSessionSummary {
   awaitingUserInput?: PendingUserInput | null;
   awaitingPlanApproval?: PendingPlanApproval | null;
   awaitingPermission?: PendingPermissionRequest | null;
+  pendingPermissions?: PendingPermissionRequest[];
+  /** Tool-permission mode as last reported by the desktop; null while unknown. */
+  permissionMode?: SessionPermissionState | null;
   counts: {
     turns: number;
     artifacts: number;
